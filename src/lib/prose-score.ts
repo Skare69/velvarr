@@ -6,6 +6,7 @@
 // in src/lib/prose-map.ts, so the eval accepts what production accepts.
 
 import type { ProseDraft } from "./prose-draft.ts";
+import type { RepairItem } from "./prose-repair.ts";
 
 export type Category = "include" | "exclude" | "performers" | "studios";
 
@@ -26,11 +27,15 @@ export function normalizeValue(s: string): string {
   return s.normalize("NFC").trim().toLowerCase();
 }
 
+/** Lowercase, collapsed whitespace, trimmed: the fold of the map's citation
+ * check and of the repair parser's phrase and tag matching. */
+const fold = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").trim();
+
 /** The prose-map citation rule: the folded source occurs in the folded text.
  * An empty source never occurs, so a dropped citation fails here too. */
 export function sourceInText(text: string, source: string): boolean {
-  const needle = source.toLowerCase().replace(/\s+/g, " ").trim();
-  const haystack = text.toLowerCase().replace(/\s+/g, " ").trim();
+  const needle = fold(source);
+  const haystack = fold(text);
   return needle !== "" && haystack.includes(needle);
 }
 
@@ -224,4 +229,69 @@ export function percentile(values: number[], p: number): number {
   const sorted = [...values].sort((a, b) => a - b);
   const rank = Math.max(1, Math.ceil((p / 100) * sorted.length));
   return sorted[rank - 1] ?? 0;
+}
+
+/** Whether an entry holds exactly the two keys the reply schema names. */
+const entryKeysOk = (
+  entry: object,
+): entry is { phrase: unknown; tags: unknown } =>
+  Object.keys(entry).sort().join() === "phrase,tags";
+
+/** The raw repair reply against its items' phrases and candidate tags, for
+ * the offline eval harness: parseProseRepair silently drops anything
+ * invalid, so shape, phrase membership and candidate membership are graded
+ * from the raw reply instead. The fold is the repair parser's own, so a
+ * reply that spells a candidate with different case or spacing stays ok.
+ * Duplicate candidate tags stay ok (the parser dedupes), an empty picks
+ * array is ok, and every failure names what is wrong. */
+export function repairReplySchemaOk(
+  answer: unknown,
+  items: RepairItem[],
+): { ok: true } | { ok: false; reason: string } {
+  if (typeof answer !== "object" || answer === null || Array.isArray(answer))
+    return { ok: false, reason: "the reply is not a JSON object" };
+  if (!("picks" in answer))
+    return { ok: false, reason: "the reply holds no picks" };
+  const picks = answer.picks;
+  if (!Array.isArray(picks))
+    return { ok: false, reason: "picks is not an array" };
+  const candidatesOf = new Map(
+    items.map((item) => [
+      fold(item.phrase),
+      new Set(item.candidates.map((c) => fold(c.name))),
+    ]),
+  );
+  for (const [index, entry] of picks.entries()) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry))
+      return { ok: false, reason: `picks entry ${index} is not an object` };
+    if (!entryKeysOk(entry))
+      return {
+        ok: false,
+        reason: `picks entry ${index} has keys ${Object.keys(entry).sort().join()}, want phrase and tags`,
+      };
+    const { phrase, tags } = entry;
+    if (typeof phrase !== "string")
+      return {
+        ok: false,
+        reason: `picks entry ${index} has a phrase that is not a string`,
+      };
+    if (!Array.isArray(tags) || !tags.every((tag) => typeof tag === "string"))
+      return {
+        ok: false,
+        reason: `picks entry ${index} has tags that are not a list of strings`,
+      };
+    const candidates = candidatesOf.get(fold(phrase));
+    if (candidates === undefined)
+      return {
+        ok: false,
+        reason: `phrase ${JSON.stringify(phrase)} is not one of the request's phrases`,
+      };
+    for (const tag of tags as string[])
+      if (!candidates.has(fold(tag)))
+        return {
+          ok: false,
+          reason: `tag ${JSON.stringify(tag)} is not a candidate of phrase ${JSON.stringify(phrase)}`,
+        };
+  }
+  return { ok: true };
 }

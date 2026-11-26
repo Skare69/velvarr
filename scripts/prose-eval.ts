@@ -25,6 +25,7 @@ import {
   microF1,
   normalizeValue,
   percentile,
+  repairReplySchemaOk,
   skippedMatch,
   titleWordsMatch,
   type Category,
@@ -330,10 +331,15 @@ function scoreDraft(
   };
 }
 
-/** Repair suite: micro-F1 over the picks, phrases the answer invents count
- * as fp. */
+/** Repair suite: the raw reply itself must satisfy the schema and the
+ * candidate membership (parseProseRepair silently drops invalid entries), a
+ * failure there counts as invalid and reads as an empty answer; the F1 then
+ * sums the picks, phrases the answer invents count as fp. */
 function scoreRepair(
-  results: { case: RepairCase; outcome: Outcome<RepairPicks> }[],
+  results: {
+    case: RepairCase;
+    outcome: Outcome<{ answer: unknown; picks: RepairPicks }>;
+  }[],
 ) {
   const counts: Counts = { ok: 0, refused: 0, invalid: 0, error: 0 };
   const pick: F1Counts = { tp: 0, fp: 0, fn: 0 };
@@ -341,8 +347,24 @@ function scoreRepair(
   for (const { case: c, outcome } of results) {
     latencies.push(outcome.ms);
     counts[outcome.kind] += 1;
-    const actual: RepairPicks =
-      outcome.kind === "ok" ? outcome.value : new Map();
+    let answered: RepairPicks | null = null;
+    let answer: unknown;
+    if (outcome.kind === "ok") {
+      answer = outcome.value.answer;
+      answered = outcome.value.picks;
+    }
+    if (answered !== null) {
+      const schema = repairReplySchemaOk(answer, c.items);
+      if (!schema.ok) {
+        counts.ok -= 1;
+        counts.invalid += 1;
+        console.error(
+          `prose-eval: repair case ${c.no}: the raw reply fails the schema check: ${schema.reason}`,
+        );
+        answered = null;
+      }
+    }
+    const actual: RepairPicks = answered ?? new Map();
     const norm = (tags: string[]): string[] => tags.map(normalizeValue);
     const expectedPhrases = new Set(c.expected.map((e) => e.phrase));
     for (const entry of c.expected) {

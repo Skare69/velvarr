@@ -14,11 +14,13 @@ import {
   microF1,
   normalizeValue,
   percentile,
+  repairReplySchemaOk,
   skippedMatch,
   sourceInText,
   titleWordsMatch,
   type ExactField,
 } from "../src/lib/prose-score.ts";
+import type { RepairItem } from "../src/lib/prose-repair.ts";
 
 // The draft shape arrives through the scoring API itself, so the tests never
 // import prose-draft.ts.
@@ -493,4 +495,74 @@ test("percentile: nearest rank over a sorted copy", () => {
   const order = [3, 1, 2];
   percentile(order, 50);
   assert.deepEqual(order, [3, 1, 2]);
+});
+
+// The raw repair reply check: the parser silently drops invalid entries, so
+// the eval grades the reply itself against the phrases and their candidates.
+const repairItems: RepairItem[] = [
+  {
+    phrase: "old men",
+    candidates: [
+      { name: "Older Man", catalogs: ["tpdb"] },
+      { name: "Old & Young", catalogs: ["stashdb"] },
+    ],
+  },
+  {
+    phrase: "poolside",
+    candidates: [{ name: "Pool", catalogs: ["tpdb"] }],
+  },
+];
+
+test("repairReplySchemaOk: only real phrases, only candidate tags, exact shape", () => {
+  const ok = (picks: unknown) =>
+    assert.deepEqual(repairReplySchemaOk({ picks }, repairItems), { ok: true });
+  const reasonOf = (answer: unknown): string => {
+    const result = repairReplySchemaOk(answer, repairItems);
+    // The not-ok pins assert the discriminated shape, not just falsiness.
+    assert.equal(result.ok, false);
+    return result.ok ? "" : result.reason;
+  };
+  // Valid: phrases and tags of the request, folded (case and whitespace);
+  // duplicate candidate tags stay ok, empty tags and empty picks too.
+  ok([{ phrase: "old men", tags: ["Older Man"] }]);
+  ok([
+    { phrase: "  OLD   MEN ", tags: ["older    man"] },
+    { phrase: "poolside", tags: [] },
+  ]);
+  ok([]);
+  ok([{ phrase: "old men", tags: ["Older Man", "Older Man"] }]);
+  // The reply envelope and every entry shape.
+  assert.match(reasonOf(42), /not a JSON object/);
+  assert.match(reasonOf({}), /holds no picks/);
+  assert.match(reasonOf({ picks: "picks" }), /picks is not an array/);
+  assert.match(reasonOf({ picks: [42] }), /entry 0 is not an object/);
+  assert.match(
+    reasonOf({ picks: [{ phrase: "old men", tags: [], extra: 1 }] }),
+    /entry 0 has keys .*extra/,
+  );
+  assert.match(
+    reasonOf({ picks: [{ phrase: "old men" }] }),
+    /entry 0 has keys .*phrase and tags/,
+  );
+  assert.match(
+    reasonOf({ picks: [{ phrase: 7, tags: [] }] }),
+    /entry 0 has a phrase that is not a string/,
+  );
+  assert.match(
+    reasonOf({ picks: [{ phrase: "old men", tags: "Older Man" }] }),
+    /entry 0 has tags that are not a list of strings/,
+  );
+  assert.match(
+    reasonOf({ picks: [{ phrase: "old men", tags: [7] }] }),
+    /entry 0 has tags that are not a list of strings/,
+  );
+  // Phrases must be the request's, tags the phrase's own candidates.
+  assert.match(
+    reasonOf({ picks: [{ phrase: "young women", tags: [] }] }),
+    /"young women" is not one of the request's phrases/,
+  );
+  assert.match(
+    reasonOf({ picks: [{ phrase: "old men", tags: ["Twins"] }] }),
+    /"Twins" is not a candidate of phrase "old men"/,
+  );
 });
