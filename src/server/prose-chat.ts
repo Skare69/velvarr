@@ -409,7 +409,7 @@ async function postChat(
   return answerFromReply(reply.bytes, anthropic);
 }
 
-async function postDraft(
+export async function postDraft(
   config: Pick<ProseChatConfiguration, "url" | "model">,
   apiKey: string | undefined,
   text: string,
@@ -449,6 +449,28 @@ export async function requestProseDraft(
   return postDraft(config, providers?.proseChatApiKey, text, today);
 }
 
+/** The repair chat call without the configuration check, exported so the
+ * offline eval harness replays gold repair cases through the same prompts,
+ * schema and parser (scripts/prose-eval.ts). Same AppErrors as
+ * requestTagRepair. */
+export async function postTagRepair(
+  config: Pick<ProseChatConfiguration, "url" | "model">,
+  apiKey: string | undefined,
+  request: string,
+  items: RepairItem[],
+): Promise<RepairPicks> {
+  const answer = await postChat(
+    config,
+    apiKey,
+    {
+      system: proseRepairSystemMessage(),
+      user: proseRepairUserMessage(request, items),
+    },
+    { name: "tag_picks", schema: PROSE_REPAIR_SCHEMA },
+  );
+  return parseProseRepair(answer, items);
+}
+
 /** The grounded repair (docs/specs/prose-tag-repair.md): one more chat
  * request with the missed phrases and their real candidate tags. Returns
  * only picks that are candidates (parseProseRepair). Throws the same
@@ -466,16 +488,7 @@ export async function requestTagRepair(
       "Natural-language search is off or not set up.",
     );
   }
-  const answer = await postChat(
-    config,
-    providers?.proseChatApiKey,
-    {
-      system: proseRepairSystemMessage(),
-      user: proseRepairUserMessage(request, items),
-    },
-    { name: "tag_picks", schema: PROSE_REPAIR_SCHEMA },
-  );
-  return parseProseRepair(answer, items);
+  return postTagRepair(config, providers?.proseChatApiKey, request, items);
 }
 
 export type ProseCheckResult =
