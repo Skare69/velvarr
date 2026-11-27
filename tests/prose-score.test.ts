@@ -95,10 +95,14 @@ test("normalizeValue: NFC, then trim, then lowercase", () => {
   assert.equal(normalizeValue("ANAL"), "anal");
 });
 
-test("sourceInText mirrors the map's citation fold", () => {
+test("sourceInText: the source occurs exactly, after Unicode NFC", () => {
   assert.equal(sourceInText("watch night scenes", "night"), true);
-  assert.equal(sourceInText("watch NIGHT scenes", "Night"), true);
-  assert.equal(sourceInText("watch night scenes", "NIGHT   scenes"), true);
+  // The card's "occurs exactly": case and whitespace are not tolerance.
+  assert.equal(sourceInText("watch NIGHT scenes", "Night"), false);
+  assert.equal(sourceInText("watch night scenes", "NIGHT   scenes"), false);
+  // NFC equivalence is not a difference: the source holds a decomposed é,
+  // the text a composed one.
+  assert.equal(sourceInText("watch Amélie", "Ame\u0301lie"), true);
   assert.equal(sourceInText("watch night scenes", ""), false);
   assert.equal(sourceInText("watch night scenes", "   "), false);
   assert.equal(sourceInText("short", "a much longer source phrase"), false);
@@ -361,6 +365,18 @@ test("includeGroupingMatch: OR groups compare as a set", () => {
   assert.equal(grouping([term("a"), term("b")], [term("b"), term("a")]), true);
   assert.equal(grouping([], []), true);
   assert.equal(grouping([term("Old Men")], [term("old men")]), true);
+  // Sets, not multisets: duplicates collapse on both sides.
+  assert.equal(
+    grouping([term("anal", "oral")], [term("anal", "anal", "oral")]),
+    true,
+  );
+  assert.equal(
+    grouping(
+      [term("anal", "oral")],
+      [term("anal", "oral"), term("anal", "oral")],
+    ),
+    true,
+  );
   assert.equal(grouping([term("a")], null), false);
 });
 
@@ -381,6 +397,14 @@ test("skippedMatch: (text, reason) pairs compare as a set", () => {
     false,
   );
   assert.equal(skips([skip("Hmm Whatever")], [skip("hmm whatever")]), true);
+  // Sets, not multisets: the same pair twice collapses.
+  assert.equal(
+    skips(
+      [skip("hmm whatever", "unclear")],
+      [skip("hmm whatever", "unclear"), skip("hmm whatever", "unclear")],
+    ),
+    true,
+  );
   assert.equal(skips([skip("hmm whatever")], null), false);
 });
 
@@ -461,7 +485,7 @@ test("allSourcesInText: every citation and skipped text occurs", () => {
         },
       }),
     ),
-    true,
+    false,
   );
   assert.equal(
     allSourcesInText(
@@ -533,7 +557,11 @@ test("repairReplySchemaOk: only real phrases, only candidate tags, exact shape",
   ok([{ phrase: "old men", tags: ["Older Man", "Older Man"] }]);
   // The reply envelope and every entry shape.
   assert.match(reasonOf(42), /not a JSON object/);
-  assert.match(reasonOf({}), /holds no picks/);
+  assert.match(reasonOf({}), /holds keys .* want picks/);
+  assert.match(
+    reasonOf({ picks: [], note: "also this" }),
+    /holds keys .* want picks/,
+  );
   assert.match(reasonOf({ picks: "picks" }), /picks is not an array/);
   assert.match(reasonOf({ picks: [42] }), /entry 0 is not an object/);
   assert.match(

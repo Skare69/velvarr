@@ -184,6 +184,17 @@ async function attempt<T>(run: () => Promise<T>): Promise<Outcome<T>> {
     const ms = Date.now() - started;
     if (err instanceof AppError) {
       if (err.code === "prose_search_refused") return { kind: "refused", ms };
+      // The card counts a reply of plain text where JSON is expected as a
+      // refusal too — the model did not answer the structured call at all.
+      // Production names exactly that case with this message in
+      // answerFromReply (src/server/prose-chat.ts); keep the string in step
+      // with it. Every other bad reply (wrong shape, cut off, no text)
+      // stays invalid.
+      if (
+        err.code === "prose_search_bad_reply" &&
+        err.message === "The chat model's reply is not JSON."
+      )
+        return { kind: "refused", ms };
       if (err.code === "prose_search_bad_reply") return { kind: "invalid", ms };
       return { kind: "error", ms, note: `${err.code}: ${err.message}` };
     }
@@ -224,19 +235,31 @@ async function runSuite<C extends { no: number }, T>(
   name: string,
   cases: readonly C[],
   concurrency: number,
+  redact: (text: string) => string,
   call: (c: C) => Promise<T>,
 ): Promise<{ case: C; outcome: Outcome<T> }[]> {
   return pooled(cases, concurrency, async (c) => {
     const outcome = await attempt(() => call(c));
     if (outcome.kind !== "ok")
       console.error(
-        `prose-eval: ${name} case ${c.no}: ${outcome.kind}${outcome.note ? `: ${outcome.note}` : ""}`,
+        `prose-eval: ${name} case ${c.no}: ${outcome.kind}${outcome.note ? `: ${redact(outcome.note)}` : ""}`,
       );
     return { case: c, outcome };
   });
 }
 
 const pct = (rate: number): string => `${(rate * 100).toFixed(1)}%`;
+
+/** Replaces every occurrence of the API key with [redacted]: error notes
+ * quote the chat server's own words, and a server that echoes the stored
+ * key into a reply or an error must not leak it into this script's log.
+ * Without a key this is the identity. */
+const makeRedact = (
+  apiKey: string | undefined,
+): ((text: string) => string) =>
+  apiKey === undefined
+    ? (text) => text
+    : (text) => text.replaceAll(apiKey, "[redacted]");
 
 const rateBar = (name: string, rate: number, min: number): Bar => ({
   name,
@@ -296,6 +319,7 @@ function scoreDraft(
   const bars: Bar[] = [
     zeroBar("schema_valid", counts.invalid),
     zeroBar("refusals", counts.refused),
+    zeroBar("transport_errors", counts.error),
     rateBar("source_occurrence", sourceRate, 1),
     ...EXACT_FIELDS.map((f) => rateBar(`exact_${f}`, rate(exact[f]), 0.9)),
     ...CATEGORIES.map((c) => rateBar(`f1_${c}`, f1Of(f1[c]), 0.85)),
@@ -340,6 +364,7 @@ function scoreRepair(
     case: RepairCase;
     outcome: Outcome<{ answer: unknown; picks: RepairPicks }>;
   }[],
+  redact: (text: string) => string,
 ) {
   const counts: Counts = { ok: 0, refused: 0, invalid: 0, error: 0 };
   const pick: F1Counts = { tp: 0, fp: 0, fn: 0 };
@@ -359,7 +384,7 @@ function scoreRepair(
         counts.ok -= 1;
         counts.invalid += 1;
         console.error(
-          `prose-eval: repair case ${c.no}: the raw reply fails the schema check: ${schema.reason}`,
+          `prose-eval: repair case ${c.no}: the raw reply fails the schema check: ${redact(schema.reason)}`,
         );
         answered = null;
       }
@@ -385,6 +410,7 @@ function scoreRepair(
   const bars: Bar[] = [
     zeroBar("schema_valid", counts.invalid),
     zeroBar("refusals", counts.refused),
+    zeroBar("transport_errors", counts.error),
     rateBar("f1_picks", f1Picks, 0.85),
   ];
   return {
@@ -423,6 +449,7 @@ const args = parseArgs(process.argv.slice(2));
 // The key travels only in the chat request headers; it never reaches a
 // message, the report or an error note.
 const apiKey = process.env.PROSE_EVAL_API_KEY;
+const redact = makeRedact(apiKey);
 const chat = { url: args.url, model: args.model };
 
 const draftCases = loadJsonl<DraftCase>("prose-gold.jsonl", readDraftCase);
@@ -439,17 +466,19 @@ const draftResults = await runSuite(
   "draft",
   draftSuite,
   args.concurrency,
+  redact,
   (c) => postDraft(chat, apiKey, c.text, c.today),
 );
 const repairResults = await runSuite(
   "repair",
   repairSuite,
   args.concurrency,
+  redact,
   (c) => postTagRepair(chat, apiKey, c.request, c.items),
 );
 
 const draft = scoreDraft(draftResults);
-const repair = scoreRepair(repairResults);
+const repair = scoreRepair(repairResults, redact);
 
 console.log(JSON.stringify({ draft, repair }, null, 2));
 printBars("draft", draft);

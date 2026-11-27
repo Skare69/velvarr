@@ -27,15 +27,18 @@ export function normalizeValue(s: string): string {
   return s.normalize("NFC").trim().toLowerCase();
 }
 
-/** Lowercase, collapsed whitespace, trimmed: the fold of the map's citation
- * check and of the repair parser's phrase and tag matching. */
+/** Lowercase, collapsed whitespace, trimmed: the repair parser's own fold
+ * for phrase and tag matching (parseProseRepair). */
 const fold = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").trim();
 
-/** The prose-map citation rule: the folded source occurs in the folded text.
- * An empty source never occurs, so a dropped citation fails here too. */
+/** The member contract, verbatim: the source occurs exactly in the text —
+ * the same characters, compared after Unicode NFC on both sides, nothing
+ * else. This is stricter than the map's cited() downstream, whose fold is
+ * tolerance for display and matching, not part of the model's contract:
+ * the yardstick is exact, so the gold cannot drift away from the text. */
 export function sourceInText(text: string, source: string): boolean {
-  const needle = fold(source);
-  const haystack = fold(text);
+  const needle = source.normalize("NFC");
+  const haystack = text.normalize("NFC");
   return needle !== "" && haystack.includes(needle);
 }
 
@@ -160,36 +163,51 @@ export function titleWordsMatch(
   return normalizeValue(a.value) === normalizeValue(b.value);
 }
 
-/** The set of OR groups, order-free inside and across groups: one sorted
- * join per group, then the sorted groups joined, must be equal. */
+/** The set of OR groups, order-free inside and across groups, each group a
+ * set of values: one sorted deduplicated join per group, then the sorted
+ * deduplicated groups joined, must be equal. Empty list equals empty list. */
 export function includeGroupingMatch(
   expected: ProseDraft,
   actual: ProseDraft | null,
 ): boolean {
   if (actual === null) return false;
   const canonical = (terms: ProseDraft["include"]): string =>
-    terms
-      .map((term) =>
-        term.alternatives
-          .map((alternative) => normalizeValue(alternative.value))
-          .sort()
-          .join("\u0000"),
-      )
+    [
+      ...new Set(
+        terms.map((term) =>
+          [
+            ...new Set(
+              term.alternatives.map((alternative) =>
+                normalizeValue(alternative.value),
+              ),
+            ),
+          ]
+            .sort()
+            .join("\u0000"),
+        ),
+      ),
+    ]
       .sort()
       .join("\u0001");
   return canonical(expected.include) === canonical(actual.include);
 }
 
-/** The set of (text, reason) pairs, order-free: each normalized text with
- * its reason, sorted and joined, must be equal. */
+/** The set of (text, reason) pairs, order-free and duplicate-free: each
+ * normalized text with its reason, deduplicated, sorted and joined, must be
+ * equal. */
 export function skippedMatch(
   expected: ProseDraft,
   actual: ProseDraft | null,
 ): boolean {
   if (actual === null) return false;
   const canonical = (draft: ProseDraft): string =>
-    draft.skipped
-      .map((skip) => `${normalizeValue(skip.text)}\u0000${skip.reason}`)
+    [
+      ...new Set(
+        draft.skipped.map(
+          (skip) => `${normalizeValue(skip.text)}\u0000${skip.reason}`,
+        ),
+      ),
+    ]
       .sort()
       .join("\u0001");
   return canonical(expected) === canonical(actual);
@@ -237,6 +255,10 @@ const entryKeysOk = (
 ): entry is { phrase: unknown; tags: unknown } =>
   Object.keys(entry).sort().join() === "phrase,tags";
 
+/** Whether the reply envelope holds exactly the picks key. */
+const replyKeysOk = (reply: object): reply is { picks: unknown } =>
+  Object.keys(reply).sort().join() === "picks";
+
 /** The raw repair reply against its items' phrases and candidate tags, for
  * the offline eval harness: parseProseRepair silently drops anything
  * invalid, so shape, phrase membership and candidate membership are graded
@@ -250,8 +272,11 @@ export function repairReplySchemaOk(
 ): { ok: true } | { ok: false; reason: string } {
   if (typeof answer !== "object" || answer === null || Array.isArray(answer))
     return { ok: false, reason: "the reply is not a JSON object" };
-  if (!("picks" in answer))
-    return { ok: false, reason: "the reply holds no picks" };
+  if (!replyKeysOk(answer))
+    return {
+      ok: false,
+      reason: `the reply holds keys ${Object.keys(answer).sort().join()}, want picks`,
+    };
   const picks = answer.picks;
   if (!Array.isArray(picks))
     return { ok: false, reason: "picks is not an array" };

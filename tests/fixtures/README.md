@@ -58,7 +58,8 @@ Every string in a line holds at most 300 characters. Every list holds at most
 - Performer and studio name values keep the member's spelling, including
   misspellings. The draft extracts; the map does provider matching.
 - Every `source` and skipped `text` is an exact contiguous substring of
-  `text`. The check folds case and whitespace only.
+  `text`. The check is exact: character for character, compared after
+  Unicode NFC on both sides — case and whitespace are not folded away.
 - Years stay within 1970..2026. A decade is a range: `"the 2010s"` is
   2010..2019, `"the 90s"` is 1990..1999.
 - The sort key `"date"` is never an expected value. Release-date wording
