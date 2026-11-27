@@ -2,8 +2,8 @@
 // expected and the actual draft. No IO and no chat: the eval script
 // (scripts/prose-eval.ts) replays tests/fixtures and reports with these
 // helpers, and tests/prose-score.test.ts pins the exact numbers. Values
-// compare after NFC, trim and lowercase; the source check mirrors cited()
-// in src/lib/prose-map.ts, so the eval accepts what production accepts.
+// compare after NFC, trim and lowercase; sources must occur exactly in the
+// text, with no normalization (stricter than cited() in src/lib/prose-map.ts).
 
 import type { ProseDraft } from "./prose-draft.ts";
 import type { RepairItem } from "./prose-repair.ts";
@@ -32,14 +32,12 @@ export function normalizeValue(s: string): string {
 const fold = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").trim();
 
 /** The member contract, verbatim: the source occurs exactly in the text —
- * the same characters, compared after Unicode NFC on both sides, nothing
- * else. This is stricter than the map's cited() downstream, whose fold is
+ * the same code points, with no case, whitespace or Unicode normalization.
+ * This is stricter than the map's cited() downstream, whose fold is
  * tolerance for display and matching, not part of the model's contract:
  * the yardstick is exact, so the gold cannot drift away from the text. */
 export function sourceInText(text: string, source: string): boolean {
-  const needle = source.normalize("NFC");
-  const haystack = text.normalize("NFC");
-  return needle !== "" && haystack.includes(needle);
+  return source !== "" && text.includes(source);
 }
 
 /** The category's values, normalized, in draft order; include flattens every

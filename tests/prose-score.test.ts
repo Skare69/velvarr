@@ -95,14 +95,15 @@ test("normalizeValue: NFC, then trim, then lowercase", () => {
   assert.equal(normalizeValue("ANAL"), "anal");
 });
 
-test("sourceInText: the source occurs exactly, after Unicode NFC", () => {
+test("sourceInText: the source occurs exactly, character for character", () => {
   assert.equal(sourceInText("watch night scenes", "night"), true);
   // The card's "occurs exactly": case and whitespace are not tolerance.
   assert.equal(sourceInText("watch NIGHT scenes", "Night"), false);
   assert.equal(sourceInText("watch night scenes", "NIGHT   scenes"), false);
-  // NFC equivalence is not a difference: the source holds a decomposed é,
-  // the text a composed one.
-  assert.equal(sourceInText("watch Amélie", "Ame\u0301lie"), true);
+  // No Unicode normalization either: a decomposed é in the source is not
+  // the composed é of the text. Exact means the same code points.
+  assert.equal(sourceInText("watch Amélie", "Ame\u0301lie"), false);
+  assert.equal(sourceInText("watch Ame\u0301lie", "Ame\u0301lie"), true);
   assert.equal(sourceInText("watch night scenes", ""), false);
   assert.equal(sourceInText("watch night scenes", "   "), false);
   assert.equal(sourceInText("short", "a much longer source phrase"), false);
