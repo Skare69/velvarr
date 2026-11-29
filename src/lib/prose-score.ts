@@ -4,8 +4,11 @@
 // helpers, and tests/prose-score.test.ts pins the exact numbers. Values
 // compare after NFC, trim and lowercase; sources must occur exactly in the
 // text, with no normalization (stricter than cited() in src/lib/prose-map.ts).
+// Every grading rule lives here (outcome classification, F1 and rate math,
+// the repair schema gate, bars), so no untested rule can sit in the script,
+// and the bar set is the card table below (DRAFT_BARS, REPAIR_BARS).
 
-import type { ProseDraft } from "./prose-draft.ts";
+import { PROSE_REPLY_NOT_JSON, type ProseDraft } from "./prose-draft.ts";
 import type { RepairItem } from "./prose-repair.ts";
 
 export type Category = "include" | "exclude" | "performers" | "studios";
@@ -317,4 +320,313 @@ export function repairReplySchemaOk(
         };
   }
   return { ok: true };
+}
+
+export type OutcomeKind = "ok" | "refused" | "invalid" | "error";
+
+/** A named chat error as the card counts it: a refusal, or a plain-text
+ * reply where JSON is expected, is a refusal; every other bad reply is
+ * invalid; everything else (transport, timeout) is an error. */
+export function classifyChatError(
+  code: string | undefined,
+  message: string,
+): Exclude<OutcomeKind, "ok"> {
+  if (code === "prose_search_refused") return "refused";
+  if (code === "prose_search_bad_reply") {
+    return message === PROSE_REPLY_NOT_JSON ? "refused" : "invalid";
+  }
+  return "error";
+}
+
+/** Replaces every occurrence of the API key with [redacted]; without a key
+ * this is the identity. */
+export function redactKey(text: string, apiKey: string | undefined): string {
+  return apiKey === undefined || apiKey === ""
+    ? text
+    : text.replaceAll(apiKey, "[redacted]");
+}
+
+export type Counts = {
+  ok: number;
+  refused: number;
+  invalid: number;
+  error: number;
+};
+export type Bar = {
+  name: string;
+  value: string;
+  threshold: string;
+  pass: boolean;
+};
+
+/** One card quality bar: `zero` compares a count with 0, `min` a rate with
+ * `min`. `card` quotes the card. */
+export type BarRow = {
+  name: string;
+  rule: "zero" | "min";
+  min?: number;
+  card: string;
+};
+
+const ZERO_ROWS: BarRow[] = [
+  { name: "schema_valid", rule: "zero", card: "schema-valid 100%" },
+  { name: "refusals", rule: "zero", card: "no refusals" },
+  { name: "transport_errors", rule: "zero", card: "every case answers" },
+];
+
+export const DRAFT_BARS: readonly BarRow[] = [
+  ...ZERO_ROWS,
+  {
+    name: "source_occurrence",
+    rule: "min",
+    min: 1,
+    card: "every source occurs in the text",
+  },
+  ...(
+    [
+      "type",
+      "sort",
+      "year",
+      "date",
+      "performersMode",
+      "studiosWithChildren",
+      "followedPerformers",
+    ] as const
+  ).map((f): BarRow => ({
+    name: `exact_${f}`,
+    rule: "min",
+    min: 0.9,
+    card: "exact fields >= 90%",
+  })),
+  ...(["include", "exclude", "performers", "studios"] as const).map(
+    (c): BarRow => ({
+      name: `f1_${c}`,
+      rule: "min",
+      min: 0.85,
+      card: "category F1 >= 0.85",
+    }),
+  ),
+  ...(["title_words", "include_grouping", "skipped"] as const).map(
+    (m): BarRow => ({
+      name: `match_${m}`,
+      rule: "min",
+      min: 0.9,
+      card: "title words, grouping, skipped >= 90%",
+    }),
+  ),
+];
+
+export const REPAIR_BARS: readonly BarRow[] = [
+  ...ZERO_ROWS,
+  { name: "f1_picks", rule: "min", min: 0.85, card: "repair picks F1 >= 0.85" },
+];
+
+const pct = (rate: number): string => `${(rate * 100).toFixed(1)}%`;
+
+/** The bars of a card table, each from its metric; a row without a metric
+ * throws, so a card bar cannot go ungraded. */
+function buildBars(
+  rows: readonly BarRow[],
+  counts: Record<string, number>,
+  rates: Record<string, number>,
+): Bar[] {
+  return rows.map((row) => {
+    if (row.rule === "zero") {
+      const count = counts[row.name];
+      if (count === undefined) throw new Error(`no metric for bar ${row.name}`);
+      return {
+        name: row.name,
+        value: String(count),
+        threshold: "= 0",
+        pass: count === 0,
+      };
+    }
+    const rate = rates[row.name];
+    const min = row.min;
+    if (rate === undefined || min === undefined) {
+      throw new Error(`no metric for bar ${row.name}`);
+    }
+    return {
+      name: row.name,
+      value: pct(rate),
+      threshold: `>= ${pct(min)}`,
+      pass: rate >= min,
+    };
+  });
+}
+
+const CATEGORIES: readonly Category[] = [
+  "include",
+  "exclude",
+  "performers",
+  "studios",
+];
+const EXACT_FIELDS: readonly ExactField[] = [
+  "type",
+  "sort",
+  "year",
+  "date",
+  "performersMode",
+  "studiosWithChildren",
+  "followedPerformers",
+];
+
+const zeroCounts = (): Counts => ({ ok: 0, refused: 0, invalid: 0, error: 0 });
+const zeroBarCounts = (counts: Counts): Record<string, number> => ({
+  schema_valid: counts.invalid,
+  refusals: counts.refused,
+  transport_errors: counts.error,
+});
+
+export type DraftResult = {
+  text: string;
+  expected: ProseDraft;
+  outcome: { kind: OutcomeKind; ms: number; draft?: ProseDraft };
+};
+
+/** Draft suite: F1 per category over summed tp/fp/fn of all cases (a case
+ * without an ok answer contributes its expected values as fn), exact-match
+ * and match rates over all cases, source occurrence over ok answers only. */
+export function gradeDraft(results: DraftResult[]) {
+  const counts = zeroCounts();
+  const f1 = Object.fromEntries(
+    CATEGORIES.map((c) => [c, { tp: 0, fp: 0, fn: 0 }]),
+  ) as Record<Category, F1Counts>;
+  const exact = Object.fromEntries(EXACT_FIELDS.map((f) => [f, 0])) as Record<
+    ExactField,
+    number
+  >;
+  const match = { titleWords: 0, includeGrouping: 0, skipped: 0 };
+  let withSources = 0;
+  const latencies: number[] = [];
+  for (const { text, expected, outcome } of results) {
+    latencies.push(outcome.ms);
+    counts[outcome.kind] += 1;
+    let actual: ProseDraft | null = null;
+    if (outcome.kind === "ok") {
+      if (outcome.draft === undefined)
+        throw new Error("an ok outcome has no draft");
+      actual = outcome.draft;
+    }
+    for (const category of CATEGORIES) {
+      const got = microF1(
+        categoryValues(expected, category),
+        actual === null ? [] : categoryValues(actual, category),
+      );
+      const sum = f1[category];
+      sum.tp += got.tp;
+      sum.fp += got.fp;
+      sum.fn += got.fn;
+    }
+    const fields = exactFields(expected, actual);
+    for (const field of EXACT_FIELDS) if (fields[field]) exact[field] += 1;
+    if (titleWordsMatch(expected, actual)) match.titleWords += 1;
+    if (includeGroupingMatch(expected, actual)) match.includeGrouping += 1;
+    if (skippedMatch(expected, actual)) match.skipped += 1;
+    if (actual !== null && allSourcesInText(text, actual)) withSources += 1;
+  }
+  const total = results.length;
+  const rate = (hits: number): number => (total === 0 ? 0 : hits / total);
+  const sourceRate = counts.ok === 0 ? 0 : withSources / counts.ok;
+  const f1Rates = Object.fromEntries(
+    CATEGORIES.map((c) => [c, f1Of(f1[c])]),
+  ) as Record<Category, number>;
+  const exactRate = Object.fromEntries(
+    EXACT_FIELDS.map((f) => [f, rate(exact[f])]),
+  ) as Record<ExactField, number>;
+  const matchRate = {
+    titleWords: rate(match.titleWords),
+    includeGrouping: rate(match.includeGrouping),
+    skipped: rate(match.skipped),
+  };
+  const rates: Record<string, number> = {
+    source_occurrence: sourceRate,
+    match_title_words: matchRate.titleWords,
+    match_include_grouping: matchRate.includeGrouping,
+    match_skipped: matchRate.skipped,
+  };
+  for (const f of EXACT_FIELDS) rates[`exact_${f}`] = exactRate[f];
+  for (const c of CATEGORIES) rates[`f1_${c}`] = f1Rates[c];
+  return {
+    cases: total,
+    counts,
+    latencyMs: {
+      p50: percentile(latencies, 50),
+      p95: percentile(latencies, 95),
+    },
+    sourceOccurrence: {
+      withAllSources: withSources,
+      ok: counts.ok,
+      rate: sourceRate,
+    },
+    f1: f1Rates,
+    exactRate,
+    matchRate,
+    bars: buildBars(DRAFT_BARS, zeroBarCounts(counts), rates),
+  };
+}
+
+export type RepairResult = {
+  no: number;
+  items: RepairItem[];
+  expected: { phrase: string; tags: string[] }[];
+  outcome: {
+    kind: OutcomeKind;
+    ms: number;
+    answer?: unknown;
+    picks?: Map<string, string[]>;
+  };
+};
+
+/** Repair suite: the raw reply itself must satisfy the schema and the
+ * candidate membership (parseProseRepair silently drops invalid entries), a
+ * failure there counts as invalid and reads as an empty answer; the F1 then
+ * sums the picks, phrases the answer invents count as fp. */
+export function gradeRepair(results: RepairResult[]) {
+  const counts = zeroCounts();
+  const pick: F1Counts = { tp: 0, fp: 0, fn: 0 };
+  const latencies: number[] = [];
+  const schemaFailures: { no: number; reason: string }[] = [];
+  const norm = (tags: string[]): string[] => tags.map(normalizeValue);
+  for (const { no, items, expected, outcome } of results) {
+    latencies.push(outcome.ms);
+    counts[outcome.kind] += 1;
+    let actual = new Map<string, string[]>();
+    if (outcome.kind === "ok") {
+      const schema = repairReplySchemaOk(outcome.answer, items);
+      if (schema.ok) {
+        actual = outcome.picks ?? actual;
+      } else {
+        counts.ok -= 1;
+        counts.invalid += 1;
+        schemaFailures.push({ no, reason: schema.reason });
+      }
+    }
+    const expectedPhrases = new Set(expected.map((e) => e.phrase));
+    for (const entry of expected) {
+      const got = microF1(
+        norm(entry.tags),
+        norm(actual.get(entry.phrase) ?? []),
+      );
+      pick.tp += got.tp;
+      pick.fp += got.fp;
+      pick.fn += got.fn;
+    }
+    for (const [phrase, tags] of actual) {
+      if (expectedPhrases.has(phrase)) continue;
+      pick.fp += microF1([], norm(tags)).fp;
+    }
+  }
+  const f1Picks = f1Of(pick);
+  return {
+    cases: results.length,
+    counts,
+    latencyMs: {
+      p50: percentile(latencies, 50),
+      p95: percentile(latencies, 95),
+    },
+    f1Picks,
+    schemaFailures,
+    bars: buildBars(REPAIR_BARS, zeroBarCounts(counts), { f1_picks: f1Picks }),
+  };
 }

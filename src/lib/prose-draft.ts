@@ -12,6 +12,10 @@ export const PROSE_TEXT_MAX = 300;
 /** Every list in the draft holds at most this many items. */
 export const PROSE_LIST_CAP = 10;
 
+/** The chat client's message for a plain-text reply where JSON is expected;
+ * the eval counts that reply as a refusal, so both import this one string. */
+export const PROSE_REPLY_NOT_JSON = "The chat model's reply is not JSON.";
+
 /** One drafted value plus `source`: the exact words of the member's text it
  * comes from. Code drops a value whose source is not in the text. */
 export type Cited<T> = { value: T; source: string };

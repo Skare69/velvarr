@@ -14,6 +14,7 @@ import {
 import {
   PROSE_DRAFT_SCHEMA,
   parseProseDraft,
+  PROSE_REPLY_NOT_JSON,
   proseSystemMessage,
   type ProseDraft,
 } from "../lib/prose-draft.ts";
@@ -270,7 +271,7 @@ function answerFromReply(bytes: Uint8Array, anthropic: boolean): unknown {
   try {
     return JSON.parse(text);
   } catch {
-    throw badReply("The chat model's reply is not JSON.");
+    throw badReply(PROSE_REPLY_NOT_JSON);
   }
 }
 
