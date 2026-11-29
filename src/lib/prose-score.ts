@@ -165,52 +165,43 @@ export function titleWordsMatch(
 }
 
 /** The set of OR groups, order-free inside and across groups, each group a
- * set of values: one sorted deduplicated join per group, then the sorted
- * deduplicated groups joined, must be equal. Empty list equals empty list. */
+ * set of values, compared through collision-free JSON set keys.
+ * Empty list equals empty list. */
 export function includeGroupingMatch(
   expected: ProseDraft,
   actual: ProseDraft | null,
 ): boolean {
   if (actual === null) return false;
+  // JSON keys, not separator joins: a joined key cannot tell no groups from
+  // one empty-valued group, and values holding the separator collide.
   const canonical = (terms: ProseDraft["include"]): string =>
-    [
-      ...new Set(
-        terms.map((term) =>
-          [
-            ...new Set(
-              term.alternatives.map((alternative) =>
-                normalizeValue(alternative.value),
-              ),
-            ),
-          ]
-            .sort()
-            .join("\u0000"),
-        ),
+    setKey(
+      terms.map((term) =>
+        setKey(term.alternatives.map((a) => normalizeValue(a.value))),
       ),
-    ]
-      .sort()
-      .join("\u0001");
+    );
   return canonical(expected.include) === canonical(actual.include);
 }
 
-/** The set of (text, reason) pairs, order-free and duplicate-free: each
- * normalized text with its reason, deduplicated, sorted and joined, must be
- * equal. */
+/** A collision-free key for a set of strings: deduplicated, sorted, and
+ * JSON-encoded, so every distinct set gets a distinct key. */
+function setKey(values: string[]): string {
+  return JSON.stringify([...new Set(values)].sort());
+}
+
+/** The set of (text, reason) pairs, order-free and duplicate-free: each pair
+ * (normalized text, reason) is JSON-encoded, so no pair collides. */
 export function skippedMatch(
   expected: ProseDraft,
   actual: ProseDraft | null,
 ): boolean {
   if (actual === null) return false;
   const canonical = (draft: ProseDraft): string =>
-    [
-      ...new Set(
-        draft.skipped.map(
-          (skip) => `${normalizeValue(skip.text)}\u0000${skip.reason}`,
-        ),
+    setKey(
+      draft.skipped.map((skip) =>
+        JSON.stringify([normalizeValue(skip.text), skip.reason]),
       ),
-    ]
-      .sort()
-      .join("\u0001");
+    );
   return canonical(expected) === canonical(actual);
 }
 

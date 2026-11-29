@@ -267,6 +267,111 @@ test("S4-1 unaddressed-send-back: draft grading uses the exact check end to end"
   assert.equal(bar(bars, "source_occurrence").pass, false);
 });
 
+test("S5-1 set-key-collision: no OR groups differ from one group with an empty value", () => {
+  const none = template(1).expected;
+  const emptyGroup = structuredClone(none);
+  emptyGroup.include = [{ alternatives: [{ value: "", source: "movies" }] }];
+  assert.equal(includeGroupingMatch(none, emptyGroup), false);
+  const sep = structuredClone(none);
+  sep.include = [
+    { alternatives: [{ value: "a", source: "movies" }] },
+    { alternatives: [{ value: "b", source: "movies" }] },
+  ];
+  const joined = structuredClone(none);
+  joined.include = [
+    { alternatives: [{ value: "a\u0001b", source: "movies" }] },
+  ];
+  assert.equal(includeGroupingMatch(sep, joined), false);
+  // End to end: 3 of 20 answers add the empty group; grouping is 85%.
+  const results = Array.from({ length: 20 }, () => perfectDraft(1));
+  for (const r of results.slice(0, 3))
+    r.outcome.draft!.include = emptyGroup.include;
+  const { bars } = gradeDraft(results);
+  assert.equal(bar(bars, "match_include_grouping").pass, false);
+});
+
+test("S5-2 set-key-collision: skipped pairs holding separator characters do not collide", () => {
+  const text = "a b a\u0000not_a_filter\u0001b";
+  const two = structuredClone(empty);
+  two.skipped = [
+    { text: "a", reason: "not_a_filter" },
+    { text: "b", reason: "unclear" },
+  ];
+  const one = structuredClone(empty);
+  one.skipped = [{ text: "a\u0000not_a_filter\u0001b", reason: "unclear" }];
+  assert.equal(skippedMatch(two, one), false);
+  const results: DraftResult[] = Array.from({ length: 20 }, () => ({
+    text,
+    expected: structuredClone(two),
+    outcome: { kind: "ok", ms: 10, draft: structuredClone(two) },
+  }));
+  for (const r of results.slice(0, 3)) r.outcome.draft = structuredClone(one);
+  assert.equal(bar(gradeDraft(results).bars, "match_skipped").pass, false);
+});
+
+test("class: set comparators agree with a reference set equality on any strings", () => {
+  // Reference: plain set-of-sets equality, no string keys at all.
+  const norm = (s: string) => s.normalize("NFC").trim().toLowerCase();
+  const sameSet = (a: string[], b: string[]) =>
+    a.every((x) => b.includes(x)) && b.every((x) => a.includes(x));
+  const groupsEqual = (a: string[][], b: string[][]) => {
+    const na = a.map((g) => g.map(norm));
+    const nb = b.map((g) => g.map(norm));
+    return (
+      na.every((g) => nb.some((h) => sameSet(g, h))) &&
+      nb.every((g) => na.some((h) => sameSet(g, h)))
+    );
+  };
+  const value = fc.oneof(
+    fc.constantFrom(
+      "",
+      "a",
+      "b",
+      "\u0000",
+      "\u0001",
+      "a\u0000b",
+      "a\u0001b",
+      ",",
+    ),
+    fc.string({ maxLength: 4 }),
+  );
+  const groups = fc.array(fc.array(value, { minLength: 1, maxLength: 3 }), {
+    maxLength: 3,
+  });
+  const asDraft = (g: string[][]): ProseDraft => ({
+    ...structuredClone(empty),
+    include: g.map((alts) => ({
+      alternatives: alts.map((v) => ({ value: v, source: "x" })),
+    })),
+  });
+  fc.assert(
+    fc.property(groups, groups, (a, b) => {
+      assert.equal(
+        includeGroupingMatch(asDraft(a), asDraft(b)),
+        groupsEqual(a, b),
+      );
+    }),
+  );
+  const reason = fc.constantFrom("not_a_filter" as const, "unclear" as const);
+  const pairs = fc.array(fc.tuple(value, reason), { maxLength: 3 });
+  const asSkipped = (
+    p: [string, "not_a_filter" | "unclear"][],
+  ): ProseDraft => ({
+    ...structuredClone(empty),
+    skipped: p.map(([text, r]) => ({ text, reason: r })),
+  });
+  const pairsEqual = (a: [string, string][], b: [string, string][]) => {
+    const has = (xs: [string, string][], [t, r]: [string, string]) =>
+      xs.some(([u, s]) => norm(u) === norm(t) && s === r);
+    return a.every((x) => has(b, x)) && b.every((x) => has(a, x));
+  };
+  fc.assert(
+    fc.property(pairs, pairs, (a, b) => {
+      assert.equal(skippedMatch(asSkipped(a), asSkipped(b)), pairsEqual(a, b));
+    }),
+  );
+});
+
 test("class: every card bar is graded and no failure passes silently", () => {
   // (a) The bar set is the card table, in order.
   assert.deepEqual(
