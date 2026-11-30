@@ -6338,8 +6338,10 @@ describe("tpdb movie merge", () => {
       });
       assert.ok(survivor, "user 2's active intent keeps the acquisition");
       assert.equal(survivor.id, acquiredA.id);
+      // The row follows the surviving intent: it now lives under B, so an
+      // undo of the merge leaves it where user 2's approval can dispatch it.
       assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_A}`,
+        `tpdb:movie:${TPDB_MERGE_B}`,
       ]);
 
       // One worker pass: exactly one add for the whole group.
@@ -6348,8 +6350,8 @@ describe("tpdb movie merge", () => {
       assert.equal(whisparrAddedMovies.length, 1);
       assert.equal(
         whisparrAddedMovies[0]?.tpdbId,
-        TPDB_MERGE_A,
-        "the group's surviving row is the add",
+        TPDB_MERGE_B,
+        "the relocated row dispatches under the surviving intent's spelling",
       );
       const observed = getAcquisitionByReference({
         provider: "tpdb",
@@ -6365,6 +6367,249 @@ describe("tpdb movie merge", () => {
       dropRequests(request2 === "" ? [request1] : [request1, request2]);
       // Leave the integration state exactly as later tests expect it: the
       // same disconnect the sibling merge tests perform.
+      await call("PATCH", "/api/admin/integrations", {
+        cookie: admin,
+        body: {
+          jellyfinUrl,
+          jellyfinExternalUrl: jellyfinUrl,
+          whisparrUrl: "",
+        },
+      });
+    }
+  });
+
+  test("unmerge leaves the relocated acquisition dispatchable on the primary", async () => {
+    await bootArmed();
+    const admin = await loginAs("owner");
+    const requester = await loginAs("member");
+    const requester2 = await loginAs("member2");
+    const saveWhisparr = await call("PATCH", "/api/admin/integrations", {
+      cookie: admin,
+      body: {
+        jellyfinUrl,
+        jellyfinExternalUrl: jellyfinUrl,
+        whisparrUrl,
+        whisparrApiKey: whisparrKey,
+        delivery: {
+          enabled: true,
+          rootFolderPath: "/movies",
+          qualityProfileId: 1,
+          searchOnAdd: true,
+        },
+        pathMappings: [
+          { whisparrPrefix: "/data/whisparr", jellyfinPrefix: "/media" },
+        ],
+      },
+    });
+    assert.equal(saveWhisparr.status, 200, await saveWhisparr.clone().text());
+    const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+    try {
+      db.prepare(
+        "DELETE FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (?, ?)",
+      ).run("tpdb", "movie", TPDB_MERGE_A, TPDB_MERGE_B);
+    } finally {
+      db.close();
+    }
+    const requestAndApprove = async (
+      cookie: string,
+      id: string,
+    ): Promise<string> => {
+      const created = await call("POST", "/api/requests", {
+        cookie,
+        body: { media: mergeRef(id) },
+      });
+      assert.equal(created.status, 201, await created.clone().text());
+      const createdBody = (await created.json()) as {
+        request: { id: string };
+      };
+      const requestId = createdBody.request.id;
+      const approved = await call("PATCH", `/api/requests/${requestId}`, {
+        cookie: admin,
+        body: { decision: "approved" },
+      });
+      assert.equal(approved.status, 200, await approved.clone().text());
+      return requestId;
+    };
+    const groupRowKeys = (states: Map<string, AcquisitionState>): string[] =>
+      [`tpdb:movie:${TPDB_MERGE_A}`, `tpdb:movie:${TPDB_MERGE_B}`].filter(
+        (key) => states.has(key),
+      );
+
+    const request1 = await requestAndApprove(requester, TPDB_MERGE_A);
+    let merged = false;
+    let request2 = "";
+    try {
+      assert.equal(
+        (await postMerge(admin, TPDB_MERGE_A, TPDB_MERGE_B)).status,
+        201,
+      );
+      merged = true;
+      request2 = await requestAndApprove(requester2, TPDB_MERGE_B);
+      const cancelled = await call("PATCH", `/api/requests/${request1}`, {
+        cookie: requester,
+        body: { decision: "cancelled" },
+      });
+      assert.equal(cancelled.status, 200, await cancelled.clone().text());
+      // Withdrawal re-pointed the undispatched row at the surviving intent.
+      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
+        `tpdb:movie:${TPDB_MERGE_B}`,
+      ]);
+
+      // The split must strand nothing: the primary keeps the work and can
+      // still dispatch it; the cancelled alias keeps nothing.
+      assert.equal((await unmerge(admin, TPDB_MERGE_A)).status, 200);
+      merged = false;
+      const owned = getAcquisitionByReference({
+        provider: "tpdb",
+        kind: "movie",
+        id: TPDB_MERGE_B,
+      });
+      assert.ok(owned, "the primary owns the acquisition after the split");
+      assert.equal(owned.state, "unsent");
+      assert.equal(
+        getAcquisitionByReference({
+          provider: "tpdb",
+          kind: "movie",
+          id: TPDB_MERGE_A,
+        }),
+        null,
+        "the cancelled alias holds nothing",
+      );
+
+      const pass = await runDueWork();
+      assert.equal(pass.delivered, 1);
+      assert.equal(whisparrAddedMovies.length, 1);
+      assert.equal(whisparrAddedMovies[0]?.tpdbId, TPDB_MERGE_B);
+      const observed = getAcquisitionByReference({
+        provider: "tpdb",
+        kind: "movie",
+        id: TPDB_MERGE_B,
+      });
+      assert.ok(observed);
+      assert.equal(observed.state, "monitoring");
+    } finally {
+      whisparrAddedMovies.length = 0;
+      if (merged) await unmerge(admin, TPDB_MERGE_A);
+      dropRequests(request2 === "" ? [request1] : [request1, request2]);
+      await call("PATCH", "/api/admin/integrations", {
+        cookie: admin,
+        body: {
+          jellyfinUrl,
+          jellyfinExternalUrl: jellyfinUrl,
+          whisparrUrl: "",
+        },
+      });
+    }
+  });
+
+  test("unmerge before any cancel forks the shared acquisition for both approvals", async () => {
+    await bootArmed();
+    const admin = await loginAs("owner");
+    const requester = await loginAs("member");
+    const requester2 = await loginAs("member2");
+    const saveWhisparr = await call("PATCH", "/api/admin/integrations", {
+      cookie: admin,
+      body: {
+        jellyfinUrl,
+        jellyfinExternalUrl: jellyfinUrl,
+        whisparrUrl,
+        whisparrApiKey: whisparrKey,
+        delivery: {
+          enabled: true,
+          rootFolderPath: "/movies",
+          qualityProfileId: 1,
+          searchOnAdd: true,
+        },
+        pathMappings: [
+          { whisparrPrefix: "/data/whisparr", jellyfinPrefix: "/media" },
+        ],
+      },
+    });
+    assert.equal(saveWhisparr.status, 200, await saveWhisparr.clone().text());
+    const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+    try {
+      db.prepare(
+        "DELETE FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (?, ?)",
+      ).run("tpdb", "movie", TPDB_MERGE_A, TPDB_MERGE_B);
+    } finally {
+      db.close();
+    }
+    const requestAndApprove = async (
+      cookie: string,
+      id: string,
+    ): Promise<string> => {
+      const created = await call("POST", "/api/requests", {
+        cookie,
+        body: { media: mergeRef(id) },
+      });
+      assert.equal(created.status, 201, await created.clone().text());
+      const createdBody = (await created.json()) as {
+        request: { id: string };
+      };
+      const requestId = createdBody.request.id;
+      const approved = await call("PATCH", `/api/requests/${requestId}`, {
+        cookie: admin,
+        body: { decision: "approved" },
+      });
+      assert.equal(approved.status, 200, await approved.clone().text());
+      return requestId;
+    };
+    const groupRowKeys = (states: Map<string, AcquisitionState>): string[] =>
+      [`tpdb:movie:${TPDB_MERGE_A}`, `tpdb:movie:${TPDB_MERGE_B}`].filter(
+        (key) => states.has(key),
+      );
+
+    const request1 = await requestAndApprove(requester, TPDB_MERGE_A);
+    let merged = false;
+    let request2 = "";
+    try {
+      assert.equal(
+        (await postMerge(admin, TPDB_MERGE_A, TPDB_MERGE_B)).status,
+        201,
+      );
+      merged = true;
+      request2 = await requestAndApprove(requester2, TPDB_MERGE_B);
+      // Both approvals are active when the split happens: the one shared
+      // row must come out as one row per still-approved record, so neither
+      // approval strands after later independent cancels.
+      assert.equal((await unmerge(admin, TPDB_MERGE_A)).status, 200);
+      merged = false;
+      const rowA = getAcquisitionByReference({
+        provider: "tpdb",
+        kind: "movie",
+        id: TPDB_MERGE_A,
+      });
+      const rowB = getAcquisitionByReference({
+        provider: "tpdb",
+        kind: "movie",
+        id: TPDB_MERGE_B,
+      });
+      assert.ok(rowA, "the merged-away approval keeps its work");
+      assert.ok(rowB, "the primary's approval owns its own row");
+      assert.notEqual(rowA.id, rowB.id);
+      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
+        `tpdb:movie:${TPDB_MERGE_A}`,
+        `tpdb:movie:${TPDB_MERGE_B}`,
+      ]);
+
+      // Cancelling one side withdraws only its own row now.
+      const cancelled = await call("PATCH", `/api/requests/${request1}`, {
+        cookie: requester,
+        body: { decision: "cancelled" },
+      });
+      assert.equal(cancelled.status, 200, await cancelled.clone().text());
+      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
+        `tpdb:movie:${TPDB_MERGE_B}`,
+      ]);
+
+      const pass = await runDueWork();
+      assert.equal(pass.delivered, 1);
+      assert.equal(whisparrAddedMovies.length, 1);
+      assert.equal(whisparrAddedMovies[0]?.tpdbId, TPDB_MERGE_B);
+    } finally {
+      whisparrAddedMovies.length = 0;
+      if (merged) await unmerge(admin, TPDB_MERGE_A);
+      dropRequests(request2 === "" ? [request1] : [request1, request2]);
       await call("PATCH", "/api/admin/integrations", {
         cookie: admin,
         body: {

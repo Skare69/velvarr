@@ -199,9 +199,11 @@ type Statements = {
   decideRequest: StatementSync;
   cancelOwnRequest: StatementSync;
   countActiveRequestsExcept: StatementSync;
+  listActiveRequestsForIdentity: StatementSync;
   countRequestsByAccount: StatementSync;
   hasEligibleRequester: StatementSync;
   insertAcquisition: StatementSync;
+  relocateUndispatchedAcquisition: StatementSync;
   insertCarriedImported: StatementSync;
   repairImportedFacts: StatementSync;
   getAcquisition: StatementSync;
@@ -790,6 +792,9 @@ function S(): Statements {
       countActiveRequestsExcept: d.prepare(
         "SELECT COUNT(*) AS n FROM requests WHERE provider = ? AND kind = ? AND external_id = ? AND decision IN ('pending', 'approved') AND id != ?",
       ),
+      listActiveRequestsForIdentity: d.prepare(
+        "SELECT id, external_id, created_at FROM requests WHERE provider = ? AND kind = ? AND external_id = ? AND decision IN ('pending', 'approved') AND id != ?",
+      ),
       countRequestsByAccount: d.prepare(
         "SELECT account_id, COUNT(*) AS n FROM requests GROUP BY account_id",
       ),
@@ -798,6 +803,13 @@ function S(): Statements {
       ),
       insertAcquisition: d.prepare(
         "INSERT OR IGNORE INTO acquisitions (id, instance_id, provider, kind, external_id, state, due_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ),
+      // VELV-317: withdrawal kept the group's row alive through another
+      // id's intent — re-point the undispatched row at that intent's
+      // spelling, so an undo of the merge leaves it where an active
+      // approval can still reach and dispatch it.
+      relocateUndispatchedAcquisition: d.prepare(
+        "UPDATE acquisitions SET external_id = ?, updated_at = ? WHERE id = ? AND state IN ('unsent', 'blocked') AND claim_token IS NULL AND attempt_token IS NULL AND submitted_at IS NULL",
       ),
       // An imported row carried to a new identity keeps its observed facts;
       // due_at stays NULL so the row is never scheduled again.
@@ -3030,14 +3042,30 @@ function getAcquisitionInMergeGroup(
   return undefined;
 }
 
+/** withdrawUndispatched's row predicate: never sent, never claimed, never
+ * attempted — work a relocation or fork can still re-point safely. */
+function isUndispatched(row: AcquisitionRow): boolean {
+  return (
+    (row.state === "unsent" || row.state === "blocked") &&
+    row.claim_token === null &&
+    row.attempt_token === null &&
+    row.submitted_at === null
+  );
+}
+
 /** Last-withdrawal suppression, shared by cancelRequest and the decline
  * branch of decideRequest: only undispatched work — state 'unsent' or
  * 'blocked', no claim, no attempt, no submission — and only when no other
  * active intent remains for this identity's merge group (VELV-317: a
  * request stored under any group id counts, so cancelling one user's
  * request never withdraws the row another group member still wants).
- * Runs inside the caller's transaction; a later approval re-inserts the
- * row through INSERT OR IGNORE. */
+ * When the row survives only through another id's intent, the undispatched
+ * row is re-pointed at the earliest surviving intent's spelling: while the
+ * merge link holds that is invisible, and an undo of the merge then leaves
+ * the work where an active approval can still reach and dispatch it. A
+ * dispatched or observed row never moves — its history stays with the id
+ * that actually talked to Whisparr. Runs inside the caller's transaction;
+ * a later approval re-inserts the row through INSERT OR IGNORE. */
 function withdrawIfLastIntent(row: RequestRow): void {
   const instance = getConfig()?.whisparr?.instanceId;
   if (instance === undefined) return;
@@ -3050,6 +3078,9 @@ function withdrawIfLastIntent(row: RequestRow): void {
     ...movieMergeGroupIds(row.provider, row.kind, row.external_id),
   ].filter((id) => id === row.external_id || id.toLowerCase() !== spelling);
   let active = 0;
+  let ownActive = 0;
+  const survivors: { external_id: string; created_at: number; id: string }[] =
+    [];
   for (const groupId of new Set(ids)) {
     const count = S().countActiveRequestsExcept.get(
       row.provider,
@@ -3058,16 +3089,37 @@ function withdrawIfLastIntent(row: RequestRow): void {
       row.id,
     ) as { n: number };
     active += count.n;
-    if (active > 0) break;
+    if (groupId === row.external_id) ownActive += count.n;
+    if (count.n > 0 && groupId !== row.external_id) {
+      survivors.push(
+        ...(S().listActiveRequestsForIdentity.all(
+          row.provider,
+          row.kind,
+          groupId,
+          row.id,
+        ) as { external_id: string; created_at: number; id: string }[]),
+      );
+    }
   }
+  const shared = getAcquisitionInMergeGroup(
+    instance,
+    row.provider,
+    row.kind,
+    row.external_id,
+  );
   if (active === 0) {
-    const shared = getAcquisitionInMergeGroup(
-      instance,
-      row.provider,
-      row.kind,
-      row.external_id,
-    );
     if (shared !== undefined) S().withdrawUndispatched.run(shared.id);
+    return;
+  }
+  if (shared !== undefined && ownActive === 0 && survivors.length > 0) {
+    survivors.sort(
+      (a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : 1),
+    );
+    S().relocateUndispatchedAcquisition.run(
+      survivors[0]!.external_id,
+      Date.now(),
+      shared.id,
+    );
   }
 }
 
@@ -3642,10 +3694,72 @@ export function recordMovieMerge(
   });
 }
 
-/** Deletes the one link row; every stored reference reads the old way again.
- *  Returns false when no link exists. */
+/** Deletes the one link row; every stored reference reads the old way
+ * again. Returns false when no link exists. The split repairs shared
+ * acquisition work in the same transaction (VELV-317): while the link
+ * held, one undispatched row served every alias's active approval, and
+ * after the delete the aliases are separate records again — so each alias
+ * that still holds an active approved request and no row of its own gets a
+ * fork of the undispatched row, or its approval could never dispatch.
+ * Dispatched or observed rows never fork: Whisparr already holds the add
+ * under the holding id, and a copy would only decay to a proven absence. */
 export function removeMovieMerge(mergedId: string): boolean {
-  return Number(S().deleteMovieMerge.run(mergedId.toLowerCase()).changes) > 0;
+  const folded = mergedId.toLowerCase();
+  const d = open();
+  return inTransaction(d, () => {
+    // The former group must be resolved before the delete: afterwards the
+    // merged-away id's group is itself alone.
+    const group = movieMergeGroupIds("tpdb", "movie", folded);
+    const removed = Number(S().deleteMovieMerge.run(folded).changes) > 0;
+    if (removed) repairSplitAcquisitions(group);
+    return removed;
+  });
+}
+
+/** The unmerge half of VELV-317: fork the group's one undispatched row for
+ * every former alias that holds an active approved request and no row of
+ * its own. Merges exist only for tpdb movies, so provider and kind are
+ * fixed here. Runs inside removeMovieMerge's transaction. */
+function repairSplitAcquisitions(group: string[]): void {
+  const instance = getConfig()?.whisparr?.instanceId;
+  if (instance === undefined) return;
+  const rows = new Map(
+    group.map((id) => [
+      id,
+      S().getAcquisitionByIdentity.get(instance, "tpdb", "movie", id) as
+        AcquisitionRow | undefined,
+    ]),
+  );
+  let source: AcquisitionRow | undefined;
+  for (const row of rows.values()) {
+    if (row !== undefined && isUndispatched(row)) {
+      source = row;
+      break;
+    }
+  }
+  if (source === undefined) return;
+  const now = Date.now();
+  for (const id of group) {
+    if (rows.get(id) !== undefined) continue;
+    const active = S().listActiveRequestsForIdentity.all(
+      "tpdb",
+      "movie",
+      id,
+      "",
+    ) as { id: string }[];
+    if (active.length === 0) continue;
+    S().insertAcquisition.run(
+      randomUUID(),
+      instance,
+      "tpdb",
+      "movie",
+      id,
+      source.state,
+      source.due_at,
+      source.created_at,
+      now,
+    );
+  }
 }
 
 /** The one merge link whose merged-away id is `mergedId`, or null. */
