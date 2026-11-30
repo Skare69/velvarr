@@ -2974,12 +2974,24 @@ export function getRequest(id: string, viewer: Account): RequestRecord {
  * every provider and kind except tpdb movies) instead of a full history
  * scan. */
 export function hasEligibleRequester(media: MediaReference): boolean {
-  const row = S().hasEligibleRequester.get(
-    media.provider,
-    media.kind,
+  // The exact stored spelling joins the merge-group walk (VELV-317): an
+  // approved request under any group id keeps the shared acquisition
+  // dispatchable. Its own case variants do not (migration 16 keeps
+  // same-identity spellings as distinct identities).
+  const spelling = media.id.toLowerCase();
+  const ids = [
     media.id,
-  ) as { eligible: number };
-  return row.eligible === 1;
+    ...movieMergeGroupIds(media.provider, media.kind, media.id),
+  ].filter((id) => id === media.id || id.toLowerCase() !== spelling);
+  for (const groupId of new Set(ids)) {
+    const row = S().hasEligibleRequester.get(
+      media.provider,
+      media.kind,
+      groupId,
+    ) as { eligible: number };
+    if (row.eligible === 1) return true;
+  }
+  return false;
 }
 
 /** The instance's acquisition row for one identity's merge group: the
