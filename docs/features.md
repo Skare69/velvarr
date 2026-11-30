@@ -9,9 +9,9 @@
 - **Jellyfin availability** for each user, and watch links without credentials.
 - **Performer follows** across both providers, with a Following view and a Discover rail.
 - **Studios:** open Studios from the sidebar or the mobile More menu to browse studios in recent releases.
-- **Preferences:** open Preferences from the sidebar, the mobile More menu, or the account menu to edit hidden tags and Discover shelf order while keeping your place.
+- **Preferences:** open Preferences from the account menu to edit hidden tags and Discover shelf order while keeping your place.
 - **Similar titles** for movies and scenes, and **Often appears with** for performers.
-- **Possible duplicate movies:** TPDB movie details compare hashes or cast, year, tags, duration, and poster similarity. Copy a manual report with both TPDB links. A user with the merge grant can merge the pair in Velvarr.
+- **Possible duplicate movies:** TPDB movie details compare hashes or cast, year, tags, duration, and poster similarity. An administrator can submit the merge to TPDB. Other users copy a manual report with both TPDB links, and a user with the merge grant can merge the pair in Velvarr.
 - **Performer match suggestions:** a performer page that shows only TPDB or only StashDB searches the other provider by name and aliases. It compares profile links, birth date, gender, height, eye color, and other published facts, and shows a score with the evidence. Select **Merge** to join the two entries for your account. Velvarr never merges on its own. The check reads at most 10 search results.
 - **Update notice** when a newer GitHub release is available.
 - [Optional Discord notifications](configuration.md#discord-notifications) use Settings → Connections → Discord. Save changes without a restart. Checks never post channel messages.
@@ -67,8 +67,17 @@ Poster dHash distance must be at most ten bits out of 64.
 Titles and studios can differ, so translated releases can qualify.
 
 Hidden-tag preferences suppress candidates. A complete check without matches shows no notice.
-For a possible duplicate, select **Copy report** and submit the text on TPDB yourself.
-TPDB links require website sign-in. Velvarr never submits a report to TPDB.
+If you are not an administrator, select **Copy report** and submit the text on TPDB yourself.
+TPDB links require website sign-in.
+
+### Submit a merge to TPDB (administrators)
+
+An administrator selects **Submit merge to TPDB** on the duplicate notice.
+Velvarr fills TPDB's merge form, and TPDB records the merge under the account of the stored TPDB key.
+The viewed record merges into the record that the administrator picks.
+Write merge notes for TPDB's moderators in the form.
+A merge that TPDB already confirmed shows its submission date instead of the form.
+When TPDB refuses a submission, the notice shows **Copy report** again.
 
 ## Merge duplicate TPDB movies in Velvarr
 
