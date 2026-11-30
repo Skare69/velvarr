@@ -34,6 +34,7 @@ import {
   upsertCatalogRecord,
   listMovieMergesFor,
   recordTpdbMergeSubmission,
+  getTpdbMergeSubmission,
 } from "../../../../server/storage.ts";
 import {
   canMergeDuplicates,
@@ -144,8 +145,10 @@ async function performerMatchesRoute(
 }
 
 /** Admin-only: TPDB records the merge under the stored key's account. The
- * viewed record (source) merges into `target`. Only a submission TPDB
- * confirmed is stored, so the duplicate check never claims one it did not. */
+ * viewed record (source) merges into `target`. A confirmed submission and an
+ * unknown result both store a row (the row's state says which), so a reload
+ * shows the lock instead of a fresh form and the duplicate check never
+ * claims a merge TPDB did not confirm. */
 async function mergeRoute(
   ctx: AuthContext,
   request: Request,
@@ -175,9 +178,37 @@ async function mergeRoute(
       "A record cannot merge into itself.",
     );
   }
-  const result = await submitTpdbMovieMerge(source, target, notes);
-  recordTpdbMergeSubmission(source, target, ctx.account.id, result.message);
-  return json(result);
+  // One submission per pair, in either direction, whatever its state: a
+  // repeat or reverse posts a second form with TPDB's moderators, and an
+  // unknown result may already hold TPDB's merge.
+  const existing = getTpdbMergeSubmission(source, target);
+  if (existing !== null) {
+    throw new AppError(
+      409,
+      "merge_already_submitted",
+      existing.state === "unknown"
+        ? "An earlier submit for this pair left TPDB's answer unknown, so this pair stays locked. Check both records on TPDB."
+        : "A TPDB merge for this pair is already submitted.",
+    );
+  }
+  try {
+    const result = await submitTpdbMovieMerge(source, target, notes);
+    recordTpdbMergeSubmission(source, target, ctx.account.id, result.message);
+    return json(result);
+  } catch (error) {
+    // After the form POST left, a lost answer is not a refusal: persist the
+    // unknown marker so a reload shows the lock instead of a fresh form.
+    if (error instanceof AppError && error.code === "tpdb_merge_unknown") {
+      recordTpdbMergeSubmission(
+        source,
+        target,
+        ctx.account.id,
+        null,
+        "unknown",
+      );
+    }
+    throw error;
+  }
 }
 
 // The grant check sits before any parsing or upstream work: a session

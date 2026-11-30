@@ -63,7 +63,7 @@ import { parseDiscordWebhook } from "../lib/discord-settings.ts";
 
 // Schema identity: application_id spells 'VLVR', user_version is the schema version.
 const APP_ID = 0x564c5652;
-const SCHEMA_VERSION = 18;
+const SCHEMA_VERSION = 19;
 // ponytail: fixed 7-day session TTL; make it an env knob only if an operator asks.
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const BUSY_TIMEOUT_MS = 5000;
@@ -550,6 +550,16 @@ const MIGRATIONS: Record<number, string> = {
       PRIMARY KEY (source_id, target_id)
     );
   `,
+  19: `
+    -- Additive: the submission's exit state at write time. 'confirmed'
+    -- rows are merges TPDB acknowledged; 'unknown' rows are submits whose
+    -- form POST left without TPDB's word, so the duplicate check keeps the
+    -- form locked instead of offering a blind resubmit. Rows written by
+    -- migration 18 and earlier were stored only after TPDB confirmed, so
+    -- 'confirmed' is the honest default.
+    ALTER TABLE tpdb_merge_submissions
+      ADD COLUMN state TEXT NOT NULL DEFAULT 'confirmed';
+  `,
 };
 
 let db: DatabaseSync | null = null;
@@ -987,10 +997,10 @@ function S(): Statements {
       ),
       listAllMovieMerges: d.prepare("SELECT merged_id FROM movie_merges"),
       putTpdbMergeSubmission: d.prepare(
-        "INSERT INTO tpdb_merge_submissions (source_id, target_id, submitted_by, submitted_at, message) VALUES (?, ?, ?, ?, ?) ON CONFLICT (source_id, target_id) DO UPDATE SET submitted_by = excluded.submitted_by, submitted_at = excluded.submitted_at, message = excluded.message",
+        "INSERT INTO tpdb_merge_submissions (source_id, target_id, submitted_by, submitted_at, message, state) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (source_id, target_id) DO UPDATE SET submitted_by = excluded.submitted_by, submitted_at = excluded.submitted_at, message = excluded.message, state = excluded.state",
       ),
       getTpdbMergeSubmission: d.prepare(
-        "SELECT source_id, submitted_at, message FROM tpdb_merge_submissions WHERE (source_id = ? AND target_id = ?) OR (source_id = ? AND target_id = ?) ORDER BY submitted_at DESC LIMIT 1",
+        "SELECT source_id, submitted_at, message, state FROM tpdb_merge_submissions WHERE (source_id = ? AND target_id = ?) OR (source_id = ? AND target_id = ?) ORDER BY submitted_at DESC LIMIT 1",
       ),
     };
   }
@@ -3591,13 +3601,16 @@ export function listMovieMergesFor(primaryId: string): string[] {
   ).map((row) => row.merged_id);
 }
 
-/** Stores a TPDB merge submission that TPDB confirmed: `sourceId` merges
- *  into `targetId` on TPDB. A resubmit of the same direction replaces it. */
+/** Stores a TPDB merge submission row: `sourceId` merges into `targetId`
+ *  on TPDB. `state` says what the row knows: "confirmed" after TPDB's own
+ *  word, "unknown" when the form POST left without TPDB's answer. A row
+ *  exists once per (source, target) pair; a rewrite replaces it. */
 export function recordTpdbMergeSubmission(
   sourceId: string,
   targetId: string,
   submittedBy: string,
   message: string | null,
+  state: "confirmed" | "unknown" = "confirmed",
 ): void {
   S().putTpdbMergeSubmission.run(
     sourceId.toLowerCase(),
@@ -3605,25 +3618,38 @@ export function recordTpdbMergeSubmission(
     submittedBy,
     Date.now(),
     message,
+    state,
   );
 }
 
-/** The newest confirmed TPDB merge submission for the pair, in either
- *  direction, or null. */
+/** The newest TPDB merge submission for the pair, in either direction, or
+ *  null. `state` distinguishes a TPDB-confirmed merge from a submit whose
+ *  result TPDB never stated; both lock the pair against a resubmit. */
 export function getTpdbMergeSubmission(
   a: string,
   b: string,
-): { sourceId: string; submittedAt: number; message: string | null } | null {
+): {
+  sourceId: string;
+  submittedAt: number;
+  message: string | null;
+  state: "confirmed" | "unknown";
+} | null {
   const x = a.toLowerCase();
   const y = b.toLowerCase();
   const row = S().getTpdbMergeSubmission.get(x, y, y, x) as
-    | { source_id: string; submitted_at: number; message: string | null }
+    | {
+        source_id: string;
+        submitted_at: number;
+        message: string | null;
+        state: "confirmed" | "unknown";
+      }
     | undefined;
   return row
     ? {
         sourceId: row.source_id,
         submittedAt: row.submitted_at,
         message: row.message,
+        state: row.state,
       }
     : null;
 }

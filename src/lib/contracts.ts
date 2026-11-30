@@ -508,12 +508,16 @@ export type DuplicateMovieMatch = {
    * id of the record it merged into. The pair stays visible for undo. */
   mergedInto?: string;
   /** Present when Velvarr already submitted a TPDB merge for this pair, in
-   * either direction, and TPDB confirmed it. `sourceId` is the record that
-   * merges away on TPDB. Velvarr cannot read TPDB's moderation state. */
+   * either direction. `sourceId` is the record that merges away on TPDB.
+   * `state` says what the submission knows: "confirmed" when TPDB
+   * acknowledged the merge, "unknown" when the form POST left without
+   * TPDB's answer — both keep the form locked. Velvarr cannot read TPDB's
+   * moderation state. */
   tpdbMerge?: {
     sourceId: string;
     submittedAt: number;
     message: string | null;
+    state: "confirmed" | "unknown";
   };
 };
 

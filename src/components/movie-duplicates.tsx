@@ -86,22 +86,46 @@ type MergeState =
   | { kind: "busy" }
   | { kind: "done"; message: string | null }
   | { kind: "failed"; error: string }
-  | { kind: "unknown"; error: string };
+  | { kind: "unknown"; error: string }
+  | { kind: "already"; error: string };
 
 const SUBMITTED_FMT = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
 });
 
-/** A merge TPDB already confirmed for this pair: no second form, because a
- * resubmit files a second request with TPDB's moderators. */
+/** A merge submission for this pair: confirmed by TPDB, or submitted
+ * without TPDB's confirmation. Either way no second form: a resubmit files
+ * a second request with TPDB's moderators. */
 function MergeSubmitted({
   movie,
   submitted,
+  tpdbUrl,
 }: {
   movie: CatalogDetail;
   submitted: NonNullable<DuplicateMovieMatch["tpdbMerge"]>;
+  tpdbUrl: string;
 }) {
   const mine = submitted.sourceId === movie.reference.id.toLowerCase();
+  if (submitted.state === "unknown")
+    return (
+      <p role="alert" className="cat-note">
+        Merge submitted to TPDB on {SUBMITTED_FMT.format(submitted.submittedAt)}
+        , but TPDB never confirmed the result:{" "}
+        {mine
+          ? "this record merges into the other record."
+          : "the other record merges into this record."}{" "}
+        Check the{" "}
+        <a
+          className="underline"
+          href={tpdbUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          other record on TPDB
+        </a>
+        . Velvarr keeps this pair locked and offers no second form.
+      </p>
+    );
   return (
     <p role="status" className="cat-note">
       Merge submitted to TPDB on {SUBMITTED_FMT.format(submitted.submittedAt)}:{" "}
@@ -138,10 +162,14 @@ function MergeForm({
       setState({ kind: "done", message: res.message });
     } catch (err) {
       const code = err instanceof ApiError ? err.code : "network";
-      setState({
-        kind: mergeNotSubmitted(code) ? "failed" : "unknown",
-        error: messageOf(err),
-      });
+      if (code === "merge_already_submitted") {
+        setState({ kind: "already", error: messageOf(err) });
+      } else {
+        setState({
+          kind: mergeNotSubmitted(code) ? "failed" : "unknown",
+          error: messageOf(err),
+        });
+      }
     }
   }
   if (state.kind === "done")
@@ -166,6 +194,12 @@ function MergeForm({
           other record on TPDB
         </a>{" "}
         before you submit it again.
+      </p>
+    );
+  if (state.kind === "already")
+    return (
+      <p role="status" className="cat-note">
+        {state.error}
       </p>
     );
   const busy = state.kind === "busy";
@@ -326,7 +360,11 @@ function DuplicateNotice({
   const actions = (
     <div className="dup-actions">
       {match.tpdbMerge ? (
-        <MergeSubmitted movie={movie} submitted={match.tpdbMerge} />
+        <MergeSubmitted
+          movie={movie}
+          submitted={match.tpdbMerge}
+          tpdbUrl={match.tpdbUrl}
+        />
       ) : isAdmin ? (
         <MergeForm movie={movie} match={match} report={report} />
       ) : (

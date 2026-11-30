@@ -212,6 +212,10 @@ const VELV318_PAIR1_PRIMARY = "3e3f4041-0000-0000-0000-000000000404";
 const VELV318_PAIR1_MERGED = "3e3f4041-0000-0000-0000-000000000403";
 const VELV318_PAIR2_PRIMARY = "3e3f4041-0000-0000-0000-000000000405";
 const VELV318_PAIR2_MERGED = "3e3f4041-0000-0000-0000-000000000406";
+// Submission rows persist across the file, so every sub-test that stores
+// one submits its own pair from this band's free ids.
+const mergePairId = (n: number) =>
+  `2a2b3c4d-0000-0000-0e57-${String(n).padStart(12, "0")}`;
 // The library grouping test's second Jellyfin movie: its file is the one
 // Whisparr files under the primary, so the collapsed pair keeps this tile.
 const LIBRARY_TWIN_ITEM = "8".repeat(32);
@@ -800,6 +804,8 @@ type MergeMode =
   | "errorAfterSuccess";
 type MergeFixture = {
   mode: MergeMode;
+  sourceId: string;
+  targetId: string;
   targetStatus: number;
   targetRow: Record<string, unknown>;
   sessionStatus: number;
@@ -828,8 +834,8 @@ async function tpdbMergeHandler(
   res: ServerResponse,
   p: string,
 ): Promise<boolean> {
-  const target = `/movies/${DUPLICATE_CANDIDATE}`;
-  const form = `/movies/${DUPLICATE_SOURCE}/merge`;
+  const target = `/movies/${merge.targetId}`;
+  const form = `/movies/${merge.sourceId}/merge`;
   if (p !== target && p !== form) return false;
   const header = (name: string) => {
     const value = req.headers[name];
@@ -1160,9 +1166,11 @@ async function tpdbHandler(
   if (duplicateFixture) {
     // The movie-merge test's source id serves the fixture source too: its
     // plain detail row has no performer, which would skip the metadata rule.
+    // The marker test's flipped view reads its pair target as the source.
     if (
       p === `/movies/${DUPLICATE_SOURCE}` ||
-      p === `/movies/${TPDB_MERGE_B}`
+      p === `/movies/${TPDB_MERGE_B}` ||
+      p === `/movies/${mergePairId(38)}`
     ) {
       return json(res, 200, { data: duplicateFixture.source });
     }
@@ -5925,6 +5933,7 @@ describe("tpdb movie merge", () => {
       assert.equal(submitted?.sourceId, TPDB_MERGE_A.toLowerCase());
       assert.equal(submitted?.message, null);
       assert.equal(typeof submitted?.submittedAt, "number");
+      assert.equal(submitted?.state, "confirmed");
     } finally {
       // The poster download above hit the tpdb fixture's image branch and
       // left its auth probe set; the artwork test below pins "unset".
@@ -14633,6 +14642,8 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
     resetMetaCache();
     mergeFixture = {
       mode: "ok",
+      sourceId: DUPLICATE_SOURCE,
+      targetId: DUPLICATE_CANDIDATE,
       targetStatus: 200,
       targetRow: { ...tpdbMovieRow(DUPLICATE_CANDIDATE), _id: 5388830 },
       sessionStatus: 200,
@@ -14643,6 +14654,15 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
       requests: [],
       ...patch,
     };
+    // The target read must answer the pair's own record: its id has to
+    // match the requested target, so a moved pair gets a matching row
+    // (the numeric _id stays 5388830). An explicit targetRow patch wins.
+    if (patch.targetRow === undefined) {
+      mergeFixture.targetRow = {
+        ...tpdbMovieRow(mergeFixture.targetId),
+        _id: 5388830,
+      };
+    }
     return mergeFixture;
   };
   const submit = (payload: unknown = body, cookie = owner, route = path) =>
@@ -14695,17 +14715,25 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
     });
 
     await t.test(
-      "a refused or unknown submit stores no submission",
+      "a rejected submit stores nothing; an unknown submit stores the unknown marker",
       async () => {
-        arm({ mode: "invalid" });
-        await fails(422, "tpdb_merge_rejected");
-        arm({ mode: "down" });
-        await fails(502, "tpdb_merge_unknown");
+        const source = mergePairId(10);
+        const target = mergePairId(11);
+        const route = at(`tpdb/movie/${source}`);
+        arm({ mode: "invalid", sourceId: source, targetId: target });
+        await fails(422, "tpdb_merge_rejected", { target, notes }, route);
         assert.equal(
-          getTpdbMergeSubmission(DUPLICATE_SOURCE, DUPLICATE_CANDIDATE),
+          getTpdbMergeSubmission(source, target),
           null,
           "the duplicate check never claims a merge TPDB did not confirm",
         );
+        arm({ mode: "down", sourceId: source, targetId: target });
+        await fails(502, "tpdb_merge_unknown", { target, notes }, route);
+        const stored = getTpdbMergeSubmission(source, target);
+        assert.equal(stored?.sourceId, source.toLowerCase());
+        assert.equal(stored?.message, null);
+        assert.equal(stored?.state, "unknown");
+        assert.equal(typeof stored?.submittedAt, "number");
       },
     );
 
@@ -14744,19 +14772,33 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
         );
         assert.equal(stored?.sourceId, DUPLICATE_SOURCE.toLowerCase());
         assert.equal(stored?.message, "Merge request submitted");
+        assert.equal(stored?.state, "confirmed");
       },
     );
 
     await t.test("2xx JSON answers carry TPDB's message or null", async () => {
-      arm({ mode: "json200" });
-      const queued = await submit({
-        target: DUPLICATE_CANDIDATE,
-        notes: "x".repeat(2000),
+      arm({
+        mode: "json200",
+        sourceId: mergePairId(12),
+        targetId: mergePairId(13),
       });
+      const queued = await submit(
+        { target: mergePairId(13), notes: "x".repeat(2000) },
+        owner,
+        at(`tpdb/movie/${mergePairId(12)}`),
+      );
       assert.equal(queued.status, 200);
       assert.deepEqual(await queued.json(), { message: "Merge queued" });
-      arm({ mode: "empty200" });
-      const empty = await submit();
+      arm({
+        mode: "empty200",
+        sourceId: mergePairId(14),
+        targetId: mergePairId(15),
+      });
+      const empty = await submit(
+        { target: mergePairId(15), notes },
+        owner,
+        at(`tpdb/movie/${mergePairId(14)}`),
+      );
       assert.equal(empty.status, 200);
       assert.deepEqual(await empty.json(), { message: null });
     });
@@ -14764,9 +14806,12 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
     await t.test(
       "lost or refused site session names tpdb_merge_session",
       async () => {
+        const source = mergePairId(16);
+        const target = mergePairId(17);
+        const route = at(`tpdb/movie/${source}`);
         for (const mode of ["csrf", "login"] as const) {
-          const fx = arm({ mode });
-          await fails(502, "tpdb_merge_session");
+          const fx = arm({ mode, sourceId: source, targetId: target });
+          await fails(502, "tpdb_merge_session", { target, notes }, route);
           assert.equal(posts(fx).length, 1, mode);
         }
         const noSession: Partial<MergeFixture>[] = [
@@ -14774,24 +14819,41 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
           { sessionCookies: [] },
         ];
         for (const patch of noSession) {
-          const fx = arm(patch);
-          await fails(502, "tpdb_merge_session");
+          const fx = arm({ sourceId: source, targetId: target, ...patch });
+          await fails(502, "tpdb_merge_session", { target, notes }, route);
           assert.equal(posts(fx).length, 0, "no POST without a site session");
         }
-        const gone = arm({ sessionStatus: 404 });
-        await fails(404, "catalog_not_found");
+        const gone = arm({
+          sessionStatus: 404,
+          sourceId: source,
+          targetId: target,
+        });
+        await fails(404, "catalog_not_found", { target, notes }, route);
         assert.equal(posts(gone).length, 0);
       },
     );
 
     await t.test("TPDB rejections name TPDB's reason", async () => {
-      arm({ mode: "invalid" });
-      const invalid = await fails(422, "tpdb_merge_rejected");
+      const source = mergePairId(18);
+      const target = mergePairId(19);
+      const route = at(`tpdb/movie/${source}`);
+      arm({ mode: "invalid", sourceId: source, targetId: target });
+      const invalid = await fails(
+        422,
+        "tpdb_merge_rejected",
+        { target, notes },
+        route,
+      );
       assert.ok(invalid.startsWith("TPDB rejected the merge: "), invalid);
       assert.ok(invalid.includes("The scene id field is required."), invalid);
       for (const mode of ["flashError", "errorAfterSuccess"] as const) {
-        arm({ mode });
-        const flash = await fails(422, "tpdb_merge_rejected");
+        arm({ mode, sourceId: source, targetId: target });
+        const flash = await fails(
+          422,
+          "tpdb_merge_rejected",
+          { target, notes },
+          route,
+        );
         assert.ok(flash.startsWith("TPDB rejected the merge: "), flash);
         assert.ok(flash.includes("Already merged"), `${mode}: ${flash}`);
       }
@@ -14800,8 +14862,19 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
     await t.test(
       "an outage before the form POST is upstream_unavailable",
       async () => {
-        const fx = arm({ targetStatus: 500 });
-        await fails(502, "upstream_unavailable");
+        const source = mergePairId(20);
+        const target = mergePairId(21);
+        const fx = arm({
+          targetStatus: 500,
+          sourceId: source,
+          targetId: target,
+        });
+        await fails(
+          502,
+          "upstream_unavailable",
+          { target, notes },
+          at(`tpdb/movie/${source}`),
+        );
         assert.equal(posts(fx).length, 0);
       },
     );
@@ -14815,15 +14888,15 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
     await t.test(
       "failures after the form POST leave the outcome unknown",
       async () => {
-        for (const mode of [
-          "down",
-          "lost",
-          "confirmLost",
-          "confirm503",
-          "offOrigin",
-          "noFlash",
+        for (const [mode, sourceId, targetId] of [
+          ["down", mergePairId(22), mergePairId(23)],
+          ["lost", mergePairId(24), mergePairId(25)],
+          ["confirmLost", mergePairId(26), mergePairId(27)],
+          ["confirm503", mergePairId(28), mergePairId(29)],
+          ["offOrigin", mergePairId(30), mergePairId(31)],
+          ["noFlash", mergePairId(32), mergePairId(33)],
         ] as const) {
-          const fx = arm({ mode });
+          const fx = arm({ mode, sourceId, targetId });
           const fetched: string[] = [];
           const realFetch = globalThis.fetch;
           globalThis.fetch = ((
@@ -14835,7 +14908,12 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
           }) as typeof fetch;
           let message: string;
           try {
-            message = await fails(502, "tpdb_merge_unknown");
+            message = await fails(
+              502,
+              "tpdb_merge_unknown",
+              { target: targetId, notes },
+              at(`tpdb/movie/${sourceId}`),
+            );
           } finally {
             globalThis.fetch = realFetch;
           }
@@ -14845,6 +14923,9 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
           for (const url of fetched) {
             assert.equal(new URL(url).origin, new URL(tpdbUrl).origin, mode);
           }
+          const stored = getTpdbMergeSubmission(sourceId, targetId);
+          assert.equal(stored?.state, "unknown", mode);
+          assert.equal(stored?.sourceId, sourceId.toLowerCase(), mode);
         }
       },
     );
@@ -14852,12 +14933,25 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
     await t.test(
       "target record read decides before any site call",
       async () => {
-        const missing = arm({ targetStatus: 404 });
-        await fails(404, "catalog_not_found");
+        const source = mergePairId(34);
+        const target = mergePairId(35);
+        const route = at(`tpdb/movie/${source}`);
+        const missing = arm({
+          targetStatus: 404,
+          sourceId: source,
+          targetId: target,
+        });
+        await fails(404, "catalog_not_found", { target, notes }, route);
         assert.equal(posts(missing).length, 0);
-        assert.ok(!missing.requests.some((r) => r.path === form));
-        const noId = arm({ targetRow: tpdbMovieRow(DUPLICATE_CANDIDATE) });
-        await fails(502, "upstream_bad_response");
+        assert.ok(
+          !missing.requests.some((r) => r.path === `/movies/${source}/merge`),
+        );
+        const noId = arm({
+          targetRow: tpdbMovieRow(DUPLICATE_CANDIDATE),
+          sourceId: source,
+          targetId: target,
+        });
+        await fails(502, "upstream_bad_response", { target, notes }, route);
         assert.equal(posts(noId).length, 0);
         const other = arm({
           targetRow: {
@@ -14865,9 +14959,147 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
             id: TPDB_MOVIE,
             _id: 5388830,
           },
+          sourceId: source,
+          targetId: target,
         });
-        await fails(502, "upstream_bad_response");
+        await fails(502, "upstream_bad_response", { target, notes }, route);
         assert.equal(posts(other).length, 0);
+      },
+    );
+
+    await t.test(
+      "a stored submission locks the pair: repeat and reverse submit are 409 before any upstream call",
+      async () => {
+        const a = mergePairId(36);
+        const b = mergePairId(37);
+        const fx = arm({ sourceId: a, targetId: b });
+        assert.equal(
+          (await submit({ target: b, notes }, owner, at(`tpdb/movie/${a}`)))
+            .status,
+          200,
+        );
+        assert.equal(getTpdbMergeSubmission(a, b)?.state, "confirmed");
+        const calls = tpdbFx.calls;
+        const requestCount = fx.requests.length;
+        await fails(
+          409,
+          "merge_already_submitted",
+          { target: b, notes },
+          at(`tpdb/movie/${a}`),
+        );
+        await fails(
+          409,
+          "merge_already_submitted",
+          { target: a, notes },
+          at(`tpdb/movie/${b}`),
+        );
+        assert.equal(tpdbFx.calls, calls, "no upstream call on a 409");
+        assert.equal(
+          fx.requests.length,
+          requestCount,
+          "no fixture request after the first submit",
+        );
+        assert.equal(posts(fx).length, 1);
+      },
+    );
+
+    await t.test(
+      "an unknown submit locks the pair and both duplicate checks carry the unknown marker",
+      async (t) => {
+        const source = TPDB_MERGE_B;
+        const target = mergePairId(38);
+        // The poster-distance evidence downloads the candidate's artwork;
+        // the same fixture redirect the duplicates suite uses.
+        const realFetch = globalThis.fetch;
+        t.mock.method(
+          globalThis,
+          "fetch",
+          (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = input instanceof Request ? input.url : String(input);
+            return realFetch(
+              url === "https://cdn.theporndb.net/duplicate-poster.png"
+                ? `${tpdbUrl}/duplicate-poster.png`
+                : input,
+              init,
+            );
+          },
+        );
+        artworkSources.set(
+          "/duplicate-poster.png",
+          await sharp({
+            create: {
+              width: 32,
+              height: 48,
+              channels: 3,
+              background: "#506070",
+            },
+          })
+            .png()
+            .toBuffer(),
+        );
+        duplicateFixture = {
+          source: duplicateMovieRow(source),
+          candidates: [duplicateMovieRow(target)],
+          failMetadata: false,
+          hashReads: 0,
+        };
+        try {
+          arm({ mode: "down", sourceId: source, targetId: target });
+          await fails(
+            502,
+            "tpdb_merge_unknown",
+            { target, notes },
+            at(`tpdb/movie/${source}`),
+          );
+          // The merge fixture's target read would answer `/movies/<target>`
+          // ahead of the duplicate fixture, so drop it after the submit;
+          // the 409 resubmit below fires before any upstream call.
+          mergeFixture = undefined;
+          resetMetaCache();
+          const page = (await (
+            await call("GET", `/api/catalog/tpdb/movie/${source}/duplicates`, {
+              cookie: owner,
+            })
+          ).json()) as DuplicateMoviesResponse;
+          const match = page.matches.find((m) => m.reference.id === target);
+          assert.ok(match, "the submitted pair stays listed");
+          assert.equal(match.tpdbMerge?.sourceId, source.toLowerCase());
+          assert.equal(match.tpdbMerge?.state, "unknown");
+          assert.equal(match.tpdbMerge?.message, null);
+          assert.equal(typeof match.tpdbMerge?.submittedAt, "number");
+          // The same row reaches the other record's page, flipped.
+          duplicateFixture = {
+            source: duplicateMovieRow(target),
+            candidates: [duplicateMovieRow(source)],
+            failMetadata: false,
+            hashReads: 0,
+          };
+          resetMetaCache();
+          const flipped = (await (
+            await call("GET", `/api/catalog/tpdb/movie/${target}/duplicates`, {
+              cookie: owner,
+            })
+          ).json()) as DuplicateMoviesResponse;
+          const mirror = flipped.matches.find((m) => m.reference.id === source);
+          assert.ok(mirror, "the pair stays listed from the target page");
+          assert.equal(mirror.tpdbMerge?.sourceId, source.toLowerCase());
+          assert.equal(mirror.tpdbMerge?.state, "unknown");
+          assert.equal(mirror.tpdbMerge?.message, null);
+          assert.equal(typeof mirror.tpdbMerge?.submittedAt, "number");
+          await fails(
+            409,
+            "merge_already_submitted",
+            { target, notes },
+            at(`tpdb/movie/${source}`),
+          );
+        } finally {
+          // The poster download above hit the tpdb fixture's image branch
+          // and left its auth probe set; the artwork test below pins
+          // "unset".
+          tpdbFx.imageAuth = "unset";
+          duplicateFixture = undefined;
+          resetMetaCache();
+        }
       },
     );
   } finally {

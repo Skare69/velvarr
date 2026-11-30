@@ -136,6 +136,10 @@ const DROP_MIGRATION_15 = "ALTER TABLE accounts DROP COLUMN prose_search;";
 // A rewind below version 18 must shed migration 18's submissions table, or
 // replaying it fails as a duplicate.
 const DROP_MIGRATION_18 = "DROP TABLE IF EXISTS tpdb_merge_submissions;";
+// A rewind below version 19 must shed migration 19's state column, or
+// replaying its ADD COLUMN fails as a duplicate.
+const DROP_MIGRATION_19 =
+  "ALTER TABLE tpdb_merge_submissions DROP COLUMN state;";
 // A rewind below version 17 must shed migration 17's merge link table and
 // grant column, or replaying them fails as duplicates. Every such rewind is
 // also below 18, so it sheds migration 18 first.
@@ -1428,7 +1432,7 @@ test("v1 database migrates in place preserving config, accounts, sessions, and g
   ).user_version;
   raw.close();
   // Schema 16 folds stored provider ids to lowercase.
-  assert.equal(version, 18, "v1 database must migrate to the current schema");
+  assert.equal(version, 19, "v1 database must migrate to the current schema");
   assert.equal(owner.proseSearch, false, "migrated accounts start ungranted");
   // A v1 database never contained the removal tables (current migration 5
   // creates none), so nothing here can assert about them; the schema-10 test
@@ -1655,7 +1659,7 @@ test("a schema-10 database migrates to 11: every removal object is dropped, rows
   );
   assert.equal(
     versionRow.user_version,
-    18,
+    19,
     "schema 10 database must migrate to the current schema",
   );
   assert.ok(
@@ -2128,7 +2132,7 @@ test("migration 16 keeps every row: the contacted acquisition and both shadows s
     user_version: number;
   };
   check.close();
-  assert.equal(versionRow.user_version, 18);
+  assert.equal(versionRow.user_version, 19);
   assert.equal(
     mixed.n,
     2,
@@ -2139,6 +2143,47 @@ test("migration 16 keeps every row: the contacted acquisition and both shadows s
   assert.ok(acq, "the folded lookup still resolves the contacted row");
   assert.equal(acq.state, "monitoring");
   assert.equal(acq.media.id, SCENE.id);
+});
+
+test("migration 19 adds the submission state: pre-existing rows read confirmed", () => {
+  const dir = freshDir();
+  storage.bootstrap(deliveryConfig(true), ownerUser(), "jf-owner-token");
+  const owner = storage.getAccount(ownerUser().id) as Account;
+  const a = "2a2b3c4d-0000-0000-0e57-000000000101";
+  const b = "2a2b3c4d-0000-0000-0e57-000000000102";
+  storage.recordTpdbMergeSubmission(a, b, owner.id, "Merge request submitted");
+  storage.closeStorage();
+
+  // Rewind to the pre-state schema; migration 19 replays on the next open.
+  const rewind = new DatabaseSync(join(dir, "velvarr.sqlite"));
+  rewind.exec(DROP_MIGRATION_19);
+  rewind.exec("PRAGMA user_version = 18");
+  rewind.close();
+
+  assert.equal(storage.isInitialized(), true);
+  const submitted = storage.getTpdbMergeSubmission(a, b);
+  assert.ok(submitted, "the submission row survives the migration");
+  assert.equal(submitted.message, "Merge request submitted");
+  assert.equal(
+    submitted.state,
+    "confirmed",
+    "rows that predate the state column were stored only after TPDB confirmed",
+  );
+  // Both states write on the migrated schema.
+  storage.recordTpdbMergeSubmission(
+    "2a2b3c4d-0000-0000-0e57-000000000103",
+    "2a2b3c4d-0000-0000-0e57-000000000104",
+    owner.id,
+    null,
+    "unknown",
+  );
+  assert.equal(
+    storage.getTpdbMergeSubmission(
+      "2a2b3c4d-0000-0000-0e57-000000000103",
+      "2a2b3c4d-0000-0000-0e57-000000000104",
+    )?.state,
+    "unknown",
+  );
 });
 
 test("migration 16 keeps an uppercase request spelling its acquisition still carries", () => {
@@ -3796,7 +3841,7 @@ test("migration 13 admits failed_permanent and preserves acquisition rows", () =
     const versionRow = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(versionRow.user_version, 18);
+    assert.equal(versionRow.user_version, 19);
     // The fabricated row survives the rebuild intact.
     const row = raw
       .prepare(
@@ -5386,7 +5431,7 @@ test("migration 14 adds the request indexes to a schema 13 database and keeps ev
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 18);
+    assert.equal(version.user_version, 19);
     const present = (
       raw
         .prepare(
@@ -5432,7 +5477,7 @@ test("migration 15 adds the natural-language search grant to a schema 14 databas
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 18);
+    assert.equal(version.user_version, 19);
     const column = (
       raw.prepare("PRAGMA table_info(accounts)").all() as {
         name: string;
@@ -5491,7 +5536,7 @@ test("migration 17 adds the merge grant and movie merge links to a schema 16 dat
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 18);
+    assert.equal(version.user_version, 19);
     const column = (
       raw.prepare("PRAGMA table_info(accounts)").all() as {
         name: string;
@@ -5563,7 +5608,7 @@ test("migration 18 adds TPDB merge submissions to a schema 17 database; a pair r
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 18);
+    assert.equal(version.user_version, 19);
   } finally {
     raw.close();
   }
