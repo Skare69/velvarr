@@ -6824,6 +6824,164 @@ describe("tpdb movie merge", () => {
     }
   });
 
+  // Shared rig for the merged-enumeration pins: Whisparr + path mappings
+  // feed the library catalog enrichment, the original row's file is filed
+  // under the merged-away record (A) and the twin's under the primary (B),
+  // so grouping has a real pair to collapse. restore() leaves the fixture
+  // rows, the merge state and the shared caches exactly as later tests
+  // expect them (same discipline as the pins above).
+  const armMergedEnumeration = async (
+    admin: string,
+    items: (typeof fx.items)[number][],
+  ): Promise<{ merge: () => Promise<void>; restore: () => Promise<void> }> => {
+    const saveWhisparr = await call("PATCH", "/api/admin/integrations", {
+      cookie: admin,
+      body: {
+        jellyfinUrl,
+        jellyfinExternalUrl: jellyfinUrl,
+        whisparrUrl,
+        whisparrApiKey: whisparrKey,
+        pathMappings: [
+          { whisparrPrefix: "/data/whisparr", jellyfinPrefix: "/media" },
+        ],
+      },
+    });
+    assert.equal(saveWhisparr.status, 200, await saveWhisparr.clone().text());
+    const originalEntry = whisparrMovies[0]!;
+    const originalWhisparrLength = whisparrMovies.length;
+    const originalItems = fx.items;
+    whisparrMovies[0] = {
+      ...originalEntry,
+      tpdbId: TPDB_MERGE_A,
+      foreignId: `tpdbId:${TPDB_MERGE_A}`,
+    };
+    whisparrMovies.push({
+      id: 416,
+      title: "Bravo Movie",
+      monitored: true,
+      path: `/data/whisparr/${LIBRARY_TWIN_ITEM}.mkv`,
+      hasFile: true,
+      movieFileId: 10,
+      sizeOnDisk: 500_000_000,
+      added: "2026-09-15T12:00:00Z",
+      tmdbId: 0,
+      tpdbId: TPDB_MERGE_B,
+      foreignId: `tpdbId:${TPDB_MERGE_B}`,
+      itemType: "movie",
+      statistics: { movieFileCount: 1, sizeOnDisk: 500_000_000 },
+    });
+    fx.items = items;
+    let merged = false;
+    const merge = async (): Promise<void> => {
+      resetMovieListCache();
+      assert.equal(
+        (await postMerge(admin, TPDB_MERGE_A, TPDB_MERGE_B)).status,
+        201,
+      );
+      merged = true;
+      resetMovieListCache();
+    };
+    const restore = async (): Promise<void> => {
+      fx.items = originalItems;
+      whisparrMovies[0] = originalEntry;
+      whisparrMovies.length = originalWhisparrLength;
+      if (merged) await unmerge(admin, TPDB_MERGE_A);
+      resetMovieListCache();
+      await call("GET", `/api/library/${ITEM_MOVIE}`, { cookie: admin });
+      await call("PATCH", "/api/admin/integrations", {
+        cookie: admin,
+        body: {
+          jellyfinUrl,
+          jellyfinExternalUrl: jellyfinUrl,
+          whisparrUrl: "",
+        },
+      });
+    };
+    return { merge, restore };
+  };
+
+  test("a merged library page reads fixed chunks, not one walk per client page", async () => {
+    // The old merge branch looped listLibraryItems with the client's page
+    // size, and every loop step without a library re-walked from row 0, so
+    // a 121-chunk library failed every page with pagination_too_deep and
+    // small limits multiplied the reads. The enumeration reads MERGE_CHUNK
+    // rows per library once, capped at the same 120-read ceiling, and the
+    // page past the cap is a named partial instead of a refusal.
+    await bootArmed();
+    const admin = await loginAs("owner");
+    const BULK_ROWS = 121 * 60;
+    const bulk = Array.from({ length: BULK_ROWS }, (_, i) => ({
+      Id: `${"c".repeat(28)}${i.toString(16).padStart(4, "0")}`,
+      Name: `Bulk Movie ${String(i).padStart(5, "0")}`,
+      libraryId: MOVIES_LIB,
+    }));
+    const { merge, restore } = await armMergedEnumeration(admin, [
+      ...fx.items,
+      { Id: LIBRARY_TWIN_ITEM, Name: "Bravo Movie", libraryId: MOVIES_LIB },
+      ...bulk,
+    ]);
+    try {
+      await merge();
+      const readsBefore = fx.sweepHits;
+      const res = await call("GET", "/api/library", { cookie: admin });
+      assert.equal(res.status, 200, await res.clone().text());
+      const walked = fx.sweepHits - readsBefore;
+      const page = (await res.json()) as {
+        items: { id: string }[];
+        total: number;
+        truncated?: true;
+      };
+      // Linear in N/60: at most one chunk read per 60 rows across the
+      // grants; the old per-client-page walk needed thousands here.
+      const chunks = Math.ceil(7263 / 60);
+      assert.ok(
+        walked <= chunks + 2,
+        `expected at most ${chunks + 2} chunk reads, saw ${walked}`,
+      );
+      assert.ok(walked > 100, "expected the real enumeration, not a stub");
+      // 121 chunks are needed and the walk stops at its 120-read cap: the
+      // page answers from the rows read and names the cut.
+      assert.equal(page.truncated, true);
+      assert.equal(page.items.length, 24);
+      // The pair collapsed inside the read rows to the kept record's tile.
+      assert.equal(page.items[0]!.id, LIBRARY_TWIN_ITEM);
+      assert.equal(page.total, 120 * 60 - 1);
+      const ids = new Set(page.items.map((item) => item.id));
+      assert.ok(!ids.has(ITEM_MOVIE), "the merged-away row left the page");
+    } finally {
+      await restore();
+    }
+  });
+
+  test("limit=1 with a merge present reads the same chunks as limit=60", async () => {
+    await bootArmed();
+    const admin = await loginAs("owner");
+    const { merge, restore } = await armMergedEnumeration(admin, [
+      ...fx.items,
+      { Id: LIBRARY_TWIN_ITEM, Name: "Bravo Movie", libraryId: MOVIES_LIB },
+    ]);
+    try {
+      await merge();
+      const readsAt = async (limit: number): Promise<number> => {
+        const before = fx.sweepHits;
+        const res = await call("GET", `/api/library?limit=${limit}`, {
+          cookie: admin,
+        });
+        assert.equal(res.status, 200, await res.clone().text());
+        await res.json();
+        return fx.sweepHits - before;
+      };
+      // One MERGE_CHUNK read per granted library whatever the page asks
+      // for; the client's limit only decides the served window.
+      const oneByOne = await readsAt(1);
+      const sixty = await readsAt(60);
+      assert.equal(oneByOne, sixty);
+      assert.equal(oneByOne, 2);
+    } finally {
+      await restore();
+    }
+  });
+
   test("availability walks the merge group: a file attributed to the merged-away id answers the kept record", async () => {
     await bootArmed();
     const admin = await loginAs("owner");

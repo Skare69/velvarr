@@ -748,6 +748,106 @@ async function mergeAcrossLibraries(
   };
 }
 
+/** Full enumeration for merged-library pages: a merged pair can straddle any
+ * page boundary, so the caller needs the grouped list before it can slice a
+ * window. Reads each granted library in fixed MERGE_CHUNK rows through the
+ * scoped fetchItems path — never the client's page size — sorts the rows
+ * with the merge comparator, and enriches once, so a page costs at most
+ * MERGE_MAX_WALK_READS serial Jellyfin reads whatever the client asks for
+ * (VELV-243). Past the read cap the walk stops and `truncated` says so: the
+ * page answers from the rows read and never claims the unread tail. */
+export async function enumerateLibraryItems(
+  config: IntegrationConfig,
+  userToken: string,
+  account: Account,
+  query: {
+    search: string;
+    libraryId?: string;
+    sort?: "dateAdded";
+  },
+): Promise<{ items: LibraryItem[]; truncated: boolean }> {
+  requireJellyfinConfig(config);
+  const search =
+    typeof query.search === "string" ? query.search.trim().slice(0, 200) : "";
+
+  // An empty grant set is a configured fact, not a reason to widen scope:
+  // it yields an empty page without touching Jellyfin at all.
+  const libraryIds = effectiveLibraries(config, account);
+  if (libraryIds.length === 0) return { items: [], truncated: false };
+
+  // A request for a library outside the grant intersection is refused before
+  // any upstream traffic, and an empty grant set never widens to all
+  // libraries.
+  let scopedLibraryId: string | undefined;
+  if (query.libraryId !== undefined) {
+    scopedLibraryId = normalizeItemId(query.libraryId);
+    if (!libraryIds.includes(scopedLibraryId)) {
+      throw new AppError(
+        403,
+        "library_denied",
+        "That library is not available to this account.",
+      );
+    }
+  }
+  const targets =
+    scopedLibraryId !== undefined ? [scopedLibraryId] : libraryIds;
+
+  // Each per-library stream must arrive in the merge comparator's order, so
+  // the dateAdded walk re-fetches with the server's DateCreated ordering —
+  // the same stream shape listRecentlyAddedItems relies on.
+  const sortOverrides =
+    query.sort === "dateAdded"
+      ? {
+          sortBy: "DateCreated",
+          sortOrder: "Descending",
+          extraFields: "DateCreated",
+        }
+      : {};
+  const before =
+    query.sort === "dateAdded" ? compareByDateCreatedDesc : compareItems;
+
+  // Warm the Whisparr movie list while Jellyfin answers: the enrichment
+  // below shares this in-flight fetch instead of paying a second one.
+  prefetchWhisparrMovieList(config);
+  const user = await getCurrentUser(config, userToken);
+
+  const dtos: BaseItemDto[] = [];
+  let reads = 0;
+  let truncated = false;
+  for (const libraryId of targets) {
+    let cursor = 0;
+    let total = Number.POSITIVE_INFINITY;
+    while (cursor < total) {
+      if (reads >= MERGE_MAX_WALK_READS) {
+        truncated = true;
+        break;
+      }
+      reads += 1;
+      const page = await fetchItems(config, userToken, user.id, {
+        parentId: libraryId,
+        startIndex: cursor,
+        limit: MERGE_CHUNK,
+        search,
+        ...sortOverrides,
+      });
+      dtos.push(...page.items);
+      if (page.items.length < MERGE_CHUNK) break;
+      cursor += MERGE_CHUNK;
+      total = page.total;
+    }
+    if (truncated) break;
+  }
+  // Per-library server order is not global order; the comparator the
+  // grouped page is served in applies over the whole walk.
+  dtos.sort(before);
+  const items = await withSceneIdentity(
+    config,
+    dtos,
+    dtos.map((dto) => mapLibraryItem(dto, user, config, undefined)),
+  );
+  return { items, truncated };
+}
+
 export async function listLibraryItems(
   config: IntegrationConfig,
   userToken: string,

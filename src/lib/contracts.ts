@@ -860,6 +860,9 @@ export type LibraryPage = {
   total: number;
   start: number;
   limit: number;
+  /** Present only when the merged walk hit its read cap: the page holds the
+   * grouped rows that were read, not the unread tail. */
+  truncated?: true;
 };
 
 export type Session = {

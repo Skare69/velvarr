@@ -1,9 +1,10 @@
 import { requireId, queryInt } from "../parse.ts";
 import { createHash } from "node:crypto";
 import { type AuthContext, json } from "../admission.ts";
-import type { LibraryItem, MediaReference } from "../../../../lib/contracts.ts";
+import type { MediaReference } from "../../../../lib/contracts.ts";
 import { AppError } from "../../../../server/http.ts";
 import {
+  enumerateLibraryItems,
   getLibraryImage,
   getLibraryItem,
   listLibraries,
@@ -76,35 +77,31 @@ export async function libraryPage(
     return json({ ...page, items: groupMergedLibraryItems(page.items) });
   }
   // A merged pair can straddle page boundaries, so grouping inside one page
-  // would still show both tiles. Enumerate the Jellyfin items fully, group
-  // the raw list, then serve the requested window with the grouped total.
-  // ponytail: a homelab library is small; a tenant-scale library needs a
-  // grouped cursor instead of full enumeration.
-  const query = {
-    search,
-    ...(libraryId !== undefined ? { libraryId } : {}),
-    ...(sortParam === "dateAdded" ? { sort: "dateAdded" as const } : {}),
-  };
-  const raw: LibraryItem[] = [];
-  let cursor = 0;
-  let upstreamTotal = Number.POSITIVE_INFINITY;
-  while (cursor < upstreamTotal) {
-    const page = await listLibraryItems(ctx.config, ctx.token, ctx.account, {
-      start: cursor,
-      limit,
-      ...query,
-    });
-    raw.push(...page.items);
-    if (page.items.length < limit) break;
-    cursor += limit;
-    upstreamTotal = page.total;
-  }
-  const grouped = groupMergedLibraryItems(raw);
+  // would still show both tiles: enumerate every granted library once, in
+  // fixed upstream chunks that do not depend on the client's page size,
+  // group the enriched rows, then serve the requested window. The walk cap
+  // bounds a page at MERGE_MAX_WALK_READS serial reads; past the cap the
+  // page answers from the rows read and names the cut (`truncated`) instead
+  // of failing the page or claiming the unread tail.
+  // ponytail: every page still pays one full walk; a tenant-scale library
+  // needs a grouped cursor instead of full enumeration.
+  const { items, truncated } = await enumerateLibraryItems(
+    ctx.config,
+    ctx.token,
+    ctx.account,
+    {
+      search,
+      ...(libraryId !== undefined ? { libraryId } : {}),
+      ...(sortParam === "dateAdded" ? { sort: "dateAdded" as const } : {}),
+    },
+  );
+  const grouped = groupMergedLibraryItems(items);
   return json({
     items: grouped.slice(start, start + limit),
     total: grouped.length,
     start,
     limit,
+    ...(truncated ? { truncated: true } : {}),
   });
 }
 
