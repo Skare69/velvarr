@@ -166,6 +166,7 @@ export function LibraryView() {
     items: LibraryItem[];
     total: number;
     stalled: boolean;
+    truncated: boolean;
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [gridError, setGridError] = useState<string | null>(null);
@@ -190,7 +191,12 @@ export function LibraryView() {
         if (seqRef.current !== seq) return;
         setAcc((prev) => {
           if (mode === "reset" || prev === null)
-            return { items: page.items, total: page.total, stalled: false };
+            return {
+              items: page.items,
+              total: page.total,
+              stalled: false,
+              truncated: page.truncated === true,
+            };
           const added = page.items.filter(
             (it) => !prev.items.some((p) => p.id === it.id),
           );
@@ -203,6 +209,7 @@ export function LibraryView() {
             // pagination, or the sentinel re-fires forever (same guard as
             // the browse grid).
             stalled: added.length === 0,
+            truncated: prev.truncated || page.truncated === true,
           };
         });
       } catch (e) {
@@ -354,11 +361,19 @@ export function LibraryView() {
               Jellyfin still is centre-cropped to about the middle third of
               its width by object-fit: cover. Upgrade path: per-item aspect
               detection from the Jellyfin image tags. */}
-            {/* The count leads the grid; Jellyfin's total is exact. */}
+            {/* The count leads the grid; Jellyfin's total is exact, except
+                past the merged walk cap where the notice under it names the
+                cut instead of showing the capped count as complete. */}
             <p className="mb-3 text-sm text-muted" role="status">
               {new Intl.NumberFormat().format(acc.total)}{" "}
               {acc.total === 1 ? "item" : "items"}
             </p>
+            {acc.truncated && (
+              <p className="mb-3 text-sm text-muted" role="status">
+                More items exist past this list.
+                {!libraryId && " Filter by a library to browse deeper."}
+              </p>
+            )}
             <div className="poster-grid">
               {wholeRows(items, cols, hasMore).map((it) => {
                 const open = () => setP({ item: it.id }, { push: true });
