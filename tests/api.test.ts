@@ -200,6 +200,11 @@ const TPDB_MOVIE9 = "2a2b3c4d-0000-0000-0000-000000000009";
 const TPDB_MERGE_A = "2a2b3c4d-0000-0000-0e57-000000000001";
 const TPDB_MERGE_B = "2a2b3c4d-0000-0000-0e57-000000000002";
 const TPDB_MERGE_C = "2a2b3c4d-0000-0000-0e57-000000000003";
+// VELV-318's browse-filter pair: the request and its acquisition are stored
+// under the merged-away id, while browse lists only the primary. Fresh band
+// and ids — no other test's stored row, intent, link or fixture touches them.
+const VELV318_PRIMARY = "3e3f4041-0000-0000-0000-000000000401";
+const VELV318_MERGED = "3e3f4041-0000-0000-0000-000000000402";
 // The library grouping test's second Jellyfin movie: its file is the one
 // Whisparr files under the primary, so the collapsed pair keeps this tile.
 const LIBRARY_TWIN_ITEM = "8".repeat(32);
@@ -1529,6 +1534,12 @@ async function tpdbHandler(
     return json(res, 200, { data: tpdbMovieRow(TPDB_MERGE_B) });
   if (p === `/movies/${TPDB_MERGE_C}`)
     return json(res, 200, { data: tpdbMovieRow(TPDB_MERGE_C) });
+  // VELV-318's pair: mergeMovies reads both details before it stores the
+  // link, so both ids must be fetchable here too.
+  if (p === `/movies/${VELV318_PRIMARY}`)
+    return json(res, 200, { data: tpdbMovieRow(VELV318_PRIMARY) });
+  if (p === `/movies/${VELV318_MERGED}`)
+    return json(res, 200, { data: tpdbMovieRow(VELV318_MERGED) });
   json(res, 404, {});
 }
 
@@ -17023,6 +17034,97 @@ test("browse Requested/Received filters follow the account's requests and import
     assert.equal(err.code, "invalid_query");
     assert.match(err.message, /requested must be one of: yes, no\./);
   } finally {
+    extraTpdbMovies = [];
+    resetMetaCache();
+  }
+});
+
+// VELV-318: the filters must walk the movie merge group. A request filed
+// and imported under B reads as requested/received for the primary A the
+// browse grid shows after B merges into A, so the grids can no longer
+// contradict the detail page's "Request approved". Fresh ids — the 3e3f4041
+// band carries no other test's rows.
+test("browse Requested/Received filters resolve a merged pair through its primary", async () => {
+  await boot();
+  const owner = await loginAs("owner");
+  const PRIMARY = VELV318_PRIMARY;
+  const MERGED_AWAY = VELV318_MERGED;
+  extraTpdbMovies = [PRIMARY, MERGED_AWAY].map((id) => ({
+    ...tpdbMovieRow(id),
+    tags: [],
+  }));
+  resetMetaCache();
+  let merged = false;
+  try {
+    // The request and its acquisition are stored under the merged-away id:
+    // the user asked for B, Whisparr imported B, then B merged into A.
+    const filed = await call("POST", "/api/requests", {
+      cookie: owner,
+      body: { media: { provider: "tpdb", kind: "movie", id: MERGED_AWAY } },
+    });
+    assert.equal(filed.status, 201, await filed.clone().text());
+    const acq = getAcquisitionByReference({
+      provider: "tpdb",
+      kind: "movie",
+      id: MERGED_AWAY,
+    });
+    assert.ok(acq, "the approved request opened an acquisition");
+    recordAcquisitionObservation(acq.id, {
+      state: "imported",
+      item: {
+        whisparrId: 301,
+        path: "/data/whisparr/velv301.mkv",
+        title: "Merged Import",
+      },
+    });
+    assert.equal(
+      (
+        await call(
+          "POST",
+          `/api/catalog/tpdb/movie/${MERGED_AWAY}/velvarr-merge`,
+          {
+            cookie: owner,
+            body: { primary: { provider: "tpdb", kind: "movie", id: PRIMARY } },
+          },
+        )
+      ).status,
+      201,
+    );
+    merged = true;
+    resetMetaCache();
+
+    const idsFor = async (qs: string): Promise<Set<string>> => {
+      const res = await call("GET", `/api/browse?type=movie&${qs}`, {
+        cookie: owner,
+      });
+      assert.equal(res.status, 200, qs);
+      const page = (await res.json()) as BrowsePageBody;
+      assert.deepEqual(page.errors, [], qs);
+      const mine = new Set([PRIMARY, MERGED_AWAY]);
+      return new Set(
+        page.items
+          .map((item) => refOf(item)?.id)
+          .filter((id): id is string => id !== undefined && mine.has(id)),
+      );
+    };
+    // The grid shows only the primary, and the stored-under-B state
+    // answers for it.
+    assert.deepEqual(await idsFor("requested=yes"), new Set([PRIMARY]));
+    assert.deepEqual(await idsFor("received=yes"), new Set([PRIMARY]));
+    assert.deepEqual(await idsFor("requested=no"), new Set());
+    assert.deepEqual(await idsFor("received=no"), new Set());
+    // No filter: A alone — the merged-away row never lists.
+    assert.deepEqual(await idsFor(""), new Set([PRIMARY]));
+  } finally {
+    if (merged) {
+      await call(
+        "DELETE",
+        `/api/catalog/tpdb/movie/${MERGED_AWAY}/velvarr-merge`,
+        {
+          cookie: owner,
+        },
+      );
+    }
     extraTpdbMovies = [];
     resetMetaCache();
   }

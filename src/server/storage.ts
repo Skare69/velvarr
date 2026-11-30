@@ -1977,6 +1977,23 @@ export function intentKey(provider: string, kind: string, id: string): string {
   return `${provider}:${kind}:${id.toLowerCase()}`;
 }
 
+/** Identity-lookup keys for one stored row: its own intentKey plus, for a
+ * tpdb movie merged away, its primary's. Stored rows keep the id live at
+ * write time while listings show only the primary (docs/specs/
+ * movie-merge.md), so lookups keyed by the exact stored id miss the primary
+ * — resolveMovieReference's one hop, read here through getMovieMerge so
+ * storage needs no movie-merge import (movie-merge imports storage). */
+function identityLookupKeys(
+  provider: string,
+  kind: string,
+  id: string,
+): string[] {
+  const own = intentKey(provider, kind, id);
+  if (provider !== "tpdb" || kind !== "movie") return [own];
+  const link = getMovieMerge(id.toLowerCase());
+  return link ? [own, intentKey(provider, kind, link.primaryId)] : [own];
+}
+
 /** The account's own active intents — the requests_active_intent predicate
  * (decision 'pending' or 'approved') — as intentKey keys, so a caller can
  * pre-skip exactly what createRequest would refuse without re-deriving the
@@ -1987,9 +2004,17 @@ export function listActiveIntentKeys(accountId: string): Set<string> {
     RequestRow,
     "provider" | "kind" | "external_id"
   >[];
-  return new Set(
-    rows.map((row) => intentKey(row.provider, row.kind, row.external_id)),
-  );
+  const keys = new Set<string>();
+  for (const row of rows) {
+    for (const key of identityLookupKeys(
+      row.provider,
+      row.kind,
+      row.external_id,
+    )) {
+      keys.add(key);
+    }
+  }
+  return keys;
 }
 
 // --- performer follows ---
@@ -3154,12 +3179,24 @@ export function listAcquisitionStates(
     AcquisitionRow,
     "provider" | "kind" | "external_id" | "state"
   >[];
-  return new Map(
-    rows.map((row) => [
-      intentKey(row.provider, row.kind, row.external_id),
-      row.state as AcquisitionState,
-    ]),
-  );
+  const states = new Map<string, AcquisitionState>();
+  for (const row of rows) {
+    const state = row.state as AcquisitionState;
+    for (const key of identityLookupKeys(
+      row.provider,
+      row.kind,
+      row.external_id,
+    )) {
+      const prev = states.get(key);
+      // Group members can disagree after a merge (one imported, one not):
+      // an import of any member is received for the whole group.
+      states.set(
+        key,
+        prev === "imported" || state === "imported" ? "imported" : state,
+      );
+    }
+  }
+  return states;
 }
 
 /** One acquisition by id, or null. */
