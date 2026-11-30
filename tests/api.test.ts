@@ -205,6 +205,13 @@ const TPDB_MERGE_C = "2a2b3c4d-0000-0000-0e57-000000000003";
 // and ids — no other test's stored row, intent, link or fixture touches them.
 const VELV318_PRIMARY = "3e3f4041-0000-0000-0000-000000000401";
 const VELV318_MERGED = "3e3f4041-0000-0000-0000-000000000402";
+// The precedence cases' pairs: acquisitions exist under BOTH members with
+// disagreeing states, one case per imported member. Fresh ids — no other
+// test's stored row, intent, link or fixture touches them.
+const VELV318_PAIR1_PRIMARY = "3e3f4041-0000-0000-0000-000000000404";
+const VELV318_PAIR1_MERGED = "3e3f4041-0000-0000-0000-000000000403";
+const VELV318_PAIR2_PRIMARY = "3e3f4041-0000-0000-0000-000000000405";
+const VELV318_PAIR2_MERGED = "3e3f4041-0000-0000-0000-000000000406";
 // The library grouping test's second Jellyfin movie: its file is the one
 // Whisparr files under the primary, so the collapsed pair keeps this tile.
 const LIBRARY_TWIN_ITEM = "8".repeat(32);
@@ -1540,6 +1547,14 @@ async function tpdbHandler(
     return json(res, 200, { data: tpdbMovieRow(VELV318_PRIMARY) });
   if (p === `/movies/${VELV318_MERGED}`)
     return json(res, 200, { data: tpdbMovieRow(VELV318_MERGED) });
+  if (p === `/movies/${VELV318_PAIR1_PRIMARY}`)
+    return json(res, 200, { data: tpdbMovieRow(VELV318_PAIR1_PRIMARY) });
+  if (p === `/movies/${VELV318_PAIR1_MERGED}`)
+    return json(res, 200, { data: tpdbMovieRow(VELV318_PAIR1_MERGED) });
+  if (p === `/movies/${VELV318_PAIR2_PRIMARY}`)
+    return json(res, 200, { data: tpdbMovieRow(VELV318_PAIR2_PRIMARY) });
+  if (p === `/movies/${VELV318_PAIR2_MERGED}`)
+    return json(res, 200, { data: tpdbMovieRow(VELV318_PAIR2_MERGED) });
   json(res, 404, {});
 }
 
@@ -2137,20 +2152,21 @@ before(async () => {
   const storageHref = pathToFileURL(
     fileURLToPath(new URL("../src/server/storage.ts", import.meta.url)),
   ).href;
+  const storage = (await import(storageHref)) as {
+    closeStorage: () => void;
+    getAcquisitionByReference: (media: {
+      provider: "tpdb" | "stashdb";
+      kind: "movie" | "scene";
+      id: string;
+    }) => { id: string; state: string } | null;
+    recordAcquisitionObservation: (
+      id: string,
+      observation: unknown,
+      claimToken?: string,
+    ) => unknown;
+  };
   ({ closeStorage, getAcquisitionByReference, recordAcquisitionObservation } =
-    (await import(storageHref)) as {
-      closeStorage: () => void;
-      getAcquisitionByReference: (media: {
-        provider: "tpdb" | "stashdb";
-        kind: "movie" | "scene";
-        id: string;
-      }) => { id: string; state: string } | null;
-      recordAcquisitionObservation: (
-        id: string,
-        observation: unknown,
-        claimToken?: string,
-      ) => unknown;
-    });
+    storage);
 });
 
 // Oracle: readJson's verdict is decided by the bytes themselves — oversize
@@ -17125,6 +17141,133 @@ test("browse Requested/Received filters resolve a merged pair through its primar
         },
       );
     }
+    extraTpdbMovies = [];
+    resetMetaCache();
+  }
+});
+
+// VELV-318 send-back: conflicting acquisitions under both group members.
+// Each case files one request per member BEFORE the merge, so the group
+// holds two separate acquisitions, imports one member, and leaves the other
+// in a live non-imported state. In every pair the imported member's id
+// sorts before the plain member's, and the un-ORDERED statement returns
+// rows in that id order (observed in this suite): a last-write-wins read of
+// the shared primary key would overwrite the import with the plain
+// member's state and fail the case.
+async function mergedPairFilterCase(
+  owner: string,
+  primary: string,
+  merged: string,
+  imported: "primary" | "merged",
+  whisparrId: number,
+): Promise<void> {
+  const importedId = imported === "primary" ? primary : merged;
+  const plainId = imported === "primary" ? merged : primary;
+  const file = async (id: string): Promise<string> => {
+    const res = await call("POST", "/api/requests", {
+      cookie: owner,
+      body: { media: { provider: "tpdb", kind: "movie", id } },
+    });
+    assert.equal(res.status, 201, await res.clone().text());
+    const acq = getAcquisitionByReference({
+      provider: "tpdb",
+      kind: "movie",
+      id,
+    });
+    assert.ok(acq, "the approved request opened an acquisition");
+    return acq.id;
+  };
+  const importedAcqId = await file(importedId);
+  const plainAcqId = await file(plainId);
+  let mergedLink = false;
+  try {
+    assert.equal(
+      (
+        await call("POST", `/api/catalog/tpdb/movie/${merged}/velvarr-merge`, {
+          cookie: owner,
+          body: { primary: { provider: "tpdb", kind: "movie", id: primary } },
+        })
+      ).status,
+      201,
+    );
+    mergedLink = true;
+    recordAcquisitionObservation(importedAcqId, {
+      state: "imported",
+      item: {
+        whisparrId,
+        path: `/data/whisparr/velv${whisparrId}.mkv`,
+        title: "Merged Pair Import",
+      },
+    });
+    recordAcquisitionObservation(plainAcqId, {
+      state: "downloading",
+      item: {
+        whisparrId: whisparrId + 1,
+        path: `/data/whisparr/velv${whisparrId + 1}.mkv`,
+        title: "Merged Pair Download",
+      },
+    });
+
+    const idsFor = async (qs: string): Promise<Set<string>> => {
+      const res = await call("GET", `/api/browse?type=movie&${qs}`, {
+        cookie: owner,
+      });
+      assert.equal(res.status, 200, qs);
+      const page = (await res.json()) as BrowsePageBody;
+      assert.deepEqual(page.errors, [], qs);
+      const mine = new Set([primary, merged]);
+      return new Set(
+        page.items
+          .map((item) => refOf(item)?.id)
+          .filter((id): id is string => id !== undefined && mine.has(id)),
+      );
+    };
+    // The import of either member is requested and received for the
+    // primary, and the primary alone lists.
+    assert.deepEqual(await idsFor("requested=yes"), new Set([primary]));
+    assert.deepEqual(await idsFor("received=yes"), new Set([primary]));
+    assert.deepEqual(await idsFor("requested=no"), new Set());
+    assert.deepEqual(await idsFor("received=no"), new Set());
+  } finally {
+    if (mergedLink) {
+      await call("DELETE", `/api/catalog/tpdb/movie/${merged}/velvarr-merge`, {
+        cookie: owner,
+      });
+    }
+  }
+}
+
+test("browse Received prefers an imported merged-away member over the primary's own row", async () => {
+  await boot();
+  const owner = await loginAs("owner");
+  const PRIMARY = VELV318_PAIR1_PRIMARY;
+  const MERGED = VELV318_PAIR1_MERGED;
+  extraTpdbMovies = [PRIMARY, MERGED].map((id) => ({
+    ...tpdbMovieRow(id),
+    tags: [],
+  }));
+  resetMetaCache();
+  try {
+    await mergedPairFilterCase(owner, PRIMARY, MERGED, "merged", 302);
+  } finally {
+    extraTpdbMovies = [];
+    resetMetaCache();
+  }
+});
+
+test("browse Received prefers an imported primary over the merged-away member's own row", async () => {
+  await boot();
+  const owner = await loginAs("owner");
+  const PRIMARY = VELV318_PAIR2_PRIMARY;
+  const MERGED = VELV318_PAIR2_MERGED;
+  extraTpdbMovies = [PRIMARY, MERGED].map((id) => ({
+    ...tpdbMovieRow(id),
+    tags: [],
+  }));
+  resetMetaCache();
+  try {
+    await mergedPairFilterCase(owner, PRIMARY, MERGED, "primary", 304);
+  } finally {
     extraTpdbMovies = [];
     resetMetaCache();
   }
