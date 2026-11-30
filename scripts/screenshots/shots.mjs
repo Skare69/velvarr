@@ -33,6 +33,7 @@ const SCREENS = [
   "performer",
   "requests",
   "detail-movie",
+  "duplicates",
 ];
 
 const { values: args } = parseArgs({

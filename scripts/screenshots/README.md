@@ -1,6 +1,6 @@
 # Landing-page screenshots
 
-The landing page (`site/index.html`) shows seven app screenshots in
+The landing page (`site/index.html`) shows eight app screenshots in
 `site/shots/`. This script makes them again from the latest release, so
 the page shows the same UI and version as the release that it links.
 
@@ -39,6 +39,7 @@ the page shows the same UI and version as the release that it links.
 | `performer` | `performer.webp` 1800×1010 | Performer page |
 | `requests` | `requests.webp` 1800×1226 | Requests with approvals |
 | `detail-movie` | `detail-movie.webp` 1800×1010 | Movie page, available |
+| `duplicates` | `duplicates.webp` 1600×1600 | Movie page, possible TPDB duplicate expanded |
 
 ## Art files
 
