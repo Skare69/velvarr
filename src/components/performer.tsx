@@ -830,6 +830,9 @@ function MatchSuggestions({
   ) {
     return null;
   }
+  // True when no query ran to an answer: the panel must say so instead of
+  // claiming a comparison Velvarr never made.
+  const noSearchRan = data.searched.length === 0 && data.errors.length > 0;
 
   return (
     <section className="mt-4" aria-labelledby={headingId}>
@@ -840,7 +843,12 @@ function MatchSuggestions({
         Velvarr compares the facts both providers publish. Merge only when you
         are sure: the merge records your choice and follows both entries.
       </p>
-      {data.suggestions.length === 0 && (
+      {data.suggestions.length === 0 && noSearchRan && (
+        <p className="mt-2 text-sm text-danger" role="alert">
+          Velvarr could not search {otherLabel}: {data.errors[0]!.message}
+        </p>
+      )}
+      {data.suggestions.length === 0 && !noSearchRan && (
         <p className="mt-2 text-sm text-muted">
           No likely match among the {otherLabel} records Velvarr compared.
         </p>
@@ -915,7 +923,9 @@ function MatchSuggestions({
           {mergeError}
         </p>
       )}
-      {data.errors.map((e, i) => (
+      {/* The could-not-search line already names the first error, so this
+      list repeats it only when more than one failure needs naming. */}
+      {(noSearchRan ? data.errors.slice(1) : data.errors).map((e, i) => (
         <p key={`${e.provider}:${i}`} className="mt-2 text-xs text-danger">
           {providerLabel(e.provider)}: {e.message}
         </p>

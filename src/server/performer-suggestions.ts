@@ -8,7 +8,7 @@ import type {
   CatalogReference,
   PerformerMatchesResponse,
 } from "../lib/contracts.ts";
-import { sourceError } from "./http.ts";
+import { AppError, sourceError } from "./http.ts";
 import { getCatalogDetail, searchCatalog } from "./providers.ts";
 import {
   MATCH_MAX_CANDIDATES,
@@ -21,7 +21,9 @@ import {
 /** Searches the other provider for the performer's title and first two
  * aliases and returns the probable records with their evidence. A failed
  * search or detail read is a named error beside the other results, and a
- * capped candidate list says so in `incomplete`. */
+ * capped candidate list says so in `incomplete`. An unconfigured other
+ * provider is one named error and an empty `searched`: nothing ran, so the
+ * answer never reads as a comparison Velvarr made. */
 export async function performerMatchSuggestions(
   detail: CatalogDetail,
 ): Promise<PerformerMatchesResponse> {
@@ -44,13 +46,15 @@ export async function performerMatchSuggestions(
     const key = normalizePerformerName(query);
     if (key === "" || queried.has(key)) continue;
     queried.add(key);
-    response.searched.push(query);
     try {
       const page = await searchCatalog(
         other === "tpdb"
           ? { provider: "tpdb", kind: "performer", query, perPage: 10 }
           : { provider: "stashdb", kind: "performer", query },
       );
+      // Only an answered search was searched: `searched` names evidence,
+      // never intent.
+      response.searched.push(query);
       for (const item of page.items) {
         const ref = item.reference;
         if (
@@ -63,6 +67,12 @@ export async function performerMatchSuggestions(
       }
     } catch (err) {
       response.errors.push(sourceError(other, err));
+      if (err instanceof AppError && err.code === "provider_not_configured") {
+        // Every remaining query would fail the same way: name the outage
+        // once and stop, instead of one error per alias beside a searched
+        // list of queries that never ran.
+        break;
+      }
     }
   }
   const candidates = [...found.values()];

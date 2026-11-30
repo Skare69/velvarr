@@ -11171,6 +11171,44 @@ test("performer match suggestions offer the other provider's probable record", a
   assert.equal(stashDispatches.count, dispatchesBefore);
 });
 
+test("match suggestions name an unconfigured other provider once and never search it", async () => {
+  // boot() arms the fixture env so a --test-name-pattern run that filters to
+  // only this test still has an initialized app to sign into; its own login
+  // leaves the shared member2 session alone.
+  await boot();
+  const cookie = await loginAs("member2");
+  // `searched` lists only queries that ran to an answer. With StashDB
+  // unconfigured nothing runs, so the response carries one named error and
+  // an empty `searched` — never a searched list of queries that all failed,
+  // which the panel would read as a comparison Velvarr never made.
+  const prevStash = process.env.STASHDB_API_KEY;
+  delete process.env.STASHDB_API_KEY;
+  try {
+    const dispatchesBefore = stashDispatches.count;
+    const res = await call(
+      "GET",
+      `/api/catalog/tpdb/performer/${TPDB_PERFORMER_MATCH}/matches`,
+      { cookie },
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      suggestions: [],
+      searched: [],
+      incomplete: [],
+      errors: [
+        {
+          provider: "stashdb",
+          code: "provider_not_configured",
+          message: "StashDB credentials are not configured.",
+        },
+      ],
+    });
+    assert.equal(stashDispatches.count, dispatchesBefore);
+  } finally {
+    process.env.STASHDB_API_KEY = prevStash;
+  }
+});
+
 test("a suggestion's merge follows both unfollowed sides and links them", async () => {
   const listed = async () => {
     const res = await call("GET", "/api/follows", { cookie: member2 });
