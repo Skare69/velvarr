@@ -37,6 +37,7 @@ import {
 import { catalogImageUrl, normalizeFacetName } from "../src/lib/contracts.ts";
 import type { IntegrationConfig, ProviderCheck } from "../src/lib/contracts.ts";
 import type {
+  AcquisitionState,
   DuplicateMoviesResponse,
   TpdbMergeRequest,
   TpdbMergeResponse,
@@ -57,6 +58,7 @@ import {
   getDiscoverCache,
   getConfig,
   getMovieMerge,
+  listAcquisitionStates,
   OPEN_REQUEST_CAP,
   putDiscoverCache,
   saveConfig,
@@ -65,6 +67,7 @@ import {
   recordTpdbMergeSubmission,
 } from "../src/server/storage.ts";
 import { mergeMovies } from "../src/server/movie-merge.ts";
+import { runDueWork } from "../src/server/acquisition.ts";
 import { resetSweepCache } from "../src/server/jellyfin.ts";
 import { resetMovieListCache } from "../src/server/whisparr.ts";
 import { resetUpdateCache } from "../src/server/update.ts";
@@ -690,6 +693,46 @@ const whisparrMovies: {
   },
 ];
 
+// VELV-317: movies the acquisition worker's dispatch POSTs into the
+// fixture. Only the merge-group approval test drives them; the unfiltered
+// /api/v3/movie list stays untouched, so no other test sees synthetic rows.
+const whisparrAddedMovies: {
+  id: number;
+  title: string;
+  monitored: boolean;
+  path: string;
+  hasFile: boolean;
+  movieFileId: number;
+  sizeOnDisk: number;
+  added: string;
+  tmdbId: number;
+  tpdbId?: string;
+  stashId?: string;
+  foreignId: string;
+  itemType: string;
+  statistics: { movieFileCount: number; sizeOnDisk: number };
+}[] = [];
+let whisparrAddedId = 900;
+// Lookup candidates the dispatch path reads (/api/v3/movie/lookup before
+// any add). Only the merge-group approval test dispatches, so arming only
+// the merge ids changes no other test.
+const whisparrLookupMovies = [
+  {
+    itemType: "movie",
+    title: "Merge Alpha",
+    foreignId: `tpdbId:${TPDB_MERGE_A}`,
+    tmdbId: 0,
+    tpdbId: TPDB_MERGE_A,
+  },
+  {
+    itemType: "movie",
+    title: "Merge Beta",
+    foreignId: `tpdbId:${TPDB_MERGE_B}`,
+    tmdbId: 0,
+    tpdbId: TPDB_MERGE_B,
+  },
+];
+
 async function whisparrHandler(
   req: IncomingMessage,
   res: ServerResponse,
@@ -707,6 +750,44 @@ async function whisparrHandler(
   if (p === "/api/v3/qualityprofile")
     return json(res, 200, [{ id: 1, name: "HD" }]);
   if (fx.journalOn) fx.journal.push({ method: req.method ?? "", path: p });
+  // VELV-317: the acquisition worker's add. Echo a stored resource so
+  // deliverToWhisparr accepts it without a re-read.
+  if (req.method === "POST" && p === "/api/v3/movie") {
+    const payload = await readBody(req);
+    const tpdbId = typeof payload.tpdbId === "string" ? payload.tpdbId : "";
+    const added = {
+      id: ++whisparrAddedId,
+      title: typeof payload.title === "string" ? payload.title : "Added",
+      monitored: true,
+      path: `/data/whisparr/${tpdbId}.mkv`,
+      hasFile: false,
+      movieFileId: 0,
+      sizeOnDisk: 0,
+      added: new Date().toISOString(),
+      tmdbId: 0,
+      tpdbId,
+      foreignId: `tpdbId:${tpdbId}`,
+      itemType: "movie",
+      statistics: { movieFileCount: 0, sizeOnDisk: 0 },
+    };
+    whisparrAddedMovies.push(added);
+    return json(res, 201, added);
+  }
+  // Lookup reads (typed and term form) answer armed candidates that no add
+  // has landed yet: resolveWhisparrItem requires exactly one identity match.
+  if (p === "/api/v3/movie/lookup/tpdb" || p === "/api/v3/movie/lookup") {
+    const requested =
+      url.searchParams.get("tpdbId") ??
+      (url.searchParams.get("term") ?? "").replace(/^tpdb:/, "");
+    const addedIds = new Set(whisparrAddedMovies.map((m) => m.tpdbId));
+    return json(
+      res,
+      200,
+      whisparrLookupMovies.filter(
+        (m) => m.tpdbId === requested && !addedIds.has(m.tpdbId),
+      ),
+    );
+  }
   // Exact-identity stored-item read (GET).
   if (p === "/api/v3/movie") {
     const tpdbId = url.searchParams.get("tpdbId");
@@ -726,7 +807,7 @@ async function whisparrHandler(
     return json(
       res,
       200,
-      whisparrMovies.filter(
+      [...whisparrMovies, ...whisparrAddedMovies].filter(
         (m) =>
           (tpdbId !== null && m.tpdbId === tpdbId) ||
           (stashId !== null && m.stashId === stashId),
@@ -6132,6 +6213,158 @@ describe("tpdb movie merge", () => {
       // performs (the requests lifecycle test re-adds Whisparr itself).
       if (merged) await unmerge(admin, TPDB_MERGE_A);
       if (requestId) dropRequests([requestId]);
+      await call("PATCH", "/api/admin/integrations", {
+        cookie: admin,
+        body: {
+          jellyfinUrl,
+          jellyfinExternalUrl: jellyfinUrl,
+          whisparrUrl: "",
+        },
+      });
+    }
+  });
+
+  test("approving a request on a merged-in record attaches to the group's shared acquisition: one row, one Whisparr add", async () => {
+    // The acquisition worker never runs on a timer in tests: this test
+    // drives one pass by hand, so a duplicate row would mean a real second
+    // add against the fixture.
+    await bootArmed();
+    const admin = await loginAs("owner");
+    const requester = await loginAs("member");
+    const requester2 = await loginAs("member2");
+    // Whisparr with delivery, like the merged-acquisition test: approvals
+    // file dispatchable acquisitions. Leftover rows under the merge ids
+    // would join this test's group, so drop them first.
+    const saveWhisparr = await call("PATCH", "/api/admin/integrations", {
+      cookie: admin,
+      body: {
+        jellyfinUrl,
+        jellyfinExternalUrl: jellyfinUrl,
+        whisparrUrl,
+        whisparrApiKey: whisparrKey,
+        delivery: {
+          enabled: true,
+          rootFolderPath: "/movies",
+          qualityProfileId: 1,
+          searchOnAdd: true,
+        },
+        pathMappings: [
+          { whisparrPrefix: "/data/whisparr", jellyfinPrefix: "/media" },
+        ],
+      },
+    });
+    assert.equal(saveWhisparr.status, 200, await saveWhisparr.clone().text());
+    const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+    try {
+      db.prepare(
+        "DELETE FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (?, ?)",
+      ).run("tpdb", "movie", TPDB_MERGE_A, TPDB_MERGE_B);
+    } finally {
+      db.close();
+    }
+    const requestAndApprove = async (
+      cookie: string,
+      id: string,
+    ): Promise<string> => {
+      const created = await call("POST", "/api/requests", {
+        cookie,
+        body: { media: mergeRef(id) },
+      });
+      assert.equal(created.status, 201, await created.clone().text());
+      const createdBody = (await created.json()) as {
+        request: { id: string };
+      };
+      const requestId = createdBody.request.id;
+      const approved = await call("PATCH", `/api/requests/${requestId}`, {
+        cookie: admin,
+        body: { decision: "approved" },
+      });
+      assert.equal(approved.status, 200, await approved.clone().text());
+      return requestId;
+    };
+    const groupRowKeys = (states: Map<string, AcquisitionState>): string[] =>
+      [`tpdb:movie:${TPDB_MERGE_A}`, `tpdb:movie:${TPDB_MERGE_B}`].filter(
+        (key) => states.has(key),
+      );
+
+    const request1 = await requestAndApprove(requester, TPDB_MERGE_A);
+    const acquiredA = getAcquisitionByReference({
+      provider: "tpdb",
+      kind: "movie",
+      id: TPDB_MERGE_A,
+    });
+    assert.ok(acquiredA, "the first approval filed an acquisition");
+    assert.equal(acquiredA.state, "unsent");
+
+    let merged = false;
+    let request2 = "";
+    try {
+      assert.equal(
+        (await postMerge(admin, TPDB_MERGE_A, TPDB_MERGE_B)).status,
+        201,
+      );
+      merged = true;
+
+      // A different account: createRequest's group walk is per account, so
+      // the primary may be requested while user 1's approved request stays
+      // active on the merged-away id.
+      request2 = await requestAndApprove(requester2, TPDB_MERGE_B);
+
+      // The group shares one acquisition row: the second approval attached
+      // to the row filed under A instead of filing the B identity anew.
+      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
+        `tpdb:movie:${TPDB_MERGE_A}`,
+      ]);
+      const acquiredB = getAcquisitionByReference({
+        provider: "tpdb",
+        kind: "movie",
+        id: TPDB_MERGE_B,
+      });
+      assert.ok(acquiredB, "the primary resolves the group's acquisition");
+      assert.equal(acquiredB.id, acquiredA.id, "one row serves both records");
+      assert.equal(acquiredB.state, "unsent");
+
+      // Cancelling user 1's request keeps the shared acquisition: user 2's
+      // approved request is still an active intent for the group.
+      const cancelled = await call("PATCH", `/api/requests/${request1}`, {
+        cookie: requester,
+        body: { decision: "cancelled" },
+      });
+      assert.equal(cancelled.status, 200, await cancelled.clone().text());
+      const survivor = getAcquisitionByReference({
+        provider: "tpdb",
+        kind: "movie",
+        id: TPDB_MERGE_A,
+      });
+      assert.ok(survivor, "user 2's active intent keeps the acquisition");
+      assert.equal(survivor.id, acquiredA.id);
+      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
+        `tpdb:movie:${TPDB_MERGE_A}`,
+      ]);
+
+      // One worker pass: exactly one add for the whole group.
+      const pass = await runDueWork();
+      assert.equal(pass.delivered, 1);
+      assert.equal(whisparrAddedMovies.length, 1);
+      assert.equal(
+        whisparrAddedMovies[0]?.tpdbId,
+        TPDB_MERGE_A,
+        "the group's surviving row is the add",
+      );
+      const observed = getAcquisitionByReference({
+        provider: "tpdb",
+        kind: "movie",
+        id: TPDB_MERGE_B,
+      });
+      assert.ok(observed);
+      assert.equal(observed.id, acquiredA.id);
+      assert.equal(observed.state, "monitoring");
+    } finally {
+      whisparrAddedMovies.length = 0;
+      if (merged) await unmerge(admin, TPDB_MERGE_A);
+      dropRequests(request2 === "" ? [request1] : [request1, request2]);
+      // Leave the integration state exactly as later tests expect it: the
+      // same disconnect the sibling merge tests perform.
       await call("PATCH", "/api/admin/integrations", {
         cookie: admin,
         body: {

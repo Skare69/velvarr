@@ -2970,7 +2970,9 @@ export function getRequest(id: string, viewer: Account): RequestRecord {
 
 /** Admission re-read for the delivery loop: an approved request only
  * dispatches while at least one requester account is still present and
- * enabled. One indexed query instead of a full history scan. */
+ * enabled. Indexed queries over the movie merge group (a group of one for
+ * every provider and kind except tpdb movies) instead of a full history
+ * scan. */
 export function hasEligibleRequester(media: MediaReference): boolean {
   const row = S().hasEligibleRequester.get(
     media.provider,
@@ -2980,28 +2982,79 @@ export function hasEligibleRequester(media: MediaReference): boolean {
   return row.eligible === 1;
 }
 
+/** The instance's acquisition row for one identity's merge group: the
+ * request's exact stored spelling first, then the group walk — rows live
+ * under whichever group id was live when they were filed, so approval
+ * attachment and withdrawal resolve through the same walk as
+ * getAcquisitionByReference (VELV-317). Folding before the exact read
+ * would strand migration 16's case-collision rows: a cancellation matches
+ * ids exactly or finds nothing to withdraw. */
+function getAcquisitionInMergeGroup(
+  instanceId: string,
+  provider: string,
+  kind: string,
+  externalId: string,
+): AcquisitionRow | undefined {
+  const ownRow = S().getAcquisitionByIdentity.get(
+    instanceId,
+    provider,
+    kind,
+    externalId,
+  ) as AcquisitionRow | undefined;
+  if (ownRow !== undefined) return ownRow;
+  // Same-identity case variants are distinct legacy identities (migration
+  // 16): the walk covers only genuinely different merge aliases.
+  const spelling = externalId.toLowerCase();
+  for (const groupId of movieMergeGroupIds(provider, kind, externalId)) {
+    if (groupId.toLowerCase() === spelling) continue;
+    const row = S().getAcquisitionByIdentity.get(
+      instanceId,
+      provider,
+      kind,
+      groupId,
+    ) as AcquisitionRow | undefined;
+    if (row !== undefined) return row;
+  }
+  return undefined;
+}
+
 /** Last-withdrawal suppression, shared by cancelRequest and the decline
  * branch of decideRequest: only undispatched work — state 'unsent' or
  * 'blocked', no claim, no attempt, no submission — and only when no other
- * active intent remains for this identity. Runs inside the caller's
- * transaction; a later approval re-inserts the row through INSERT OR
- * IGNORE. */
+ * active intent remains for this identity's merge group (VELV-317: a
+ * request stored under any group id counts, so cancelling one user's
+ * request never withdraws the row another group member still wants).
+ * Runs inside the caller's transaction; a later approval re-inserts the
+ * row through INSERT OR IGNORE. */
 function withdrawIfLastIntent(row: RequestRow): void {
   const instance = getConfig()?.whisparr?.instanceId;
   if (instance === undefined) return;
-  const active = S().countActiveRequestsExcept.get(
-    row.provider,
-    row.kind,
+  // The exact stored spelling joins the walk; its own case variants do not
+  // (migration 16 keeps same-identity spellings as distinct identities).
+  // Merge aliases — genuinely different ids of one release — count.
+  const spelling = row.external_id.toLowerCase();
+  const ids = [
     row.external_id,
-    row.id,
-  ) as { n: number };
-  if (active.n === 0) {
-    const shared = S().getAcquisitionByIdentity.get(
+    ...movieMergeGroupIds(row.provider, row.kind, row.external_id),
+  ].filter((id) => id === row.external_id || id.toLowerCase() !== spelling);
+  let active = 0;
+  for (const groupId of new Set(ids)) {
+    const count = S().countActiveRequestsExcept.get(
+      row.provider,
+      row.kind,
+      groupId,
+      row.id,
+    ) as { n: number };
+    active += count.n;
+    if (active > 0) break;
+  }
+  if (active === 0) {
+    const shared = getAcquisitionInMergeGroup(
       instance,
       row.provider,
       row.kind,
       row.external_id,
-    ) as AcquisitionRow | undefined;
+    );
     if (shared !== undefined) S().withdrawUndispatched.run(shared.id);
   }
 }
@@ -3070,36 +3123,52 @@ export function decideRequest(
         // Delivery disabled or unset leaves actionable blocked work, never a
         // pretend success. No Whisparr at all means nothing to deliver to yet.
         const state = whisparr.delivery?.enabled ? "unsent" : "blocked";
-        const inserted = S().insertAcquisition.run(
-          randomUUID(),
+        // The movie merge group shares one acquisition (VELV-317): attach
+        // to the row the group already has — filed under whichever id was
+        // live when the first request was approved — instead of filing a
+        // second row for the same release. A walk hit with live work is a
+        // no-op, so the worker never adds the release twice.
+        let existing = getAcquisitionInMergeGroup(
           whisparr.instanceId,
           row.provider,
           row.kind,
           row.external_id,
-          state,
-          state === "unsent" ? now : null,
-          now,
-          now,
         );
-        if (inserted.changes === 0) {
-          // The identity already has the shared row. A terminal failed row
-          // wedges it — no pass revisits it and no cancel withdraws it — so
-          // a fresh approval is the deliberate recovery: reschedule the same
-          // row like new work (VELV-210). Any live state stays untouched.
-          const existing = S().getAcquisitionByIdentity.get(
+        if (existing === undefined) {
+          const inserted = S().insertAcquisition.run(
+            randomUUID(),
             whisparr.instanceId,
             row.provider,
             row.kind,
             row.external_id,
-          ) as AcquisitionRow | undefined;
-          if (existing?.state === "failed_permanent") {
-            S().reactivateFailedPermanent.run(
-              state,
-              state === "unsent" ? now : null,
-              now,
-              existing.id,
+            state,
+            state === "unsent" ? now : null,
+            now,
+            now,
+          );
+          if (inserted.changes === 0) {
+            // Unique-index backstop (createRequest keeps the same shape):
+            // the identity gained a row between the walk and the insert,
+            // so resolve it through the same walk.
+            existing = getAcquisitionInMergeGroup(
+              whisparr.instanceId,
+              row.provider,
+              row.kind,
+              row.external_id,
             );
           }
+        }
+        if (existing?.state === "failed_permanent") {
+          // The identity already has the shared row. A terminal failed row
+          // wedges it — no pass revisits it and no cancel withdraws it — so
+          // a fresh approval is the deliberate recovery: reschedule the same
+          // row like new work (VELV-210). Any live state stays untouched.
+          S().reactivateFailedPermanent.run(
+            state,
+            state === "unsent" ? now : null,
+            now,
+            existing.id,
+          );
         }
       }
     }
