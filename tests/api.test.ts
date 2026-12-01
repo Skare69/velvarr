@@ -37,7 +37,6 @@ import {
 import { catalogImageUrl, normalizeFacetName } from "../src/lib/contracts.ts";
 import type { IntegrationConfig, ProviderCheck } from "../src/lib/contracts.ts";
 import type {
-  AcquisitionState,
   DuplicateMoviesResponse,
   TpdbMergeRequest,
   TpdbMergeResponse,
@@ -58,7 +57,6 @@ import {
   getDiscoverCache,
   getConfig,
   getMovieMerge,
-  listAcquisitionStates,
   OPEN_REQUEST_CAP,
   putDiscoverCache,
   saveConfig,
@@ -6289,10 +6287,25 @@ describe("tpdb movie merge", () => {
       assert.equal(approved.status, 200, await approved.clone().text());
       return requestId;
     };
-    const groupRowKeys = (states: Map<string, AcquisitionState>): string[] =>
-      [`tpdb:movie:${TPDB_MERGE_A}`, `tpdb:movie:${TPDB_MERGE_B}`].filter(
-        (key) => states.has(key),
-      );
+    // Row-level truth via direct SQL: listAcquisitionStates() expands each
+    // row's keys through its primary (main's identityLookupKeys), so map
+    // keys no longer count rows.
+    const groupRows = (ids: string[]): string[] => {
+      const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+      try {
+        return (
+          db
+            .prepare(
+              "SELECT external_id FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (SELECT value FROM json_each(?)) ORDER BY external_id",
+            )
+            .all("tpdb", "movie", JSON.stringify(ids)) as {
+            external_id: string;
+          }[]
+        ).map((row) => row.external_id);
+      } finally {
+        db.close();
+      }
+    };
 
     const request1 = await requestAndApprove(requester, TPDB_MERGE_A);
     const acquiredA = getAcquisitionByReference({
@@ -6319,9 +6332,7 @@ describe("tpdb movie merge", () => {
 
       // The group shares one acquisition row: the second approval attached
       // to the row filed under A instead of filing the B identity anew.
-      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_A}`,
-      ]);
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B]), [TPDB_MERGE_A]);
       const acquiredB = getAcquisitionByReference({
         provider: "tpdb",
         kind: "movie",
@@ -6348,9 +6359,7 @@ describe("tpdb movie merge", () => {
       // Withdrawal never re-points rows (a sibling acquisition can already
       // hold the target identity key): the row stays where it was filed,
       // and the unmerge repair moves ownership instead.
-      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_A}`,
-      ]);
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B]), [TPDB_MERGE_A]);
 
       // One worker pass: exactly one add for the whole group.
       const pass = await runDueWork();
@@ -6438,10 +6447,25 @@ describe("tpdb movie merge", () => {
       assert.equal(approved.status, 200, await approved.clone().text());
       return requestId;
     };
-    const groupRowKeys = (states: Map<string, AcquisitionState>): string[] =>
-      [`tpdb:movie:${TPDB_MERGE_A}`, `tpdb:movie:${TPDB_MERGE_B}`].filter(
-        (key) => states.has(key),
-      );
+    // Row-level truth via direct SQL: listAcquisitionStates() expands each
+    // row's keys through its primary (main's identityLookupKeys), so map
+    // keys no longer count rows.
+    const groupRows = (ids: string[]): string[] => {
+      const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+      try {
+        return (
+          db
+            .prepare(
+              "SELECT external_id FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (SELECT value FROM json_each(?)) ORDER BY external_id",
+            )
+            .all("tpdb", "movie", JSON.stringify(ids)) as {
+            external_id: string;
+          }[]
+        ).map((row) => row.external_id);
+      } finally {
+        db.close();
+      }
+    };
 
     const request1 = await requestAndApprove(requester, TPDB_MERGE_A);
     let merged = false;
@@ -6460,9 +6484,7 @@ describe("tpdb movie merge", () => {
       assert.equal(cancelled.status, 200, await cancelled.clone().text());
       // Withdrawal keeps the row where it was filed; user 2's group intent
       // is what keeps it alive.
-      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_A}`,
-      ]);
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B]), [TPDB_MERGE_A]);
 
       // The split must strand nothing: the side that still holds an
       // approved request forks the undispatched row, and the cancelled
@@ -6485,9 +6507,7 @@ describe("tpdb movie merge", () => {
         null,
         "the cancelled alias holds nothing",
       );
-      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_B}`,
-      ]);
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B]), [TPDB_MERGE_B]);
 
       const pass = await runDueWork();
       assert.equal(pass.delivered, 1);
@@ -6567,10 +6587,25 @@ describe("tpdb movie merge", () => {
       assert.equal(approved.status, 200, await approved.clone().text());
       return requestId;
     };
-    const groupRowKeys = (states: Map<string, AcquisitionState>): string[] =>
-      [`tpdb:movie:${TPDB_MERGE_A}`, `tpdb:movie:${TPDB_MERGE_B}`].filter(
-        (key) => states.has(key),
-      );
+    // Row-level truth via direct SQL: listAcquisitionStates() expands each
+    // row's keys through its primary (main's identityLookupKeys), so map
+    // keys no longer count rows.
+    const groupRows = (ids: string[]): string[] => {
+      const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+      try {
+        return (
+          db
+            .prepare(
+              "SELECT external_id FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (SELECT value FROM json_each(?)) ORDER BY external_id",
+            )
+            .all("tpdb", "movie", JSON.stringify(ids)) as {
+            external_id: string;
+          }[]
+        ).map((row) => row.external_id);
+      } finally {
+        db.close();
+      }
+    };
 
     const request1 = await requestAndApprove(requester, TPDB_MERGE_A);
     let merged = false;
@@ -6600,9 +6635,9 @@ describe("tpdb movie merge", () => {
       assert.ok(rowA, "the merged-away approval keeps its work");
       assert.ok(rowB, "the primary's approval owns its own row");
       assert.notEqual(rowA.id, rowB.id);
-      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_A}`,
-        `tpdb:movie:${TPDB_MERGE_B}`,
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B]), [
+        TPDB_MERGE_A,
+        TPDB_MERGE_B,
       ]);
 
       // Cancelling one side withdraws only its own row now.
@@ -6611,9 +6646,7 @@ describe("tpdb movie merge", () => {
         body: { decision: "cancelled" },
       });
       assert.equal(cancelled.status, 200, await cancelled.clone().text());
-      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_B}`,
-      ]);
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B]), [TPDB_MERGE_B]);
 
       const pass = await runDueWork();
       assert.equal(pass.delivered, 1);
@@ -6683,10 +6716,25 @@ describe("tpdb movie merge", () => {
       assert.equal(approved.status, 200, await approved.clone().text());
       return createdBody.request.id;
     };
-    const groupRowKeys = (states: Map<string, AcquisitionState>): string[] =>
-      [`tpdb:movie:${TPDB_MERGE_A}`, `tpdb:movie:${TPDB_MERGE_B}`].filter(
-        (key) => states.has(key),
-      );
+    // Row-level truth via direct SQL: listAcquisitionStates() expands each
+    // row's keys through its primary (main's identityLookupKeys), so map
+    // keys no longer count rows.
+    const groupRows = (ids: string[]): string[] => {
+      const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+      try {
+        return (
+          db
+            .prepare(
+              "SELECT external_id FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (SELECT value FROM json_each(?)) ORDER BY external_id",
+            )
+            .all("tpdb", "movie", JSON.stringify(ids)) as {
+            external_id: string;
+          }[]
+        ).map((row) => row.external_id);
+      } finally {
+        db.close();
+      }
+    };
 
     // Both records were approved before the merge linked them, so the group
     // holds two rows, one per identity key.
@@ -6700,9 +6748,9 @@ describe("tpdb movie merge", () => {
         201,
       );
       merged = true;
-      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_A}`,
-        `tpdb:movie:${TPDB_MERGE_B}`,
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B]), [
+        TPDB_MERGE_A,
+        TPDB_MERGE_B,
       ]);
 
       // Cancelling one side must not try to re-point its row onto the
@@ -6734,9 +6782,7 @@ describe("tpdb movie merge", () => {
       // The cancel also withdrew A's now-redundant undispatched row: B's
       // row covers the release for the whole group, so one dispatchable
       // acquisition remains (VELV-317: never two adds for one release).
-      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_B}`,
-      ]);
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B]), [TPDB_MERGE_B]);
     } finally {
       if (merged) await unmerge(admin, TPDB_MERGE_A);
       dropRequests(
@@ -6802,10 +6848,25 @@ describe("tpdb movie merge", () => {
       assert.equal(approved.status, 200, await approved.clone().text());
       return createdBody.request.id;
     };
-    const groupRowKeys = (states: Map<string, AcquisitionState>): string[] =>
-      [`tpdb:movie:${TPDB_MERGE_A}`, `tpdb:movie:${TPDB_MERGE_B}`].filter(
-        (key) => states.has(key),
-      );
+    // Row-level truth via direct SQL: listAcquisitionStates() expands each
+    // row's keys through its primary (main's identityLookupKeys), so map
+    // keys no longer count rows.
+    const groupRows = (ids: string[]): string[] => {
+      const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+      try {
+        return (
+          db
+            .prepare(
+              "SELECT external_id FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (SELECT value FROM json_each(?)) ORDER BY external_id",
+            )
+            .all("tpdb", "movie", JSON.stringify(ids)) as {
+            external_id: string;
+          }[]
+        ).map((row) => row.external_id);
+      } finally {
+        db.close();
+      }
+    };
 
     const request1 = await approve(requester, TPDB_MERGE_A);
     const request2 = await approve(requester2, TPDB_MERGE_B);
@@ -6818,9 +6879,9 @@ describe("tpdb movie merge", () => {
       merged = true;
       // Both records were approved before the merge linked them, so two
       // undispatched rows entered the group.
-      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_A}`,
-        `tpdb:movie:${TPDB_MERGE_B}`,
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B]), [
+        TPDB_MERGE_A,
+        TPDB_MERGE_B,
       ]);
 
       // Cancelling one side withdraws its now-redundant undispatched row:
@@ -6832,9 +6893,7 @@ describe("tpdb movie merge", () => {
         body: { decision: "cancelled" },
       });
       assert.equal(cancelled.status, 200, await cancelled.clone().text());
-      assert.deepEqual(groupRowKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_B}`,
-      ]);
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B]), [TPDB_MERGE_B]);
 
       const pass = await runDueWork();
       assert.equal(pass.delivered, 1, "one add serves the whole group");
@@ -6911,12 +6970,25 @@ describe("tpdb movie merge", () => {
       assert.equal(approved.status, 200, await approved.clone().text());
       return createdBody.request.id;
     };
-    const allKeys = (states: Map<string, AcquisitionState>): string[] =>
-      [
-        `tpdb:movie:${TPDB_MERGE_A}`,
-        `tpdb:movie:${TPDB_MERGE_B}`,
-        `tpdb:movie:${TPDB_MERGE_C}`,
-      ].filter((key) => states.has(key));
+    // Row-level truth via direct SQL: listAcquisitionStates() expands each
+    // row's keys through its primary (main's identityLookupKeys), so map
+    // keys no longer count rows.
+    const groupRows = (ids: string[]): string[] => {
+      const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+      try {
+        return (
+          db
+            .prepare(
+              "SELECT external_id FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (SELECT value FROM json_each(?)) ORDER BY external_id",
+            )
+            .all("tpdb", "movie", JSON.stringify(ids)) as {
+            external_id: string;
+          }[]
+        ).map((row) => row.external_id);
+      } finally {
+        db.close();
+      }
+    };
 
     let request1 = "";
     let request2 = "";
@@ -6938,8 +7010,8 @@ describe("tpdb movie merge", () => {
       request1 = await approve(requester, TPDB_MERGE_A);
       request2 = await approve(requester2, TPDB_MERGE_C);
       // Approvals on two aliases share the group's one row.
-      assert.deepEqual(allKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_A}`,
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B, TPDB_MERGE_C]), [
+        TPDB_MERGE_A,
       ]);
 
       // Undoing one alias splits exactly two sides: [C] and the still-linked
@@ -6960,9 +7032,9 @@ describe("tpdb movie merge", () => {
       });
       assert.ok(forked, "the split-off alias owns its own row");
       assert.notEqual(forked.id, kept.id);
-      assert.deepEqual(allKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_A}`,
-        `tpdb:movie:${TPDB_MERGE_C}`,
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B, TPDB_MERGE_C]), [
+        TPDB_MERGE_A,
+        TPDB_MERGE_C,
       ]);
 
       // Cancelling the remaining side's requester withdraws only its own
@@ -6972,8 +7044,8 @@ describe("tpdb movie merge", () => {
         body: { decision: "cancelled" },
       });
       assert.equal(cancelled.status, 200, await cancelled.clone().text());
-      assert.deepEqual(allKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_C}`,
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B, TPDB_MERGE_C]), [
+        TPDB_MERGE_C,
       ]);
       const pass = await runDueWork();
       assert.equal(pass.delivered, 1);
@@ -7044,12 +7116,25 @@ describe("tpdb movie merge", () => {
       assert.equal(approved.status, 200, await approved.clone().text());
       return createdBody.request.id;
     };
-    const allKeys = (states: Map<string, AcquisitionState>): string[] =>
-      [
-        `tpdb:movie:${TPDB_MERGE_A}`,
-        `tpdb:movie:${TPDB_MERGE_B}`,
-        `tpdb:movie:${TPDB_MERGE_C}`,
-      ].filter((key) => states.has(key));
+    // Row-level truth via direct SQL: listAcquisitionStates() expands each
+    // row's keys through its primary (main's identityLookupKeys), so map
+    // keys no longer count rows.
+    const groupRows = (ids: string[]): string[] => {
+      const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+      try {
+        return (
+          db
+            .prepare(
+              "SELECT external_id FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (SELECT value FROM json_each(?)) ORDER BY external_id",
+            )
+            .all("tpdb", "movie", JSON.stringify(ids)) as {
+            external_id: string;
+          }[]
+        ).map((row) => row.external_id);
+      } finally {
+        db.close();
+      }
+    };
 
     let request1 = "";
     let request2 = "";
@@ -7080,8 +7165,8 @@ describe("tpdb movie merge", () => {
       assert.equal(pending3.status, 201, await pending3.clone().text());
       request3 = ((await pending3.json()) as { request: { id: string } })
         .request.id;
-      assert.deepEqual(allKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_A}`,
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B, TPDB_MERGE_C]), [
+        TPDB_MERGE_A,
       ]);
 
       // Undoing one alias must not fork every former alias: the pair that
@@ -7089,9 +7174,9 @@ describe("tpdb movie merge", () => {
       // remaining group never holds two acquisitions (VELV-317 send-back 3).
       assert.equal((await unmerge(admin, TPDB_MERGE_C)).status, 200);
       mergedC = false;
-      assert.deepEqual(allKeys(listAcquisitionStates()), [
-        `tpdb:movie:${TPDB_MERGE_A}`,
-        `tpdb:movie:${TPDB_MERGE_C}`,
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B, TPDB_MERGE_C]), [
+        TPDB_MERGE_A,
+        TPDB_MERGE_C,
       ]);
       const alias = getAcquisitionByReference({
         provider: "tpdb",
