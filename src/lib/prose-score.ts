@@ -280,6 +280,9 @@ export function repairReplySchemaOk(
       new Set(item.candidates.map((c) => fold(c.name))),
     ]),
   );
+  // parseProseRepair joins every entry for the same phrase into one pick
+  // list, so the per-phrase cap counts across entries, not per entry.
+  const distinctByPhrase = new Map<string, Set<string>>();
   for (const [index, entry] of picks.entries()) {
     if (typeof entry !== "object" || entry === null || Array.isArray(entry))
       return { ok: false, reason: `picks entry ${index} is not an object` };
@@ -299,13 +302,18 @@ export function repairReplySchemaOk(
         ok: false,
         reason: `picks entry ${index} has tags that are not a list of strings`,
       };
-    const candidates = candidatesOf.get(fold(phrase));
+    const key = fold(phrase);
+    const candidates = candidatesOf.get(key);
     if (candidates === undefined)
       return {
         ok: false,
         reason: `phrase ${JSON.stringify(phrase)} is not one of the request's phrases`,
       };
-    const distinct = new Set<string>();
+    let distinct = distinctByPhrase.get(key);
+    if (distinct === undefined) {
+      distinct = new Set<string>();
+      distinctByPhrase.set(key, distinct);
+    }
     for (const tag of tags as string[]) {
       const foldedTag = fold(tag);
       if (!candidates.has(foldedTag))

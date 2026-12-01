@@ -659,4 +659,21 @@ test("repairReplySchemaOk: more than the pick cap per phrase is not ok", () => {
     ),
     { ok: true },
   );
+  // The parser accumulates across entries for one phrase, so the cap
+  // counts across entries too: 3 + 2 tags in two entries is a truncated
+  // reply, not an ok one.
+  const split = repairReplySchemaOk(
+    {
+      picks: [
+        { phrase: "outdoor hot tub", tags: ["Outdoor", "Outdoors", "Hot Tub"] },
+        { phrase: "OUTDOOR HOT TUB", tags: ["Pool", "Beach"] },
+      ],
+    },
+    items,
+  );
+  assert.equal(split.ok, false);
+  assert.match(
+    split.ok ? "" : split.reason,
+    /names 5 distinct picks, at most 3/,
+  );
 });
