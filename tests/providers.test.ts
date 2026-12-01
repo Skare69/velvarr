@@ -47,6 +47,7 @@ import {
   crossProviderLink,
   identityLinkKey,
 } from "../src/server/identity-links.ts";
+import { importAccounts, recordMovieMerge } from "../src/server/storage.ts";
 import {
   ARTWORK_FETCH_CONCURRENCY,
   credentialFingerprint,
@@ -1571,6 +1572,213 @@ test("tpdb paging continues when a whole page fails the row mapper", async () =>
     });
     assert.equal(page2.items.length, 1);
     assert.equal(page2.items[0]?.reference.id, MOVIE_ID);
+  } finally {
+    await fixture.close();
+    restore();
+  }
+});
+
+test("tpdb merge walk caps at five extra pages and reports the truncation", async () => {
+  // Six pages whose every row is merged away: the walk consumes windows
+  // 2-6, breaks on its cap with upstream continuation still attested, and
+  // must say so — the grid may not claim "Nothing here yet." while visible
+  // titles sit past the cap (the library grid's truncation pattern).
+  const owner = "9a8b7c6d-5e4f-4a3b-2c1d-0e9f8a7b6c5d";
+  const merged = "2b6f4c8e-1a3d-4e5f-9a0b-7c8d9e0f1a2b";
+  const primary = "1a2b3c4d-5e6f-4a1b-8c9d-0e1f2a3b4c5d";
+  importAccounts([
+    {
+      id: owner,
+      name: "walk-owner",
+      isDisabled: false,
+      enableRemoteAccess: false,
+      enableMediaPlayback: false,
+      isAdministrator: false,
+    },
+  ]);
+  recordMovieMerge(merged, primary, owner);
+  const restore = setEnv({ TPDB_API_TOKEN: TPDB_TOKEN });
+  const mergedRow = (page: number) => ({
+    id: merged,
+    title: `Merged away page ${page}`,
+    posters: {},
+    background: {},
+    performers: [],
+    tags: [],
+    scenes: [],
+    movies: [],
+  });
+  const fixture = await startFixture((req, res) => {
+    const params = queryOf(req.url ?? "");
+    const page = Number(params.get("page") ?? "1");
+    assert.equal((req.url ?? "").split("?")[0], "/movies");
+    sendJson(res, 200, {
+      data: [mergedRow(page)],
+      links: { next: `${fixture.origin}/movies?page=${page + 1}&per_page=1` },
+      meta: { current_page: page, per_page: 1, total: 12, last_page: 12 },
+    });
+  });
+  try {
+    process.env.TPDB_BASE_URL = fixture.origin;
+    const page1 = await searchCatalog({
+      provider: "tpdb",
+      kind: "movie",
+      perPage: 1,
+    });
+    assert.equal(page1.items.length, 0);
+    assert.equal(page1.hasMore, true); // upstream attests more pages
+    assert.equal(page1.page, 6); // the walk consumed windows 2-6
+    assert.equal(page1.mergeWalkCapped, true);
+    assert.equal(fixture.log.length, 6); // five walked fetches, no more
+  } finally {
+    await fixture.close();
+    restore();
+  }
+});
+
+test("tpdb merge walk finds the visible rows on pages five and six", async () => {
+  // Pages 1-4 hold only merged-away rows; pages 5 and 6 hold visible ones.
+  // The walk stops at the first visible row and the served cursor hands
+  // page 6 to the next request, so the grid accumulates both rows.
+  const owner = "8c7b6a5d-4e3f-4c2b-9a8f-7e6d5c4b3a2f";
+  const merged = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a";
+  const primary = "0f1e2d3c-4b5a-49e8-8d7c-6b5a4f3e2d1c";
+  importAccounts([
+    {
+      id: owner,
+      name: "walk-owner-2",
+      isDisabled: false,
+      enableRemoteAccess: false,
+      enableMediaPlayback: false,
+      isAdministrator: false,
+    },
+  ]);
+  recordMovieMerge(merged, primary, owner);
+  const restore = setEnv({ TPDB_API_TOKEN: TPDB_TOKEN });
+  const fixture = await startFixture((req, res) => {
+    const params = queryOf(req.url ?? "");
+    const page = Number(params.get("page") ?? "1");
+    const row =
+      page <= 4
+        ? {
+            id: merged,
+            title: `Merged away page ${page}`,
+            posters: {},
+            background: {},
+            performers: [],
+            tags: [],
+            scenes: [],
+            movies: [],
+          }
+        : {
+            id: page === 5 ? MOVIE_ID : MOVIE_ID_2,
+            title: `Visible on page ${page}`,
+            posters: {},
+            background: {},
+            performers: [],
+            tags: [],
+            scenes: [],
+            movies: [],
+          };
+    sendJson(res, 200, {
+      data: [row],
+      links: {
+        next:
+          page < 6
+            ? `${fixture.origin}/movies?page=${page + 1}&per_page=1`
+            : null,
+      },
+      meta: { current_page: page, per_page: 1, total: 6, last_page: 6 },
+    });
+  });
+  try {
+    process.env.TPDB_BASE_URL = fixture.origin;
+    const page1 = await searchCatalog({
+      provider: "tpdb",
+      kind: "movie",
+      perPage: 1,
+    });
+    assert.deepEqual(
+      page1.items.map((d) => d.reference.id),
+      [MOVIE_ID],
+    );
+    assert.equal(page1.page, 5); // the walk's served cursor
+    assert.equal(page1.hasMore, true); // page 6 exists
+    assert.equal(page1.mergeWalkCapped, undefined); // the walk was not capped
+    const page6 = await searchCatalog({
+      provider: "tpdb",
+      kind: "movie",
+      page: 6,
+      perPage: 1,
+    });
+    assert.deepEqual(
+      page6.items.map((d) => d.reference.id),
+      [MOVIE_ID_2],
+    );
+    assert.equal(page6.hasMore, false);
+    assert.equal(page6.mergeWalkCapped, undefined);
+  } finally {
+    await fixture.close();
+    restore();
+  }
+});
+
+test("tpdb merge walk reports the cap only while upstream continues", async () => {
+  // Six merged-away pages and then a true end (no next link on the last):
+  // nothing is proven to exist past the cap, so the flag must stay unset —
+  // the empty page is an attested end over removed rows, not a truncation.
+  const owner = "7d6e5f4a-3b2c-4d1e-af09-8e7d6c5b4a3f";
+  const merged = "4a3b2c1d-0e9f-4b8a-9c7d-6e5f4a3b2c1d";
+  const primary = "3c2b1a0f-9e8d-4c7b-ab6e-5d4c3b2a1f0e";
+  importAccounts([
+    {
+      id: owner,
+      name: "walk-owner-3",
+      isDisabled: false,
+      enableRemoteAccess: false,
+      enableMediaPlayback: false,
+      isAdministrator: false,
+    },
+  ]);
+  recordMovieMerge(merged, primary, owner);
+  const restore = setEnv({ TPDB_API_TOKEN: TPDB_TOKEN });
+  const fixture = await startFixture((req, res) => {
+    const params = queryOf(req.url ?? "");
+    const page = Number(params.get("page") ?? "1");
+    sendJson(res, 200, {
+      data: [
+        {
+          id: merged,
+          title: `Merged away page ${page}`,
+          posters: {},
+          background: {},
+          performers: [],
+          tags: [],
+          scenes: [],
+          movies: [],
+        },
+      ],
+      links: {
+        next:
+          page < 6
+            ? `${fixture.origin}/movies?page=${page + 1}&per_page=1`
+            : null,
+      },
+      meta: { current_page: page, per_page: 1, total: 6, last_page: 6 },
+    });
+  });
+  try {
+    process.env.TPDB_BASE_URL = fixture.origin;
+    const page1 = await searchCatalog({
+      provider: "tpdb",
+      kind: "movie",
+      perPage: 1,
+    });
+    assert.equal(page1.items.length, 0);
+    assert.equal(page1.page, 6); // the walk still consumed windows 2-6
+    assert.equal(page1.hasMore, false); // upstream attested its end
+    assert.equal(page1.mergeWalkCapped, undefined);
+    assert.equal(fixture.log.length, 6);
   } finally {
     await fixture.close();
     restore();

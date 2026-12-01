@@ -121,6 +121,7 @@ type CatalogSearchPage = {
   hasMore: boolean;
   total?: number;
   totalCountKnown: boolean;
+  mergeWalkCapped?: boolean;
   items: CatalogDetail[];
 };
 
@@ -1026,6 +1027,10 @@ type BrowsePage = {
    * latest page's value wins in the accumulator, never a merge. */
   notices?: BrowseNotice[];
   hiddenTagCount?: number;
+  /** Set when the request's merge walk hit its cap with no visible row:
+   * visible titles exist past the walked windows (the server's
+   * BrowsePage.mergeWalkCapped). */
+  mergeWalkCapped?: boolean;
 };
 
 /** The grid's accumulated state: items from every fetched page plus the
@@ -1042,6 +1047,10 @@ type BrowseAccum = {
   errors: { provider: CatalogProvider; code: string; message: string }[];
   notices: BrowseNotice[];
   hiddenTagCount: number;
+  /** Kept from any page read that hit the merge walk cap (OR-accumulated
+   * like the library grid's truncation flag): the note stays said for the
+   * query once a page read was cut. */
+  mergeWalkCapped: boolean;
 };
 
 /** One tag selection as it travels the include list: a single selection or
@@ -1448,6 +1457,7 @@ export function TitlesView() {
               errors: page.errors,
               notices: page.notices ?? [],
               hiddenTagCount: page.hiddenTagCount ?? 0,
+              mergeWalkCapped: page.mergeWalkCapped === true,
             };
           }
           const items = mergePageItems(prev.items, page.items);
@@ -1475,6 +1485,8 @@ export function TitlesView() {
             // set replaces, never accumulates.
             notices: page.notices ?? [],
             hiddenTagCount: page.hiddenTagCount ?? prev.hiddenTagCount,
+            mergeWalkCapped:
+              prev.mergeWalkCapped || page.mergeWalkCapped === true,
           };
         });
       } catch (e) {
@@ -2028,7 +2040,9 @@ export function TitlesView() {
               {/* Failures and notes stack with a gap of their own and
                   clear space before the results (rule 26: the gap inside
                   a group is smaller than the gap to the next group). */}
-              {(acc.errors.length > 0 || acc.notices.length > 0) && (
+              {(acc.errors.length > 0 ||
+                acc.notices.length > 0 ||
+                acc.mergeWalkCapped) && (
                 <div className="mb-5 grid gap-3">
                   {acc.errors.map((e) =>
                     e.code === "scan_ceiling" ? (
@@ -2060,6 +2074,15 @@ export function TitlesView() {
                       {noticeText(n)}
                     </p>
                   ))}
+                  {/* The merge walk's read-cap cut: visible titles exist
+                      past the walked windows, so an empty or stopped grid
+                      never reads as a complete answer. */}
+                  {acc.mergeWalkCapped && (
+                    <p className="cat-note m-0" role="status">
+                      More titles exist, but the first pages only contained
+                      merged records.
+                    </p>
+                  )}
                 </div>
               )}
               {acc.items.length === 0 ? (
@@ -2070,9 +2093,10 @@ export function TitlesView() {
                   {requestFeedback !== null && (
                     <div className="mb-3">{requestFeedback}</div>
                   )}
-                  {/* Empty is only claimed when no source failed: the
-                      error panels above carry the failures. */}
-                  {acc.errors.length === 0 && (
+                  {/* Empty is only claimed when no source failed and the
+                      merge walk was not capped: the truncation note above
+                      is the truth there, and the two claims contradict. */}
+                  {acc.errors.length === 0 && !acc.mergeWalkCapped && (
                     <div className="panel p-8 text-center text-sm text-muted">
                       {filterCount > 0
                         ? "No titles match your filters. Remove a filter, or check excluded and personal hidden tags."

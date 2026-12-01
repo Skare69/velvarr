@@ -190,6 +190,11 @@ export type BrowsePage = {
   /** Why a source skipped or narrowed an entity filter: muted notes beside
    * the grid, never errors and never total-hiding. */
   notices: BrowseNotice[];
+  /** Copied from the single-stream fast path only (see
+   * CatalogSearchPage.mergeWalkCapped): a fan-out scan never ends on the
+   * walk cap — its stream keeps fetching past the served cursor and ends
+   * at its named scan ceiling instead. */
+  mergeWalkCapped?: boolean;
 };
 
 // --- query-string parsing (shape validation only; combination policy lives
@@ -2032,6 +2037,7 @@ export async function browseTitles(
       hasMore: page.hasMore,
       ...(page.total !== undefined ? { total: page.total } : {}),
       totalCountKnown: page.totalCountKnown,
+      ...(page.mergeWalkCapped === true ? { mergeWalkCapped: true } : {}),
       errors: [],
       notices,
     };

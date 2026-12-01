@@ -1262,6 +1262,11 @@ export interface CatalogSearchPage {
    * with no total. */
   total?: number;
   totalCountKnown: boolean;
+  /** True only when the merge-filter walk broke on its MERGE_PAGE_WALKS cap
+   * with no row kept while upstream continuation was still attested:
+   * visible titles exist past the cap, so the empty page is a truncation,
+   * never an attested end. */
+  mergeWalkCapped?: boolean;
   items: CatalogDetail[];
 }
 
@@ -1513,8 +1518,10 @@ function tpdbQuery(base: Record<string, string | number | undefined>): string {
  * pages reports the last one, so the client's next request (served.page + 1)
  * continues from the first unread upstream page; a no-walk call echoes the
  * requested page unchanged. hasMore comes from the last fetch, and perPage
- * echoes the request. Any dropped row hides the upstream total, which still
- * counts the removed records. */
+ * echoes the request. A walk that breaks on its cap with nothing kept and
+ * upstream continuation attested sets mergeWalkCapped, so the page reads as
+ * a truncation, never as an attested end. Any dropped row hides the
+ * upstream total, which still counts the removed records. */
 async function servedTpdbMoviePage(
   parsed: CatalogSearchPage,
   requestedPage: number,
@@ -1556,6 +1563,13 @@ async function servedTpdbMoviePage(
   }
   if (dropped === 0 && fetchedPage === requestedPage) return parsed;
   const total = dropped === 0 ? current.total : undefined;
+  // The walk broke on its cap with nothing kept while upstream continues:
+  // name the truncation so an empty page never reads as the end (the same
+  // honesty the library grid's read-cap note carries).
+  const walkCapped =
+    items.length === 0 &&
+    current.hasMore &&
+    fetchedPage - requestedPage >= MERGE_PAGE_WALKS;
   return {
     provider: "tpdb",
     kind: "movie",
@@ -1564,6 +1578,7 @@ async function servedTpdbMoviePage(
     hasMore: current.hasMore,
     ...(total !== undefined ? { total } : {}),
     totalCountKnown: total !== undefined,
+    ...(walkCapped ? { mergeWalkCapped: true } : {}),
     items,
   };
 }
