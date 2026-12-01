@@ -175,11 +175,11 @@ async function mergeRoute(
     );
   }
   const body = await readJson(request);
-  // Admission's account is a pre-body snapshot; the merge form POST runs
-  // after this read, the stored-submission check and the upstream reads in
-  // submitTpdbMovieMerge, so the live session re-derives here the way
-  // readAdminJson and mergeMovies re-derive before their writes: a logout,
-  // demotion or disable during the body read gets 403 before any TPDB call.
+  // Admission's account is a pre-body snapshot, so the live session
+  // re-derives twice: here after the body read (the readAdminJson rule),
+  // and inside submitTpdbMovieMerge just before the irreversible form
+  // POST, because two upstream reads run in between. A logout, demotion
+  // or disable in either window gets 403 before any TPDB call.
   requireLiveAdmin(ctx);
   const target = body.target;
   if (!isUuid(target))
@@ -211,7 +211,9 @@ async function mergeRoute(
   // form POST for a merge TPDB already holds.
   let result: TpdbMergeResponse;
   try {
-    result = await submitTpdbMovieMerge(source, target, notes);
+    result = await submitTpdbMovieMerge(source, target, notes, () =>
+      requireLiveAdmin(ctx),
+    );
   } catch (error) {
     if (isTpdbMergeNoWrite(error)) releaseTpdbMergeSubmission(source, target);
     throw error;

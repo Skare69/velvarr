@@ -158,6 +158,7 @@ async function submit(
   scene: number,
   notes: string,
   phase: { posted: boolean },
+  confirmLiveAccess?: () => void,
 ): Promise<TpdbMergeResponse> {
   const token = validateToken(tpdbCredential());
   const site = validateBaseUrl(tpdbSiteUrl());
@@ -189,6 +190,11 @@ async function submit(
   collectCookies(form, jar);
   const xsrf = jar.get("XSRF-TOKEN");
   if (xsrf === undefined) throw sessionError("no CSRF cookie");
+  // The caller re-derives live access here, after both upstream reads and
+  // just before the irreversible POST: a throw in this window leaves
+  // phase.posted false, so it propagates as a plain refusal and TPDB
+  // stored nothing.
+  confirmLiveAccess?.();
   // From here on TPDB may have stored the merge even when no answer
   // arrives: a lost response is not a refusal.
   phase.posted = true;
@@ -287,13 +293,16 @@ export function isTpdbMergeNoWrite(error: unknown): boolean {
 }
 
 /** Submits "source merges into target" on TPDB. Ids are validated UUIDs.
- * Once the form POST left, every failure except TPDB's own refusal is
+ * `confirmLiveAccess` re-derives the caller's live access just before the
+ * form POST, closing the window the two upstream reads open. Once the form
+ * POST left, every failure except TPDB's own refusal is
  * `tpdb_merge_unknown`: the merge may exist, so the client must not offer
  * a blind resubmit. */
 export async function submitTpdbMovieMerge(
   source: string,
   target: string,
   notes: string,
+  confirmLiveAccess?: () => void,
 ): Promise<TpdbMergeResponse> {
   const phase = { posted: false };
   try {
@@ -301,7 +310,7 @@ export async function submitTpdbMovieMerge(
     // pre-POST no-writes and must carry the stored-nothing mark like the
     // submit's own.
     const scene = await targetNumber(target);
-    return await submit(source, scene, notes, phase);
+    return await submit(source, scene, notes, phase, confirmLiveAccess);
   } catch (error) {
     const known = failure(error);
     // tpdb_merge_rejected and tpdb_merge_session are TPDB's own answer

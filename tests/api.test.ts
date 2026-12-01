@@ -923,6 +923,11 @@ type MergeFixture = {
     cookie: string | undefined;
     body?: Record<string, unknown>;
   }[];
+  // VELV-329: a test parks one fixture read mid-submit (a revocation lands
+  // while the request holds) the way the Jellyfin fixture parks.
+  holdPath: string | null;
+  holdArrived: (() => void) | null;
+  holdRelease: (() => void) | null;
 };
 let mergeFixture: MergeFixture | undefined;
 
@@ -970,6 +975,15 @@ async function tpdbMergeHandler(
     cookie: header("cookie"),
   };
   merge.requests.push(entry);
+  // VELV-329: the parked read above fires holdArrived before holdRelease is
+  // assigned, and the assignment lands before the test's continuation runs,
+  // so the test always sees holdRelease set once arrived resolves.
+  if (merge.holdPath === p && !merge.holdRelease) {
+    merge.holdArrived?.();
+    const hold = Promise.withResolvers<void>();
+    merge.holdRelease = hold.resolve;
+    await hold.promise;
+  }
   const html = (status: number, body: string) => {
     res.writeHead(status, { "content-type": "text/html; charset=utf-8" });
     res.end(body);
@@ -16071,6 +16085,9 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
         "theporndb_session=sess1; path=/; httponly",
       ],
       requests: [],
+      holdPath: null,
+      holdArrived: null,
+      holdRelease: null,
       ...patch,
     };
     // The target read must answer the pair's own record: its id has to
@@ -16676,6 +16693,9 @@ test("a session revoked between admission and the handler gets 403 and posts not
       "theporndb_session=sess1; path=/; httponly",
     ],
     requests: [],
+    holdPath: null,
+    holdArrived: null,
+    holdRelease: null,
   };
   // Admission reads the live Jellyfin user after its session snapshot;
   // parking that read parks the request between admission and the handler,
@@ -16727,6 +16747,94 @@ test("a session revoked between admission and the handler gets 403 and posts not
     fx.holdPath = null;
     fx.holdArrived = null;
     fx.holdRelease = null;
+    if (previousSite === undefined) delete process.env.TPDB_SITE_URL;
+    else process.env.TPDB_SITE_URL = previousSite;
+    mergeFixture = undefined;
+    resetMetaCache();
+  }
+});
+
+test("a session revoked during TPDB's reads gets 403 before the form POST", async () => {
+  await boot();
+  const owner = await loginAs("owner");
+  const previousSite = process.env.TPDB_SITE_URL;
+  process.env.TPDB_SITE_URL = tpdbUrl;
+  resetMetaCache();
+  mergeFixture = {
+    mode: "ok",
+    sourceId: DUPLICATE_SOURCE,
+    targetId: DUPLICATE_CANDIDATE,
+    targetStatus: 200,
+    targetRow: { ...tpdbMovieRow(DUPLICATE_CANDIDATE), _id: 5388830 },
+    sessionStatus: 200,
+    sessionCookies: [
+      "XSRF-TOKEN=abc%3D%3D; path=/",
+      "theporndb_session=sess1; path=/; httponly",
+    ],
+    requests: [],
+    holdPath: null,
+    holdArrived: null,
+    holdRelease: null,
+  };
+  // The submit parks in the form-page read, the last upstream read before
+  // the irreversible POST; the revocation lands while it holds.
+  const arrived = Promise.withResolvers<void>();
+  mergeFixture.holdPath = `/movies/${DUPLICATE_SOURCE}/merge`;
+  mergeFixture.holdArrived = arrived.resolve;
+  let pending: Promise<Response> | undefined;
+  try {
+    pending = call(
+      "POST",
+      `/api/catalog/tpdb/movie/${DUPLICATE_SOURCE}/duplicates/merge`,
+      {
+        cookie: owner,
+        body: {
+          target: DUPLICATE_CANDIDATE,
+          notes: `Duplicate of https://theporndb.net/movies/${DUPLICATE_CANDIDATE}`,
+        },
+      },
+    );
+    await arrived.promise;
+    assert.ok(
+      mergeFixture.holdRelease,
+      "the submit parks in the fixture form read",
+    );
+    const raw = /velvarr_session=([^;]+)/.exec(owner)?.[1];
+    assert.ok(raw, "the owner cookie carries the raw session token");
+    // The same storage call logout makes, on the raw cookie token.
+    revokeSession(raw);
+    mergeFixture.holdRelease?.();
+    const res = await pending;
+    pending = undefined;
+    assert.equal(res.status, 403);
+    assert.equal((await errorShape(res)).code, "forbidden");
+    // The two reads ran; the irreversible POST never left, and the pair
+    // stays unsubmitted.
+    assert.equal(
+      mergeFixture?.requests.some((r) => r.method === "POST"),
+      false,
+      "the TPDB stub received no merge POST",
+    );
+    assert.equal(
+      getTpdbMergeSubmission(DUPLICATE_SOURCE, DUPLICATE_CANDIDATE),
+      null,
+      "a stopped submit stores nothing",
+    );
+  } finally {
+    mergeFixture?.holdRelease?.();
+    // A regression would have submitted and stored a row for this pair;
+    // drop it so later pins keep their exact merge state.
+    const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+    db.prepare(
+      "DELETE FROM tpdb_merge_submissions WHERE source_id = ? OR target_id = ?",
+    ).run(DUPLICATE_SOURCE, DUPLICATE_SOURCE);
+    db.close();
+    if (pending) await pending.catch(() => {});
+    if (mergeFixture) {
+      mergeFixture.holdPath = null;
+      mergeFixture.holdArrived = null;
+      mergeFixture.holdRelease = null;
+    }
     if (previousSite === undefined) delete process.env.TPDB_SITE_URL;
     else process.env.TPDB_SITE_URL = previousSite;
     mergeFixture = undefined;
