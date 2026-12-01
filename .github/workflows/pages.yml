@@ -46,10 +46,27 @@ jobs:
           fetch-depth: 0
       - name: Stamp the latest release into the badge
         run: |
-          tag=$(git tag --list 'v*' --sort=-v:refname | head -n 1)
+          # A tag name is repo-writer-controlled text that lands inside a
+          # quoted HTML attribute on the public site, so only a plain vX.Y.Z
+          # release tag may stamp, and awk splices the values in literally
+          # (no sed delimiter or regex metachars in the expression).
+          tag=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
           test -n "$tag"
           published=$(git log -1 --format=%cI "$tag")
-          sed -i "s|data-tag=\"\" data-published=\"\"|data-tag=\"$tag\" data-published=\"$published\"|" site/index.html
+          esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
+          tag=$(printf '%s' "$tag" | esc)
+          published=$(printf '%s' "$published" | esc)
+          awk -v tag="$tag" -v published="$published" '
+            {
+              placeholder = "data-tag=\"\" data-published=\"\""
+              i = index($0, placeholder)
+              if (i > 0) {
+                print substr($0, 1, i - 1) "data-tag=\"" tag "\" data-published=\"" published "\"" substr($0, i + length(placeholder))
+              } else {
+                print
+              }
+            }' site/index.html > site/index.html.tmp
+          mv site/index.html.tmp site/index.html
           grep -q "data-tag=\"$tag\"" site/index.html
           echo "Badge: $tag, $published"
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
