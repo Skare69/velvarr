@@ -63,7 +63,7 @@ import { parseDiscordWebhook } from "../lib/discord-settings.ts";
 
 // Schema identity: application_id spells 'VLVR', user_version is the schema version.
 const APP_ID = 0x564c5652;
-const SCHEMA_VERSION = 19;
+const SCHEMA_VERSION = 20;
 // ponytail: fixed 7-day session TTL; make it an env knob only if an operator asks.
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const BUSY_TIMEOUT_MS = 5000;
@@ -250,6 +250,8 @@ type Statements = {
   listAllMovieMerges: StatementSync;
   putTpdbMergeSubmission: StatementSync;
   getTpdbMergeSubmission: StatementSync;
+  reserveTpdbMergeSubmission: StatementSync;
+  releaseTpdbMergeSubmission: StatementSync;
 };
 
 const MIGRATIONS: Record<number, string> = {
@@ -561,6 +563,30 @@ const MIGRATIONS: Record<number, string> = {
     -- 'confirmed' is the honest default.
     ALTER TABLE tpdb_merge_submissions
       ADD COLUMN state TEXT NOT NULL DEFAULT 'confirmed';
+  `,
+  20: `
+    -- Additive: the canonical pair key that closes the concurrent-submit
+    -- race. New rows carry the sorted id pair in pair_key, and the UNIQUE
+    -- index turns the insert itself into the reservation: of two
+    -- simultaneous submits for one pair — same or opposite direction —
+    -- exactly one reaches TPDB's form. Rows written before migration 20
+    -- keep pair_key NULL (UNIQUE ignores NULL), and the either-direction
+    -- read still locks those pairs. A pair the old race doubled (one row
+    -- per direction) backfills nothing: dropping or rewriting a row is a
+    -- destructive migration, so the twin rows stay frozen and readable.
+    ALTER TABLE tpdb_merge_submissions ADD COLUMN pair_key TEXT;
+    UPDATE tpdb_merge_submissions SET pair_key =
+      CASE WHEN source_id < target_id
+        THEN source_id || '|' || target_id
+        ELSE target_id || '|' || source_id
+      END
+    WHERE NOT EXISTS (
+      SELECT 1 FROM tpdb_merge_submissions twin
+      WHERE twin.source_id = tpdb_merge_submissions.target_id
+        AND twin.target_id = tpdb_merge_submissions.source_id
+    );
+    CREATE UNIQUE INDEX tpdb_merge_submissions_pair
+      ON tpdb_merge_submissions (pair_key);
   `,
 };
 
@@ -1007,10 +1033,16 @@ function S(): Statements {
       ),
       listAllMovieMerges: d.prepare("SELECT merged_id FROM movie_merges"),
       putTpdbMergeSubmission: d.prepare(
-        "INSERT INTO tpdb_merge_submissions (source_id, target_id, submitted_by, submitted_at, message, state) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (source_id, target_id) DO UPDATE SET submitted_by = excluded.submitted_by, submitted_at = excluded.submitted_at, message = excluded.message, state = excluded.state",
+        "INSERT INTO tpdb_merge_submissions (source_id, target_id, submitted_by, submitted_at, message, state, pair_key) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (source_id, target_id) DO UPDATE SET submitted_by = excluded.submitted_by, submitted_at = excluded.submitted_at, message = excluded.message, state = excluded.state, pair_key = excluded.pair_key",
       ),
       getTpdbMergeSubmission: d.prepare(
         "SELECT source_id, submitted_at, message, state FROM tpdb_merge_submissions WHERE (source_id = ? AND target_id = ?) OR (source_id = ? AND target_id = ?) ORDER BY submitted_at DESC LIMIT 1",
+      ),
+      reserveTpdbMergeSubmission: d.prepare(
+        "INSERT INTO tpdb_merge_submissions (source_id, target_id, submitted_by, submitted_at, message, state, pair_key) VALUES (?, ?, ?, ?, NULL, 'unknown', ?)",
+      ),
+      releaseTpdbMergeSubmission: d.prepare(
+        "DELETE FROM tpdb_merge_submissions WHERE (source_id = ? AND target_id = ?) OR (source_id = ? AND target_id = ?)",
       ),
     };
   }
@@ -3873,10 +3905,18 @@ export function listMovieMergesFor(primaryId: string): string[] {
   ).map((row) => row.merged_id);
 }
 
+/** The sorted lowercase pair that keys one TPDB merge submission no
+ *  matter which record was the viewed source. */
+function tpdbMergePairKey(a: string, b: string): string {
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  return x < y ? `${x}|${y}` : `${y}|${x}`;
+}
+
 /** Stores a TPDB merge submission row: `sourceId` merges into `targetId`
  *  on TPDB. `state` says what the row knows: "confirmed" after TPDB's own
- *  word, "unknown" when the form POST left without TPDB's answer. A row
- *  exists once per (source, target) pair; a rewrite replaces it. */
+ *  word, "unknown" when the form POST left without TPDB's answer. One row
+ *  exists per canonical pair; a rewrite replaces it. */
 export function recordTpdbMergeSubmission(
   sourceId: string,
   targetId: string,
@@ -3891,7 +3931,53 @@ export function recordTpdbMergeSubmission(
     Date.now(),
     message,
     state,
+    tpdbMergePairKey(sourceId, targetId),
   );
+}
+
+/** Atomically locks one pair against a second submission: inserts the
+ *  unknown-state row before any upstream call, and the pair key's UNIQUE
+ *  index makes a simultaneous reserve of the same pair fail, whichever
+ *  direction each caller came from. False means the pair is already
+ *  held. The caller must land the outcome through
+ *  recordTpdbMergeSubmission or free the pair through
+ *  releaseTpdbMergeSubmission. */
+export function reserveTpdbMergeSubmission(
+  sourceId: string,
+  targetId: string,
+  submittedBy: string,
+): boolean {
+  try {
+    S().reserveTpdbMergeSubmission.run(
+      sourceId.toLowerCase(),
+      targetId.toLowerCase(),
+      submittedBy,
+      Date.now(),
+      tpdbMergePairKey(sourceId, targetId),
+    );
+    return true;
+  } catch (error) {
+    // node:sqlite reports both the pair key's and the primary key's
+    // refusal as "UNIQUE constraint failed"; any other error is a fault.
+    if (
+      error instanceof Error &&
+      /UNIQUE constraint failed/.test(error.message)
+    )
+      return false;
+    throw error;
+  }
+}
+
+/** Removes one pair's submission row after a known no-write answer (a
+ *  failure before the form POST left, TPDB's own refusal), so the pair
+ *  stays submittable. */
+export function releaseTpdbMergeSubmission(
+  sourceId: string,
+  targetId: string,
+): void {
+  const x = sourceId.toLowerCase();
+  const y = targetId.toLowerCase();
+  S().releaseTpdbMergeSubmission.run(x, y, y, x);
 }
 
 /** The newest TPDB merge submission for the pair, in either direction, or

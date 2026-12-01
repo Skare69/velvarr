@@ -136,10 +136,19 @@ const DROP_MIGRATION_15 = "ALTER TABLE accounts DROP COLUMN prose_search;";
 // A rewind below version 18 must shed migration 18's submissions table, or
 // replaying it fails as a duplicate.
 const DROP_MIGRATION_18 = "DROP TABLE IF EXISTS tpdb_merge_submissions;";
-// A rewind below version 19 must shed migration 19's state column, or
-// replaying its ADD COLUMN fails as a duplicate.
-const DROP_MIGRATION_19 =
-  "ALTER TABLE tpdb_merge_submissions DROP COLUMN state;";
+// A rewind below version 20 must shed migration 20's pair key index and
+// column, or replaying them fails as duplicates.
+const DROP_MIGRATION_20 = `
+  DROP INDEX IF EXISTS tpdb_merge_submissions_pair;
+  ALTER TABLE tpdb_merge_submissions DROP COLUMN pair_key;
+`;
+// A rewind below version 19 must shed migration 19's state column and,
+// through migration 20's drop above, its pair key index and column, or
+// replaying them fails as duplicates.
+const DROP_MIGRATION_19 = `
+  ${DROP_MIGRATION_20}
+  ALTER TABLE tpdb_merge_submissions DROP COLUMN state;
+`;
 // A rewind below version 17 must shed migration 17's merge link table and
 // grant column, or replaying them fails as duplicates. Every such rewind is
 // also below 18, so it sheds migration 18 first.
@@ -1432,7 +1441,7 @@ test("v1 database migrates in place preserving config, accounts, sessions, and g
   ).user_version;
   raw.close();
   // Schema 16 folds stored provider ids to lowercase.
-  assert.equal(version, 19, "v1 database must migrate to the current schema");
+  assert.equal(version, 20, "v1 database must migrate to the current schema");
   assert.equal(owner.proseSearch, false, "migrated accounts start ungranted");
   // A v1 database never contained the removal tables (current migration 5
   // creates none), so nothing here can assert about them; the schema-10 test
@@ -1659,7 +1668,7 @@ test("a schema-10 database migrates to 11: every removal object is dropped, rows
   );
   assert.equal(
     versionRow.user_version,
-    19,
+    20,
     "schema 10 database must migrate to the current schema",
   );
   assert.ok(
@@ -2132,7 +2141,7 @@ test("migration 16 keeps every row: the contacted acquisition and both shadows s
     user_version: number;
   };
   check.close();
-  assert.equal(versionRow.user_version, 19);
+  assert.equal(versionRow.user_version, 20);
   assert.equal(
     mixed.n,
     2,
@@ -2184,6 +2193,120 @@ test("migration 19 adds the submission state: pre-existing rows read confirmed",
     )?.state,
     "unknown",
   );
+});
+
+test("migration 20 reserves one canonical pair: a second reserve loses, the outcome replaces the row, a release frees it", () => {
+  freshDir();
+  storage.bootstrap(testConfig(), ownerUser(), "jf-owner-token");
+  const owner = storage.getAccount(ownerUser().id) as Account;
+  const a = "2a2b3c4d-0000-0000-0e57-000000000211";
+  const b = "2a2b3c4d-0000-0000-0e57-000000000212";
+  assert.equal(storage.getTpdbMergeSubmission(a, b), null);
+
+  // The reservation lands before any upstream call would, as the
+  // unknown-state row under the caller's own direction. A repeat loses,
+  // and so does a reversed reserve: one canonical pair key holds the
+  // pair whichever roles the two callers carry.
+  assert.equal(storage.reserveTpdbMergeSubmission(a, b, owner.id), true);
+  const reserved = storage.getTpdbMergeSubmission(a, b);
+  assert.equal(reserved?.state, "unknown");
+  assert.equal(reserved?.message, null);
+  assert.equal(reserved?.sourceId, a.toLowerCase());
+  assert.equal(storage.reserveTpdbMergeSubmission(a, b, owner.id), false);
+  assert.equal(
+    storage.reserveTpdbMergeSubmission(b, a, owner.id),
+    false,
+    "the reversed reserve loses to the same canonical pair key",
+  );
+
+  // The outcome replaces the reservation in place: the confirmed row
+  // keeps the submitting direction's source.
+  storage.recordTpdbMergeSubmission(a, b, owner.id, "Merge request submitted");
+  const stored = storage.getTpdbMergeSubmission(a, b);
+  assert.equal(stored?.state, "confirmed");
+  assert.equal(stored?.sourceId, a.toLowerCase());
+  assert.equal(stored?.message, "Merge request submitted");
+
+  // A known no-write answer frees the pair for a later submit.
+  storage.releaseTpdbMergeSubmission(a, b);
+  assert.equal(storage.getTpdbMergeSubmission(a, b), null);
+  assert.equal(storage.getTpdbMergeSubmission(b, a), null);
+  assert.equal(storage.reserveTpdbMergeSubmission(a, b, owner.id), true);
+  assert.equal(storage.reserveTpdbMergeSubmission(b, a, owner.id), false);
+});
+
+test("migration 20 adds the canonical pair key: single rows backfill, a raced twin pair stays frozen", () => {
+  const dir = freshDir();
+  storage.bootstrap(testConfig(), ownerUser(), "jf-owner-token");
+  const owner = storage.getAccount(ownerUser().id) as Account;
+  const a = "2a2b3c4d-0000-0000-0e57-000000000221";
+  const b = "2a2b3c4d-0000-0000-0e57-000000000222";
+  const c = "2a2b3c4d-0000-0000-0e57-000000000223";
+  const d = "2a2b3c4d-0000-0000-0e57-000000000224";
+  storage.closeStorage();
+
+  // Pre-20 state, written raw: today's record writes a pair key, so the
+  // legacy rows — including the twin pair, the old race's damage — can
+  // only exist as pre-migration data.
+  const rewind = new DatabaseSync(join(dir, "velvarr.sqlite"));
+  rewind.exec(DROP_MIGRATION_20);
+  rewind.exec("PRAGMA user_version = 19");
+  const seed = rewind.prepare(
+    "INSERT INTO tpdb_merge_submissions (source_id, target_id, submitted_by, submitted_at, message, state) VALUES (?, ?, ?, ?, ?, 'confirmed')",
+  );
+  seed.run(
+    a.toLowerCase(),
+    b.toLowerCase(),
+    owner.id,
+    Date.now(),
+    "Merge request submitted",
+  );
+  seed.run(c.toLowerCase(), d.toLowerCase(), owner.id, Date.now(), "raced");
+  seed.run(d.toLowerCase(), c.toLowerCase(), owner.id, Date.now(), "raced");
+  rewind.close();
+
+  assert.equal(storage.isInitialized(), true);
+  // The single row survives the migration and reads from either key.
+  assert.ok(storage.getTpdbMergeSubmission(a, b));
+  // The raced pair still locks through the either-direction read, and
+  // both keys answer with the same newest row.
+  const raced = storage.getTpdbMergeSubmission(c, d);
+  assert.ok(raced);
+  assert.deepEqual(storage.getTpdbMergeSubmission(d, c), raced);
+
+  const check = new DatabaseSync(join(dir, "velvarr.sqlite"));
+  try {
+    const version = check.prepare("PRAGMA user_version").get() as {
+      user_version: number;
+    };
+    assert.equal(version.user_version, 20);
+    // A pair with one row backfills its pair key; a pair the old race
+    // doubled backfills nothing, so the UNIQUE index still builds and the
+    // frozen rows keep the either-direction read as their only lock.
+    const keys = check
+      .prepare(
+        "SELECT source_id, target_id, pair_key FROM tpdb_merge_submissions ORDER BY source_id",
+      )
+      .all() as {
+      source_id: string;
+      target_id: string;
+      pair_key: string | null;
+    }[];
+    assert.deepEqual(
+      keys.map((r) => [r.source_id, r.target_id, r.pair_key]),
+      [
+        [
+          a.toLowerCase(),
+          b.toLowerCase(),
+          `${a.toLowerCase()}|${b.toLowerCase()}`,
+        ],
+        [c.toLowerCase(), d.toLowerCase(), null],
+        [d.toLowerCase(), c.toLowerCase(), null],
+      ],
+    );
+  } finally {
+    check.close();
+  }
 });
 
 test("migration 16 keeps an uppercase request spelling its acquisition still carries", () => {
@@ -3958,7 +4081,7 @@ test("migration 13 admits failed_permanent and preserves acquisition rows", () =
     const versionRow = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(versionRow.user_version, 19);
+    assert.equal(versionRow.user_version, 20);
     // The fabricated row survives the rebuild intact.
     const row = raw
       .prepare(
@@ -5548,7 +5671,7 @@ test("migration 14 adds the request indexes to a schema 13 database and keeps ev
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 19);
+    assert.equal(version.user_version, 20);
     const present = (
       raw
         .prepare(
@@ -5594,7 +5717,7 @@ test("migration 15 adds the natural-language search grant to a schema 14 databas
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 19);
+    assert.equal(version.user_version, 20);
     const column = (
       raw.prepare("PRAGMA table_info(accounts)").all() as {
         name: string;
@@ -5653,7 +5776,7 @@ test("migration 17 adds the merge grant and movie merge links to a schema 16 dat
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 19);
+    assert.equal(version.user_version, 20);
     const column = (
       raw.prepare("PRAGMA table_info(accounts)").all() as {
         name: string;
@@ -5725,7 +5848,7 @@ test("migration 18 adds TPDB merge submissions to a schema 17 database; a pair r
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 19);
+    assert.equal(version.user_version, 20);
   } finally {
     raw.close();
   }

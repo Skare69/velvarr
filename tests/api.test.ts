@@ -896,6 +896,9 @@ type MergeFixture = {
   targetRow: Record<string, unknown>;
   sessionStatus: number;
   sessionCookies: string[];
+  /** Serves the pair's reversed roles (the other record as source) from
+   * the same script, for the concurrent-submit race test. */
+  mirror?: boolean;
   requests: {
     method: string;
     path: string;
@@ -920,8 +923,24 @@ async function tpdbMergeHandler(
   res: ServerResponse,
   p: string,
 ): Promise<boolean> {
-  const target = `/movies/${merge.targetId}`;
-  const form = `/movies/${merge.sourceId}/merge`;
+  // With mirror armed, the pair's reversed roles run through the same
+  // script: a read of the other record serves its own row (a distinct
+  // numeric id), and the other record's merge form path posts like the
+  // forward one, redirecting back to the other record. Without mirror,
+  // only the armed direction answers.
+  const mirrored =
+    merge.mirror === true &&
+    (p === `/movies/${merge.sourceId}` ||
+      p === `/movies/${merge.targetId}/merge`);
+  const target = mirrored
+    ? `/movies/${merge.sourceId}`
+    : `/movies/${merge.targetId}`;
+  const form = mirrored
+    ? `/movies/${merge.targetId}/merge`
+    : `/movies/${merge.sourceId}/merge`;
+  const targetRow = mirrored
+    ? { ...tpdbMovieRow(merge.sourceId), _id: 5388831 }
+    : merge.targetRow;
   if (p !== target && p !== form) return false;
   const header = (name: string) => {
     const value = req.headers[name];
@@ -972,7 +991,7 @@ async function tpdbMergeHandler(
       return true;
     }
     if (merge.targetStatus !== 200) json(res, merge.targetStatus, {});
-    else json(res, 200, { data: merge.targetRow });
+    else json(res, 200, { data: targetRow });
     return true;
   }
   if (p === form && entry.method === "GET") {
@@ -16380,6 +16399,82 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
           "no fixture request after the first submit",
         );
         assert.equal(posts(fx).length, 1);
+      },
+    );
+
+    await t.test(
+      "two concurrent submits of one pair fire one form POST and store one row",
+      async () => {
+        const a = mergePairId(39);
+        const b = mergePairId(40);
+        const fx = arm({ sourceId: a, targetId: b });
+        const route = at(`tpdb/movie/${a}`);
+        const [left, right] = await Promise.all([
+          submit({ target: b, notes }, owner, route),
+          submit({ target: b, notes }, owner, route),
+        ]);
+        const statuses = [left.status, right.status].sort();
+        assert.deepEqual(
+          statuses,
+          [200, 409],
+          "one submit wins the pair, the other refuses before any upstream call",
+        );
+        const refused = left.status === 409 ? left : right;
+        assert.equal(
+          (await errorShape(refused)).code,
+          "merge_already_submitted",
+        );
+        assert.equal(
+          posts(fx).length,
+          1,
+          "exactly one form POST reaches TPDB for the pair",
+        );
+        const stored = getTpdbMergeSubmission(a, b);
+        assert.equal(stored?.state, "confirmed");
+        assert.equal(stored?.sourceId, a.toLowerCase());
+        assert.equal(stored?.message, "Merge request submitted");
+      },
+    );
+
+    await t.test(
+      "concurrent submits in reversed roles end at one row for the pair",
+      async () => {
+        const a = mergePairId(41);
+        const b = mergePairId(42);
+        const fx = arm({ sourceId: a, targetId: b, mirror: true });
+        const [forward, backward] = await Promise.all([
+          submit({ target: b, notes }, owner, at(`tpdb/movie/${a}`)),
+          submit({ target: a, notes }, owner, at(`tpdb/movie/${b}`)),
+        ]);
+        const statuses = [forward.status, backward.status].sort();
+        assert.deepEqual(statuses, [200, 409]);
+        assert.equal(
+          posts(fx).length,
+          1,
+          "the reversed race also posts TPDB's form once",
+        );
+        const stored = getTpdbMergeSubmission(a, b);
+        assert.ok(stored, "one row exists for the pair");
+        assert.deepEqual(
+          getTpdbMergeSubmission(b, a),
+          stored,
+          "either direction key reads that same single row",
+        );
+        assert.equal(stored.state, "confirmed");
+        // The row's source is whichever submit won the reservation race,
+        // and the fixture recorded exactly that submit's form POST.
+        assert.ok(
+          stored.sourceId === a.toLowerCase() ||
+            stored.sourceId === b.toLowerCase(),
+        );
+        assert.equal(
+          fx.requests.filter(
+            (r) =>
+              r.method === "POST" &&
+              r.path === `/movies/${stored.sourceId}/merge`,
+          ).length,
+          1,
+        );
       },
     );
 

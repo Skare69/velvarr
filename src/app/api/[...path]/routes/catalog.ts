@@ -35,6 +35,8 @@ import {
   listMovieMergesFor,
   recordTpdbMergeSubmission,
   getTpdbMergeSubmission,
+  reserveTpdbMergeSubmission,
+  releaseTpdbMergeSubmission,
 } from "../../../../server/storage.ts";
 import {
   canMergeDuplicates,
@@ -148,7 +150,9 @@ async function performerMatchesRoute(
  * viewed record (source) merges into `target`. A confirmed submission and an
  * unknown result both store a row (the row's state says which), so a reload
  * shows the lock instead of a fresh form and the duplicate check never
- * claims a merge TPDB did not confirm. */
+ * claims a merge TPDB did not confirm. The row is reserved — its canonical
+ * pair key is UNIQUE — before any upstream call, so concurrent submits of
+ * one pair cannot both POST; a known no-write answer releases it. */
 async function mergeRoute(
   ctx: AuthContext,
   request: Request,
@@ -182,15 +186,13 @@ async function mergeRoute(
   // repeat or reverse posts a second form with TPDB's moderators, and an
   // unknown result may already hold TPDB's merge.
   const existing = getTpdbMergeSubmission(source, target);
-  if (existing !== null) {
-    throw new AppError(
-      409,
-      "merge_already_submitted",
-      existing.state === "unknown"
-        ? "An earlier submit for this pair left TPDB's answer unknown, so this pair stays locked. Check both records on TPDB."
-        : "A TPDB merge for this pair is already submitted.",
-    );
-  }
+  if (existing !== null) throw mergeLockError(existing);
+  // The reservation is the real lock: the row's canonical pair key is
+  // UNIQUE, so of two concurrent submits — same or reversed roles —
+  // exactly one reaches TPDB's form, and the loser reads the held row
+  // instead of racing the check-to-act window.
+  if (!reserveTpdbMergeSubmission(source, target, ctx.account.id))
+    throw mergeLockError(getTpdbMergeSubmission(source, target));
   try {
     const result = await submitTpdbMovieMerge(source, target, notes);
     recordTpdbMergeSubmission(source, target, ctx.account.id, result.message);
@@ -206,9 +208,30 @@ async function mergeRoute(
         null,
         "unknown",
       );
+    } else {
+      // TPDB stored nothing — the form POST never left, or it carries
+      // TPDB's own refusal (tpdb_merge_rejected, tpdb_merge_session) — so
+      // the reservation dissolves and the pair stays submittable.
+      releaseTpdbMergeSubmission(source, target);
     }
     throw error;
   }
+}
+
+/** The pair already holds a submission row, or another submit just won the
+ *  reservation: 409, worded by the held row's state. */
+function mergeLockError(
+  existing: {
+    state: "confirmed" | "unknown";
+  } | null,
+): AppError {
+  return new AppError(
+    409,
+    "merge_already_submitted",
+    existing?.state === "unknown"
+      ? "An earlier submit for this pair left TPDB's answer unknown, so this pair stays locked. Check both records on TPDB."
+      : "A TPDB merge for this pair is already submitted.",
+  );
 }
 
 // The grant check sits before any parsing or upstream work: a session
