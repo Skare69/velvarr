@@ -6535,6 +6535,157 @@ describe("tpdb movie merge", () => {
     }
   });
 
+  test("unmerge forks the primary's acquisition even while its requester is disabled", async () => {
+    await bootArmed();
+    const admin = await loginAs("owner");
+    const requester = await loginAs("member");
+    const requester2 = await loginAs("member2");
+    const saveWhisparr = await call("PATCH", "/api/admin/integrations", {
+      cookie: admin,
+      body: {
+        jellyfinUrl,
+        jellyfinExternalUrl: jellyfinUrl,
+        whisparrUrl,
+        whisparrApiKey: whisparrKey,
+        delivery: {
+          enabled: true,
+          rootFolderPath: "/movies",
+          qualityProfileId: 1,
+          searchOnAdd: true,
+        },
+        pathMappings: [
+          { whisparrPrefix: "/data/whisparr", jellyfinPrefix: "/media" },
+        ],
+      },
+    });
+    assert.equal(saveWhisparr.status, 200, await saveWhisparr.clone().text());
+    const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+    try {
+      db.prepare(
+        "DELETE FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (?, ?)",
+      ).run("tpdb", "movie", TPDB_MERGE_A, TPDB_MERGE_B);
+    } finally {
+      db.close();
+    }
+    const requestAndApprove = async (
+      cookie: string,
+      id: string,
+    ): Promise<string> => {
+      const created = await call("POST", "/api/requests", {
+        cookie,
+        body: { media: mergeRef(id) },
+      });
+      assert.equal(created.status, 201, await created.clone().text());
+      const createdBody = (await created.json()) as {
+        request: { id: string };
+      };
+      const requestId = createdBody.request.id;
+      const approved = await call("PATCH", `/api/requests/${requestId}`, {
+        cookie: admin,
+        body: { decision: "approved" },
+      });
+      assert.equal(approved.status, 200, await approved.clone().text());
+      return requestId;
+    };
+    // Row-level truth via direct SQL: listAcquisitionStates() expands each
+    // row's keys through its primary (main's identityLookupKeys), so map
+    // keys no longer count rows.
+    const groupRows = (ids: string[]): string[] => {
+      const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+      try {
+        return (
+          db
+            .prepare(
+              "SELECT external_id FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (SELECT value FROM json_each(?)) ORDER BY external_id",
+            )
+            .all("tpdb", "movie", JSON.stringify(ids)) as {
+            external_id: string;
+          }[]
+        ).map((row) => row.external_id);
+      } finally {
+        db.close();
+      }
+    };
+    /** Toggles member2's enabled flag at the row level: exactly the fact
+     * the fork predicate and the delivery gate read. Direct SQL on purpose
+     * — the admin route's session revocation would strand the suite's
+     * shared member2 cookie for every later test. */
+    const setMember2Enabled = (value: boolean): void => {
+      const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+      try {
+        db.prepare("UPDATE accounts SET enabled = ? WHERE id = ?").run(
+          value ? 1 : 0,
+          MEMBER2_ID,
+        );
+      } finally {
+        db.close();
+      }
+    };
+
+    const request1 = await requestAndApprove(requester, TPDB_MERGE_A);
+    let merged = false;
+    let request2 = "";
+    try {
+      assert.equal(
+        (await postMerge(admin, TPDB_MERGE_A, TPDB_MERGE_B)).status,
+        201,
+      );
+      merged = true;
+      request2 = await requestAndApprove(requester2, TPDB_MERGE_B);
+      // Disable B's requester after its approval: the approved request
+      // stays, but hasEligibleRequester no longer sees the account.
+      setMember2Enabled(false);
+      const cancelled = await call("PATCH", `/api/requests/${request1}`, {
+        cookie: requester,
+        body: { decision: "cancelled" },
+      });
+      assert.equal(cancelled.status, 200, await cancelled.clone().text());
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B]), [TPDB_MERGE_A]);
+
+      // The split must judge approved intent, not current eligibility: a
+      // disabled account's approval resumes when the account is re-enabled,
+      // so B's side still forks the undispatched row (VELV-326, work-check
+      // blocker 8). A's side — cancelled, no intents left — loses its row.
+      assert.equal((await unmerge(admin, TPDB_MERGE_A)).status, 200);
+      merged = false;
+      const owned = getAcquisitionByReference({
+        provider: "tpdb",
+        kind: "movie",
+        id: TPDB_MERGE_B,
+      });
+      assert.ok(owned, "the disabled requester's approval still forks its row");
+      assert.equal(owned.state, "unsent");
+      assert.deepEqual(groupRows([TPDB_MERGE_A, TPDB_MERGE_B]), [TPDB_MERGE_B]);
+
+      // Eligibility still gates dispatch: the fork sits blocked until the
+      // account is back. recordObservationError pushes due_at one recheck
+      // out, so the resume pass runs against a bumped clock.
+      const gated = await runDueWork();
+      assert.equal(gated.delivered, 0);
+      assert.equal(whisparrAddedMovies.length, 0);
+      setMember2Enabled(true);
+      const resumed = await runDueWork(Date.now() + 61_000);
+      assert.equal(resumed.delivered, 1);
+      assert.equal(whisparrAddedMovies.length, 1);
+      assert.equal(whisparrAddedMovies[0]?.tpdbId, TPDB_MERGE_B);
+    } finally {
+      whisparrAddedMovies.length = 0;
+      if (merged) await unmerge(admin, TPDB_MERGE_A);
+      dropRequests(request2 === "" ? [request1] : [request1, request2]);
+      // boot() seeds accounts once per process, so a later test would
+      // inherit a left-disabled flag; always restore it.
+      setMember2Enabled(true);
+      await call("PATCH", "/api/admin/integrations", {
+        cookie: admin,
+        body: {
+          jellyfinUrl,
+          jellyfinExternalUrl: jellyfinUrl,
+          whisparrUrl: "",
+        },
+      });
+    }
+  });
+
   test("unmerge before any cancel forks the shared acquisition for both approvals", async () => {
     await bootArmed();
     const admin = await loginAs("owner");

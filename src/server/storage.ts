@@ -202,6 +202,7 @@ type Statements = {
   listActiveRequestsForIdentity: StatementSync;
   countRequestsByAccount: StatementSync;
   hasEligibleRequester: StatementSync;
+  hasApprovedRequest: StatementSync;
   insertAcquisition: StatementSync;
   insertCarriedImported: StatementSync;
   repairImportedFacts: StatementSync;
@@ -799,6 +800,11 @@ function S(): Statements {
       ),
       hasEligibleRequester: d.prepare(
         "SELECT EXISTS (SELECT 1 FROM requests r JOIN accounts a ON a.id = r.account_id AND a.enabled = 1 WHERE r.provider = ? AND r.kind = ? AND r.external_id = ? AND r.decision = 'approved') AS eligible",
+      ),
+      // Approved intent regardless of account state: eligibility is a
+      // dispatch-time gate, so a fork must not depend on it.
+      hasApprovedRequest: d.prepare(
+        "SELECT EXISTS (SELECT 1 FROM requests WHERE provider = ? AND kind = ? AND external_id = ? AND decision = 'approved') AS approved",
       ),
       insertAcquisition: d.prepare(
         "INSERT OR IGNORE INTO acquisitions (id, instance_id, provider, kind, external_id, state, due_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -3729,7 +3735,11 @@ export function removeMovieMerge(mergedId: string): boolean {
 
 /** The unmerge half of VELV-317. Each side keeps the rows it already
  * holds; a side without a row gets one fork of the group's undispatched
- * row, filed under its first id with an eligible requester. A side whose
+ * row, filed under its first id with an approved request. The fork keys on
+ * the request's decision alone, never on requester eligibility: a disabled
+ * account's approval stays approved and resumes when the account is
+ * re-enabled, and the delivery loop is what gates dispatch on eligibility
+ * (VELV-326). A side whose
  * intents are all gone loses its undispatched rows — they provably have no
  * requester left, and nothing external ever received them. Dispatched or
  * observed rows never move or fork: Whisparr already holds that add under
@@ -3757,10 +3767,10 @@ function repairSplitAcquisitions(sides: string[][]): void {
       const target = side.find(
         (id) =>
           (
-            S().hasEligibleRequester.get("tpdb", "movie", id) as {
-              eligible: number;
+            S().hasApprovedRequest.get("tpdb", "movie", id) as {
+              approved: number;
             }
-          ).eligible === 1,
+          ).approved === 1,
       );
       if (target === undefined) continue;
       S().insertAcquisition.run(
