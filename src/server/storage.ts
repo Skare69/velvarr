@@ -203,7 +203,6 @@ type Statements = {
   countRequestsByAccount: StatementSync;
   hasEligibleRequester: StatementSync;
   insertAcquisition: StatementSync;
-  relocateUndispatchedAcquisition: StatementSync;
   insertCarriedImported: StatementSync;
   repairImportedFacts: StatementSync;
   getAcquisition: StatementSync;
@@ -803,13 +802,6 @@ function S(): Statements {
       ),
       insertAcquisition: d.prepare(
         "INSERT OR IGNORE INTO acquisitions (id, instance_id, provider, kind, external_id, state, due_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      ),
-      // VELV-317: withdrawal kept the group's row alive through another
-      // id's intent — re-point the undispatched row at that intent's
-      // spelling, so an undo of the merge leaves it where an active
-      // approval can still reach and dispatch it.
-      relocateUndispatchedAcquisition: d.prepare(
-        "UPDATE acquisitions SET external_id = ?, updated_at = ? WHERE id = ? AND state IN ('unsent', 'blocked') AND claim_token IS NULL AND attempt_token IS NULL AND submitted_at IS NULL",
       ),
       // An imported row carried to a new identity keeps its observed facts;
       // due_at stays NULL so the row is never scheduled again.
@@ -3059,13 +3051,12 @@ function isUndispatched(row: AcquisitionRow): boolean {
  * active intent remains for this identity's merge group (VELV-317: a
  * request stored under any group id counts, so cancelling one user's
  * request never withdraws the row another group member still wants).
- * When the row survives only through another id's intent, the undispatched
- * row is re-pointed at the earliest surviving intent's spelling: while the
- * merge link holds that is invisible, and an undo of the merge then leaves
- * the work where an active approval can still reach and dispatch it. A
- * dispatched or observed row never moves — its history stays with the id
- * that actually talked to Whisparr. Runs inside the caller's transaction;
- * a later approval re-inserts the row through INSERT OR IGNORE. */
+ * Withdrawal itself never re-points rows: a group can hold several rows
+ * (filed before the merge linked the ids), and moving one onto another's
+ * identity key can only collide. When a split leaves an approval without
+ * work, removeMovieMerge's repair forks it a row. Runs inside the caller's
+ * transaction; a later approval re-inserts the row through INSERT OR
+ * IGNORE. */
 function withdrawIfLastIntent(row: RequestRow): void {
   const instance = getConfig()?.whisparr?.instanceId;
   if (instance === undefined) return;
@@ -3078,9 +3069,6 @@ function withdrawIfLastIntent(row: RequestRow): void {
     ...movieMergeGroupIds(row.provider, row.kind, row.external_id),
   ].filter((id) => id === row.external_id || id.toLowerCase() !== spelling);
   let active = 0;
-  let ownActive = 0;
-  const survivors: { external_id: string; created_at: number; id: string }[] =
-    [];
   for (const groupId of new Set(ids)) {
     const count = S().countActiveRequestsExcept.get(
       row.provider,
@@ -3089,37 +3077,16 @@ function withdrawIfLastIntent(row: RequestRow): void {
       row.id,
     ) as { n: number };
     active += count.n;
-    if (groupId === row.external_id) ownActive += count.n;
-    if (count.n > 0 && groupId !== row.external_id) {
-      survivors.push(
-        ...(S().listActiveRequestsForIdentity.all(
-          row.provider,
-          row.kind,
-          groupId,
-          row.id,
-        ) as { external_id: string; created_at: number; id: string }[]),
-      );
-    }
+    if (active > 0) break;
   }
-  const shared = getAcquisitionInMergeGroup(
-    instance,
-    row.provider,
-    row.kind,
-    row.external_id,
-  );
   if (active === 0) {
+    const shared = getAcquisitionInMergeGroup(
+      instance,
+      row.provider,
+      row.kind,
+      row.external_id,
+    );
     if (shared !== undefined) S().withdrawUndispatched.run(shared.id);
-    return;
-  }
-  if (shared !== undefined && ownActive === 0 && survivors.length > 0) {
-    survivors.sort(
-      (a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : 1),
-    );
-    S().relocateUndispatchedAcquisition.run(
-      survivors[0]!.external_id,
-      Date.now(),
-      shared.id,
-    );
   }
 }
 
@@ -3697,68 +3664,99 @@ export function recordMovieMerge(
 /** Deletes the one link row; every stored reference reads the old way
  * again. Returns false when no link exists. The split repairs shared
  * acquisition work in the same transaction (VELV-317): while the link
- * held, one undispatched row served every alias's active approval, and
- * after the delete the aliases are separate records again — so each alias
- * that still holds an active approved request and no row of its own gets a
- * fork of the undispatched row, or its approval could never dispatch.
- * Dispatched or observed rows never fork: Whisparr already holds the add
- * under the holding id, and a copy would only decay to a proven absence. */
+ * held, one undispatched row could serve every alias's active approval,
+ * and after the delete the two sides are separate releases again — so each
+ * split side that still holds an active approved request and no row of its
+ * own gets one fork of the group's undispatched row, or its approval could
+ * never dispatch. One fork per side, never per alias: aliases that remain
+ * linked after this unmerge are still one release. */
 export function removeMovieMerge(mergedId: string): boolean {
   const folded = mergedId.toLowerCase();
   const d = open();
   return inTransaction(d, () => {
-    // The former group must be resolved before the delete: afterwards the
+    // The split sides must be resolved before the delete: afterwards the
     // merged-away id's group is itself alone.
-    const group = movieMergeGroupIds("tpdb", "movie", folded);
+    const link = S().getMovieMerge.get(folded) as
+      { merged_id: string; primary_id: string } | undefined;
     const removed = Number(S().deleteMovieMerge.run(folded).changes) > 0;
-    if (removed) repairSplitAcquisitions(group);
+    if (removed && link !== undefined) {
+      repairSplitAcquisitions([
+        [folded],
+        [
+          link.primary_id,
+          ...listMovieMergesFor(link.primary_id).filter((id) => id !== folded),
+        ],
+      ]);
+    }
     return removed;
   });
 }
 
-/** The unmerge half of VELV-317: fork the group's one undispatched row for
- * every former alias that holds an active approved request and no row of
- * its own. Merges exist only for tpdb movies, so provider and kind are
- * fixed here. Runs inside removeMovieMerge's transaction. */
-function repairSplitAcquisitions(group: string[]): void {
+/** The unmerge half of VELV-317. Each side keeps the rows it already
+ * holds; a side without a row gets one fork of the group's undispatched
+ * row, filed under its first id with an eligible requester. A side whose
+ * intents are all gone loses its undispatched rows — they provably have no
+ * requester left, and nothing external ever received them. Dispatched or
+ * observed rows never move or fork: Whisparr already holds that add under
+ * the holding id, and a copy would only decay to a proven absence. Merges
+ * exist only for tpdb movies, so provider and kind are fixed here. Runs
+ * inside removeMovieMerge's transaction. */
+function repairSplitAcquisitions(sides: string[][]): void {
   const instance = getConfig()?.whisparr?.instanceId;
   if (instance === undefined) return;
-  const rows = new Map(
-    group.map((id) => [
-      id,
-      S().getAcquisitionByIdentity.get(instance, "tpdb", "movie", id) as
-        AcquisitionRow | undefined,
-    ]),
-  );
-  let source: AcquisitionRow | undefined;
-  for (const row of rows.values()) {
-    if (row !== undefined && isUndispatched(row)) {
-      source = row;
-      break;
+  const sidesWithRows = sides.map((side) => ({
+    side,
+    rows: side
+      .map((id) =>
+        S().getAcquisitionByIdentity.get(instance, "tpdb", "movie", id),
+      )
+      .filter((row): row is AcquisitionRow => row !== undefined),
+  }));
+  const source = sidesWithRows
+    .flatMap(({ rows }) => rows)
+    .find((row) => isUndispatched(row));
+  if (source !== undefined) {
+    const now = Date.now();
+    for (const { side, rows } of sidesWithRows) {
+      if (rows.length > 0) continue;
+      const target = side.find(
+        (id) =>
+          (
+            S().hasEligibleRequester.get("tpdb", "movie", id) as {
+              eligible: number;
+            }
+          ).eligible === 1,
+      );
+      if (target === undefined) continue;
+      S().insertAcquisition.run(
+        randomUUID(),
+        instance,
+        "tpdb",
+        "movie",
+        target,
+        source.state,
+        source.due_at,
+        source.created_at,
+        now,
+      );
     }
   }
-  if (source === undefined) return;
-  const now = Date.now();
-  for (const id of group) {
-    if (rows.get(id) !== undefined) continue;
-    const active = S().listActiveRequestsForIdentity.all(
-      "tpdb",
-      "movie",
-      id,
-      "",
-    ) as { id: string }[];
-    if (active.length === 0) continue;
-    S().insertAcquisition.run(
-      randomUUID(),
-      instance,
-      "tpdb",
-      "movie",
-      id,
-      source.state,
-      source.due_at,
-      source.created_at,
-      now,
+  for (const { side, rows } of sidesWithRows) {
+    const activeLeft = side.some(
+      (id) =>
+        (
+          S().listActiveRequestsForIdentity.all(
+            "tpdb",
+            "movie",
+            id,
+            "",
+          ) as unknown[]
+        ).length > 0,
     );
+    if (activeLeft) continue;
+    for (const row of rows) {
+      if (isUndispatched(row)) S().withdrawUndispatched.run(row.id);
+    }
   }
 }
 
