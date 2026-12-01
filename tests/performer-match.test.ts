@@ -8,6 +8,8 @@ import type {
   PerformerMatchSignal,
 } from "../src/lib/contracts.ts";
 import { scorePerformerMatch } from "../src/server/performer-match.ts";
+import { performerMatchSuggestions } from "../src/server/performer-suggestions.ts";
+import type { CatalogSearchPage } from "../src/server/providers.ts";
 
 // The scorer behind performer match suggestions
 // (docs/specs/performer-matches.md, "Scoring"). The subject is always the
@@ -518,4 +520,80 @@ test("property: the score stays in 0..100, matches its band, and ignores directi
       assert.equal(reverse.hardConflict, forward.hardConflict);
     }),
   );
+});
+
+// Suggestions read one search page per name through injected provider I/O,
+// so a test can hand back exactly the page the adapter would. The contract
+// under test: a page that reports more results is a ceiling, not an
+// exhausted search — the answer names the ceiling even when every candidate
+// fit the cap, or an absent suggestion reads as a confirmed absence
+// (docs/specs/performer-matches.md, "UI"). Both sides of the truncation
+// rule get a case: TPDB's next link and StashDB's count beyond the rows it
+// delivered. detailOf answers null, so suggestions and errors stay empty
+// and the note is the only content.
+
+const pageRow = (provider: "tpdb" | "stashdb", i: number): CatalogDetail => ({
+  reference: {
+    provider,
+    kind: "performer",
+    id:
+      provider === "tpdb"
+        ? `2a2b3c4d-0000-4000-8000-0000000b1${String(i).padStart(3, "0")}`
+        : `4c4d5e6f-0000-4000-8000-0000000b1${String(i).padStart(3, "0")}`,
+  },
+  title: `Page Result ${i}`,
+  credits: [],
+  tags: [],
+  related: [],
+  links: [],
+  aliases: [],
+});
+
+const truncatedPage = (
+  provider: "tpdb" | "stashdb",
+  count: number,
+  hasMore: boolean,
+  totalKnown: boolean,
+): CatalogSearchPage => ({
+  provider,
+  kind: "performer",
+  page: 1,
+  perPage: count,
+  hasMore,
+  ...(totalKnown ? { total: count } : {}),
+  totalCountKnown: totalKnown,
+  items: Array.from({ length: count }, (_, i) => pageRow(provider, i)),
+});
+
+test("a TPDB search page with a next link is named truncated, never a clean absence", async () => {
+  const res = await performerMatchSuggestions(
+    performer("stashdb", "Truncated Search Performer"),
+    {
+      search: async () => truncatedPage("tpdb", 10, true, false),
+      detailOf: async () => null,
+    },
+  );
+  assert.deepEqual(res.searched, ["Truncated Search Performer"]);
+  assert.deepEqual(res.errors, []);
+  assert.deepEqual(res.suggestions, []);
+  assert.deepEqual(res.incomplete, [
+    "Searched only the first page of TPDB results for each name",
+  ]);
+});
+
+test("a StashDB search whose known total exceeds its rows is named truncated", async () => {
+  const page: CatalogSearchPage = {
+    ...truncatedPage("stashdb", 10, false, true),
+    total: 13,
+  };
+  const res = await performerMatchSuggestions(
+    performer("tpdb", "Truncated Search Performer"),
+    { search: async () => page, detailOf: async () => null },
+  );
+  assert.deepEqual(res.searched, ["Truncated Search Performer"]);
+  assert.deepEqual(res.errors, []);
+  assert.deepEqual(res.suggestions, []);
+  assert.deepEqual(res.incomplete, [
+    "Searched only the first page of StashDB results for each name",
+  ]);
 });
