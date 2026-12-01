@@ -3819,8 +3819,10 @@ export function recordMovieMerge(
  * held, one undispatched row could serve every alias's active approval,
  * and after the delete the two sides are separate releases again — so each
  * split side that still holds an active approved request and no row of its
- * own gets one fork of the group's undispatched row, or its approval could
- * never dispatch. One fork per side, never per alias: aliases that remain
+ * own gets one fork of the group's work, or its approval could never
+ * dispatch. An undispatched source keeps its state; after the merge's
+ * withdrawal (VELV-336) a sent survivor forks as fresh unsent delivery.
+ * One fork per side, never per alias: aliases that remain
  * linked after this unmerge are still one release. */
 export function removeMovieMerge(mergedId: string): boolean {
   const folded = mergedId.toLowerCase();
@@ -3868,11 +3870,21 @@ function repairSplitAcquisitions(sides: string[][]): void {
       )
       .filter((row): row is AcquisitionRow => row !== undefined),
   }));
-  const source = sidesWithRows
-    .flatMap(({ rows }) => rows)
-    .find((row) => isUndispatched(row));
+  const allRows = sidesWithRows.flatMap(({ rows }) => rows);
+  const source =
+    allRows.find((row) => isUndispatched(row)) ??
+    // VELV-336: the merge write withdraws every never-sent row but one, so
+    // a split side can hold an approved request and no row at all while the
+    // group's survivor already dispatched. The approval is still live work:
+    // fork the survivor as fresh unsent delivery — the side is its own
+    // release again, and Whisparr holds it under the survivor's id.
+    allRows.find((row) => row.state !== "failed_permanent");
   if (source !== undefined) {
     const now = Date.now();
+    // An undispatched source keeps its own state and schedule; a sent
+    // source forks as fresh unsent work due now.
+    const forkedState = isUndispatched(source) ? source.state : "unsent";
+    const forkedDue = isUndispatched(source) ? source.due_at : now;
     for (const { side, rows } of sidesWithRows) {
       if (rows.length > 0) continue;
       const target = side.find(
@@ -3890,8 +3902,8 @@ function repairSplitAcquisitions(sides: string[][]): void {
         "tpdb",
         "movie",
         target,
-        source.state,
-        source.due_at,
+        forkedState,
+        forkedDue,
         source.created_at,
         now,
       );

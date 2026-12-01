@@ -86,8 +86,10 @@ stays the parent card's scope.
   one release would both add it to Whisparr). The group keeps one covering
   row — already-sent work first, else the primary's own row — and every other
   never-sent row is withdrawn (deleted, the cancel path's rule). Sent rows
-  keep their history; an unmerge re-forks undispatched work to split sides
-  that still hold approved requests.
+  keep their history; an unmerge re-forks work to split sides that still hold
+  approved requests — undispatched work keeps its state, and a side left
+  rowless by the merge's withdrawal (its survivor already dispatched) gets
+  fresh unsent delivery (VELV-336).
 - Library: a `LibraryItem` whose `catalog` reference is a merged-away TPDB
   movie resolves to the primary at read time. Library and the Jellyfin-recent
   rail group display by canonical identity, so a merged pair never shows as

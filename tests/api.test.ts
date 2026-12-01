@@ -6571,6 +6571,120 @@ describe("tpdb movie merge", () => {
     }
   });
 
+  test("unmerge after the survivor dispatched restores the split side's approval as fresh work", async () => {
+    await bootArmed();
+    const admin = await loginAs("owner");
+    const requester = await loginAs("member");
+    const requester2 = await loginAs("member2");
+    const saveWhisparr = await call("PATCH", "/api/admin/integrations", {
+      cookie: admin,
+      body: {
+        jellyfinUrl,
+        jellyfinExternalUrl: jellyfinUrl,
+        whisparrUrl,
+        whisparrApiKey: whisparrKey,
+        delivery: {
+          enabled: true,
+          rootFolderPath: "/movies",
+          qualityProfileId: 1,
+          searchOnAdd: true,
+        },
+        pathMappings: [
+          { whisparrPrefix: "/data/whisparr", jellyfinPrefix: "/media" },
+        ],
+      },
+    });
+    assert.equal(saveWhisparr.status, 200, await saveWhisparr.clone().text());
+    const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+    try {
+      db.prepare(
+        "DELETE FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (?, ?)",
+      ).run("tpdb", "movie", TPDB_MERGE_A, TPDB_MERGE_B);
+    } finally {
+      db.close();
+    }
+    const requestAndApprove = async (
+      cookie: string,
+      id: string,
+    ): Promise<string> => {
+      const created = await call("POST", "/api/requests", {
+        cookie,
+        body: { media: mergeRef(id) },
+      });
+      assert.equal(created.status, 201, await created.clone().text());
+      const createdBody = (await created.json()) as {
+        request: { id: string };
+      };
+      const requestId = createdBody.request.id;
+      const approved = await call("PATCH", `/api/requests/${requestId}`, {
+        cookie: admin,
+        body: { decision: "approved" },
+      });
+      assert.equal(approved.status, 200, await approved.clone().text());
+      return requestId;
+    };
+
+    const request1 = await requestAndApprove(requester, TPDB_MERGE_A);
+    const request2 = await requestAndApprove(requester2, TPDB_MERGE_B);
+    let merged = false;
+    try {
+      assert.equal(
+        (await postMerge(admin, TPDB_MERGE_A, TPDB_MERGE_B)).status,
+        201,
+      );
+      merged = true;
+      // The merge withdrew A's never-sent row; B's row is the group's one
+      // dispatchable row and the pass delivers it.
+      const pass = await runDueWork();
+      assert.equal(pass.delivered, 1);
+      assert.equal(whisparrAddedMovies[0]?.tpdbId, TPDB_MERGE_B);
+
+      // Undo after delivery: A's approval is still live work, but Whisparr
+      // holds the release under B's id. The split must restore A's side as
+      // fresh unsent delivery — not leave an approved request stranded
+      // without an acquisition.
+      assert.equal((await unmerge(admin, TPDB_MERGE_A)).status, 200);
+      merged = false;
+      const restored = getAcquisitionByReference({
+        provider: "tpdb",
+        kind: "movie",
+        id: TPDB_MERGE_A,
+      });
+      assert.ok(restored, "the split restores the deleted side's approval");
+      assert.equal(restored.state, "unsent");
+      const kept = getAcquisitionByReference({
+        provider: "tpdb",
+        kind: "movie",
+        id: TPDB_MERGE_B,
+      });
+      assert.ok(kept);
+      assert.equal(kept.state, "monitoring");
+      assert.notEqual(restored.id, kept.id);
+
+      // The next pass delivers the restored side's own add.
+      const secondPass = await runDueWork();
+      assert.equal(secondPass.delivered, 1);
+      assert.equal(whisparrAddedMovies.length, 2);
+      assert.equal(
+        whisparrAddedMovies[1]?.tpdbId,
+        TPDB_MERGE_A,
+        "the restored side dispatches its own add",
+      );
+    } finally {
+      whisparrAddedMovies.length = 0;
+      if (merged) await unmerge(admin, TPDB_MERGE_A);
+      dropRequests([request1, request2]);
+      await call("PATCH", "/api/admin/integrations", {
+        cookie: admin,
+        body: {
+          jellyfinUrl,
+          jellyfinExternalUrl: jellyfinUrl,
+          whisparrUrl: "",
+        },
+      });
+    }
+  });
+
   test("unmerge after the surviving requester's cancel forks the primary its own acquisition", async () => {
     await bootArmed();
     const admin = await loginAs("owner");
