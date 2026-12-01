@@ -3093,6 +3093,72 @@ test("a restart backfill never forks the merge group's shared acquisition", () =
   );
 });
 
+test("a URL change carries the group's imported row though a newer alias enqueues first", () => {
+  freshDir();
+  storage.bootstrap(deliveryConfig(true), ownerUser(), "jf-owner-token");
+  const owner = storage.getAccount(ownerUser().id) as Account;
+  const MERGED: MediaReference = {
+    provider: "tpdb",
+    kind: "movie",
+    id: "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+  };
+
+  // A approved, delivered, observed imported with its file facts.
+  const requestA = storage.createRequest(owner.id, MOVIE);
+  storage.decideRequest(owner, requestA.id, "approved");
+  const rowA = storage.getAcquisitionByReference(MOVIE);
+  assert.ok(rowA);
+  storage.recordAcquisitionObservation(rowA.id, {
+    state: "imported",
+    item: {
+      whisparrId: 42,
+      path: "/data/whisparr/movie.mkv",
+      title: "Carried Movie",
+      monitored: true,
+    },
+  });
+
+  // The merge redirects B's newer approval to the group's imported row;
+  // decideRequest attaches it as a no-op, so B carries no work of its own.
+  storage.recordMovieMerge(MOVIE.id, MERGED.id, owner.id);
+  const requester = admit(
+    (storage.importAccounts([otherUser()])[0] as Account).id,
+  );
+  const requestB = storage.createRequest(requester.id, MERGED);
+  storage.decideRequest(owner, requestB.id, "approved");
+
+  // Backfilling the new identity must carry A's imported outcome with its
+  // facts even though B (the newer request) enqueues first: an unsent row
+  // inserted for B must not suppress A's carry (VELV-325 send-back).
+  const moved = deliveryConfig(true);
+  moved.whisparr = { ...moved.whisparr!, url: "http://127.0.0.1:6970" };
+  storage.saveConfig(moved);
+
+  const carried = storage.getAcquisitionByReference(MOVIE);
+  assert.ok(carried, "the imported alias still resolves after the change");
+  assert.equal(carried.state, "imported", "the imported state survives");
+  assert.equal(carried.whisparrId, 42, "whisparrId survives");
+  assert.equal(
+    carried.whisparrPath,
+    "/data/whisparr/movie.mkv",
+    "the path survives",
+  );
+  assert.ok(carried.lastObservedAt, "lastObservedAt survives");
+  assert.equal(
+    carried.dueAt,
+    null,
+    "a carried imported row is never scheduled",
+  );
+  const forB = storage.getAcquisitionByReference(MERGED);
+  assert.ok(forB, "B still resolves the group's work after the change");
+  assert.equal(forB.id, carried.id, "one row still serves the whole group");
+  assert.equal(
+    storage.listDueAcquisitions(Date.now() + 60_000).length,
+    0,
+    "nothing re-dispatches: the group's outcome is imported",
+  );
+});
+
 test("a URL change carries imported approvals forward and still delivers never-dispatched ones", () => {
   freshDir();
   storage.bootstrap(deliveryConfig(true), ownerUser(), "jf-owner-token");

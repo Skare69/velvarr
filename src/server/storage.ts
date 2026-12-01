@@ -1377,19 +1377,27 @@ export function getConfig(): IntegrationConfig | null {
  * are never reused or scheduled. The carried row keeps the prior row's
  * observed facts (path, title, id, last observation): without them every
  * availability check reads "awaiting scan" forever, because 'imported' is
- * never scheduled for re-observation. An approval whose merge group already
- * holds a row on this instance is skipped: the group shares one acquisition
- * whatever id the row lives under (VELV-317), so enqueuing past that check
- * forked the group on restart — the shared row lived under alias A, the
- * approved alias B found nothing under its own id, and one pass added the
- * release to Whisparr twice. decideRequest attaches through the same walk. */
+ * never scheduled for re-observation. The backfill runs in two passes so a
+ * URL change cannot lose that history inside a merge group (VELV-325): the
+ * carry pass runs before any insert, because an unsent row enqueued for one
+ * alias must not make the group check skip another alias's imported carry —
+ * the newer approval enqueues first, and the imported alias lost its state
+ * and facts when the carry ran after it. The enqueue pass then adds
+ * never-tracked work, one row per release per instance: the group shares
+ * one acquisition whatever id the row lives under (VELV-317), so enqueuing
+ * past that check forked the group on restart — the shared row lived under
+ * alias A, the approved alias B found nothing under its own id, and one
+ * pass added the release to Whisparr twice. decideRequest attaches through
+ * the same walk. */
 function backfillApprovals(
   instanceId: string,
   state: "unsent" | "blocked",
   now: number,
 ): void {
-  for (const row of S().listAllRequests.all() as RequestRow[]) {
-    if (row.decision !== "approved") continue;
+  const requests = (S().listAllRequests.all() as RequestRow[]).filter(
+    (row) => row.decision === "approved",
+  );
+  for (const row of requests) {
     if (
       getAcquisitionInMergeGroup(
         instanceId,
@@ -1405,37 +1413,48 @@ function backfillApprovals(
       row.kind,
       row.external_id,
     ) as AcquisitionRow | undefined;
-    const carried = prior?.state === "imported" ? "imported" : state;
-    if (carried === "imported" && prior) {
-      S().insertCarriedImported.run(
-        randomUUID(),
+    if (prior?.state !== "imported") continue;
+    S().insertCarriedImported.run(
+      randomUUID(),
+      instanceId,
+      row.provider,
+      row.kind,
+      row.external_id,
+      now,
+      now,
+      prior.last_observed_at,
+      prior.whisparr_id,
+      prior.whisparr_path,
+      prior.whisparr_title,
+      prior.whisparr_monitored,
+      prior.whisparr_progress,
+      prior.whisparr_timeleft,
+    );
+  }
+  for (const row of requests) {
+    if (
+      getAcquisitionInMergeGroup(
         instanceId,
         row.provider,
         row.kind,
         row.external_id,
-        now,
-        now,
-        prior.last_observed_at,
-        prior.whisparr_id,
-        prior.whisparr_path,
-        prior.whisparr_title,
-        prior.whisparr_monitored,
-        prior.whisparr_progress,
-        prior.whisparr_timeleft,
-      );
-    } else {
-      S().insertAcquisition.run(
-        randomUUID(),
-        instanceId,
-        row.provider,
-        row.kind,
-        row.external_id,
-        carried,
-        carried === "unsent" ? now : null,
-        now,
-        now,
-      );
+      ) !== undefined
+    ) {
+      continue;
     }
+    // Nothing here carries: a request with an imported prior either carried
+    // in the pass above or sits behind a row this instance already holds.
+    S().insertAcquisition.run(
+      randomUUID(),
+      instanceId,
+      row.provider,
+      row.kind,
+      row.external_id,
+      state,
+      state === "unsent" ? now : null,
+      now,
+      now,
+    );
   }
 }
 
