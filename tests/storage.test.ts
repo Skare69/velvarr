@@ -2254,24 +2254,34 @@ test("migration 20 adds the canonical pair key: single rows backfill, a raced tw
   const seed = rewind.prepare(
     "INSERT INTO tpdb_merge_submissions (source_id, target_id, submitted_by, submitted_at, message, state) VALUES (?, ?, ?, ?, ?, 'confirmed')",
   );
+  const seededAt = Date.now();
   seed.run(
     a.toLowerCase(),
     b.toLowerCase(),
     owner.id,
-    Date.now(),
+    seededAt,
     "Merge request submitted",
   );
-  seed.run(c.toLowerCase(), d.toLowerCase(), owner.id, Date.now(), "raced");
-  seed.run(d.toLowerCase(), c.toLowerCase(), owner.id, Date.now(), "raced");
+  // The twin rows carry distinct timestamps: the either-direction read's
+  // newest-wins pick is only pinned under a strict order. Equal
+  // timestamps resolved per query plan — one key answered one twin, the
+  // other key the other (CI run 46665782957).
+  seed.run(c.toLowerCase(), d.toLowerCase(), owner.id, seededAt, "raced");
+  seed.run(d.toLowerCase(), c.toLowerCase(), owner.id, seededAt + 1, "raced");
   rewind.close();
 
   assert.equal(storage.isInitialized(), true);
   // The single row survives the migration and reads from either key.
   assert.ok(storage.getTpdbMergeSubmission(a, b));
   // The raced pair still locks through the either-direction read, and
-  // both keys answer with the same newest row.
+  // both keys answer with the same newest row: the later twin.
   const raced = storage.getTpdbMergeSubmission(c, d);
   assert.ok(raced);
+  assert.equal(
+    raced.sourceId,
+    d.toLowerCase(),
+    "the later twin is the newest row the either-direction read answers with",
+  );
   assert.deepEqual(storage.getTpdbMergeSubmission(d, c), raced);
 
   const check = new DatabaseSync(join(dir, "velvarr.sqlite"));
