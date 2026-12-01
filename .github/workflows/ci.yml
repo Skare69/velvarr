@@ -240,7 +240,9 @@ jobs:
       # storage. process.arch pins that the running engine really is arm64.
       - name: Smoke test arm64 image under QEMU
         run: |
-          image="ghcr.io/${{ github.repository }}:${{ steps.meta.outputs.version }}"
+          # Docker image references must be lowercase; github.repository
+          # keeps the owner's casing ("Skare69/velvarr"), so lowercase it.
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${{ steps.meta.outputs.version }}"
           docker run -d --name velvarr-arm64-smoke --platform linux/arm64 \
             -p 127.0.0.1:6699:6699 \
             -e "VELVARR_SECRET_KEY=$(openssl rand -hex 32)" \
