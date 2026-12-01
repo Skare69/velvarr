@@ -9,7 +9,7 @@
 // and the bar set is the card table below (DRAFT_BARS, REPAIR_BARS).
 
 import { PROSE_REPLY_NOT_JSON, type ProseDraft } from "./prose-draft.ts";
-import type { RepairItem } from "./prose-repair.ts";
+import { REPAIR_PICKS_MAX, type RepairItem } from "./prose-repair.ts";
 
 export type Category = "include" | "exclude" | "performers" | "studios";
 
@@ -256,8 +256,10 @@ const replyKeysOk = (reply: object): reply is { picks: unknown } =>
  * invalid, so shape, phrase membership and candidate membership are graded
  * from the raw reply instead. The fold is the repair parser's own, so a
  * reply that spells a candidate with different case or spacing stays ok.
- * Duplicate candidate tags stay ok (the parser dedupes), an empty picks
- * array is ok, and every failure names what is wrong. */
+ * Duplicate candidate tags stay ok (the parser dedupes), more than
+ * REPAIR_PICKS_MAX distinct candidates for one phrase is not ok (the
+ * parser would silently truncate them), an empty picks array is ok, and
+ * every failure names what is wrong. */
 export function repairReplySchemaOk(
   answer: unknown,
   items: RepairItem[],
@@ -303,12 +305,24 @@ export function repairReplySchemaOk(
         ok: false,
         reason: `phrase ${JSON.stringify(phrase)} is not one of the request's phrases`,
       };
-    for (const tag of tags as string[])
-      if (!candidates.has(fold(tag)))
+    const distinct = new Set<string>();
+    for (const tag of tags as string[]) {
+      const foldedTag = fold(tag);
+      if (!candidates.has(foldedTag))
         return {
           ok: false,
           reason: `tag ${JSON.stringify(tag)} is not a candidate of phrase ${JSON.stringify(phrase)}`,
         };
+      distinct.add(foldedTag);
+    }
+    // parseProseRepair applies at most REPAIR_PICKS_MAX distinct picks per
+    // phrase and silently truncates the rest, so a reply naming more must
+    // fail here instead of scoring F1 on the truncated parse.
+    if (distinct.size > REPAIR_PICKS_MAX)
+      return {
+        ok: false,
+        reason: `phrase ${JSON.stringify(phrase)} names ${distinct.size} distinct picks, at most ${REPAIR_PICKS_MAX} are allowed`,
+      };
   }
   return { ok: true };
 }

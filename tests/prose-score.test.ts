@@ -595,3 +595,68 @@ test("repairReplySchemaOk: only real phrases, only candidate tags, exact shape",
     /"Twins" is not a candidate of phrase "old men"/,
   );
 });
+
+test("repairReplySchemaOk: more than the pick cap per phrase is not ok", () => {
+  // Gold case "outdoor hot tub" (tests/fixtures/prose-repair-gold.jsonl,
+  // the crossover wishlist request): five real candidates. A raw reply that
+  // names all five parses to three picks (parseProseRepair truncates), so
+  // the raw-reply gate must reject it before the truncation can score F1.
+  const items: RepairItem[] = [
+    {
+      phrase: "outdoor hot tub",
+      candidates: [
+        { name: "Outdoor", catalogs: ["tpdb"] },
+        { name: "Outdoors", catalogs: ["stashdb"] },
+        { name: "Hot Tub", catalogs: ["tpdb"] },
+        { name: "Pool", catalogs: ["tpdb", "stashdb"] },
+        { name: "Beach", catalogs: ["tpdb", "stashdb"] },
+      ],
+    },
+  ];
+  const result = repairReplySchemaOk(
+    {
+      picks: [
+        {
+          phrase: "outdoor hot tub",
+          tags: ["Outdoor", "Outdoors", "Hot Tub", "Pool", "Beach"],
+        },
+      ],
+    },
+    items,
+  );
+  assert.equal(result.ok, false);
+  assert.match(
+    result.ok ? "" : result.reason,
+    /names 5 distinct picks, at most 3/,
+  );
+  // The cap counts distinct folded tags: three distinct stay ok, and
+  // repeats or case-and-spacing variants do not raise the count.
+  assert.deepEqual(
+    repairReplySchemaOk(
+      {
+        picks: [
+          {
+            phrase: "outdoor hot tub",
+            tags: ["Outdoor", "Outdoors", "Hot Tub"],
+          },
+        ],
+      },
+      items,
+    ),
+    { ok: true },
+  );
+  assert.deepEqual(
+    repairReplySchemaOk(
+      {
+        picks: [
+          {
+            phrase: "outdoor hot tub",
+            tags: ["Outdoor", "Outdoor", "Outdoors", "outdoor   "],
+          },
+        ],
+      },
+      items,
+    ),
+    { ok: true },
+  );
+});
