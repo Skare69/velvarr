@@ -273,6 +273,19 @@ function failure(error: unknown): AppError {
   );
 }
 
+// Failures tagged stored-nothing by submitTpdbMovieMerge: the form POST
+// never left, or TPDB's own answer refused the merge. The caller releases
+// a pair's reservation only on these, so a fault after TPDB's word can
+// never invite a second form POST.
+const noWriteFailures = new WeakSet<AppError>();
+
+/** True when a submit failure provably stored nothing upstream. Every
+ *  other post-POST failure surfaces as tpdb_merge_unknown instead, and
+ *  the pair's reservation must stay. */
+export function isTpdbMergeNoWrite(error: unknown): boolean {
+  return error instanceof AppError && noWriteFailures.has(error);
+}
+
 /** Submits "source merges into target" on TPDB. Ids are validated UUIDs.
  * Once the form POST left, every failure except TPDB's own refusal is
  * `tpdb_merge_unknown`: the merge may exist, so the client must not offer
@@ -282,9 +295,12 @@ export async function submitTpdbMovieMerge(
   target: string,
   notes: string,
 ): Promise<TpdbMergeResponse> {
-  const scene = await targetNumber(target);
   const phase = { posted: false };
   try {
+    // The target read is inside the tagging scope: its failures are
+    // pre-POST no-writes and must carry the stored-nothing mark like the
+    // submit's own.
+    const scene = await targetNumber(target);
     return await submit(source, scene, notes, phase);
   } catch (error) {
     const known = failure(error);
@@ -294,8 +310,10 @@ export async function submitTpdbMovieMerge(
       !phase.posted ||
       known.code === "tpdb_merge_rejected" ||
       known.code === "tpdb_merge_session"
-    )
+    ) {
+      noWriteFailures.add(known);
       throw known;
+    }
     throw new AppError(
       502,
       "tpdb_merge_unknown",

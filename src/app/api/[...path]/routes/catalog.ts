@@ -83,7 +83,11 @@ import {
 
 import { duplicateMovies } from "../../../../server/duplicates.ts";
 import { isUuid } from "../../../../server/provider-rows.ts";
-import { submitTpdbMovieMerge } from "../../../../server/tpdb-merge.ts";
+import {
+  isTpdbMergeNoWrite,
+  submitTpdbMovieMerge,
+} from "../../../../server/tpdb-merge.ts";
+import type { TpdbMergeResponse } from "../../../../lib/contracts.ts";
 import { performerMatchSuggestions } from "../../../../server/performer-suggestions.ts";
 
 function tpdbMovieId(provider: string, kind: string, id: string): string {
@@ -152,7 +156,8 @@ async function performerMatchesRoute(
  * shows the lock instead of a fresh form and the duplicate check never
  * claims a merge TPDB did not confirm. The row is reserved — its canonical
  * pair key is UNIQUE — before any upstream call, so concurrent submits of
- * one pair cannot both POST; a known no-write answer releases it. */
+ * one pair cannot both POST; a known no-write answer releases it, and a
+ * fault in the local outcome write keeps it. */
 async function mergeRoute(
   ctx: AuthContext,
   request: Request,
@@ -193,29 +198,23 @@ async function mergeRoute(
   // instead of racing the check-to-act window.
   if (!reserveTpdbMergeSubmission(source, target, ctx.account.id))
     throw mergeLockError(getTpdbMergeSubmission(source, target));
+  // The release below wraps ONLY the upstream submit: its failures carry
+  // TPDB's word. A fault in the local outcome write after a confirmed
+  // submit keeps the reservation — releasing it would invite a second
+  // form POST for a merge TPDB already holds.
+  let result: TpdbMergeResponse;
   try {
-    const result = await submitTpdbMovieMerge(source, target, notes);
-    recordTpdbMergeSubmission(source, target, ctx.account.id, result.message);
-    return json(result);
+    result = await submitTpdbMovieMerge(source, target, notes);
   } catch (error) {
-    // After the form POST left, a lost answer is not a refusal: persist the
-    // unknown marker so a reload shows the lock instead of a fresh form.
-    if (error instanceof AppError && error.code === "tpdb_merge_unknown") {
-      recordTpdbMergeSubmission(
-        source,
-        target,
-        ctx.account.id,
-        null,
-        "unknown",
-      );
-    } else {
-      // TPDB stored nothing — the form POST never left, or it carries
-      // TPDB's own refusal (tpdb_merge_rejected, tpdb_merge_session) — so
-      // the reservation dissolves and the pair stays submittable.
-      releaseTpdbMergeSubmission(source, target);
-    }
+    if (isTpdbMergeNoWrite(error)) releaseTpdbMergeSubmission(source, target);
     throw error;
   }
+  // A confirmed submit lands TPDB's message on the reservation row. A
+  // local write fault here leaves the reservation as the pair's unknown
+  // lock: the submitter retries into the 409, never into a second form
+  // POST.
+  recordTpdbMergeSubmission(source, target, ctx.account.id, result.message);
+  return json(result);
 }
 
 /** The pair already holds a submission row, or another submit just won the

@@ -899,6 +899,13 @@ type MergeFixture = {
   /** Serves the pair's reversed roles (the other record as source) from
    * the same script, for the concurrent-submit race test. */
   mirror?: boolean;
+  /** Lets a test hold the route inside the merge target's API read: the
+   * fixture resolves `arrived` when that read lands and waits for
+   * `release` before answering. */
+  targetGate?: {
+    arrived: PromiseWithResolvers<void>;
+    release: PromiseWithResolvers<void>;
+  };
   requests: {
     method: string;
     path: string;
@@ -989,6 +996,10 @@ async function tpdbMergeHandler(
         ),
       );
       return true;
+    }
+    if (merge.targetGate !== undefined) {
+      merge.targetGate.arrived.resolve();
+      await merge.targetGate.release.promise;
     }
     if (merge.targetStatus !== 200) json(res, merge.targetStatus, {});
     else json(res, 200, { data: targetRow });
@@ -16275,6 +16286,11 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
           at(`tpdb/movie/${source}`),
         );
         assert.equal(posts(fx).length, 0);
+        assert.equal(
+          getTpdbMergeSubmission(source, target),
+          null,
+          "a failure before the form POST left releases the reservation",
+        );
       },
     );
 
@@ -16475,6 +16491,54 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
           ).length,
           1,
         );
+      },
+    );
+
+    await t.test(
+      "a local outcome write fault after TPDB's word keeps the pair locked",
+      async () => {
+        const a = mergePairId(43);
+        const b = mergePairId(44);
+        const gate = {
+          arrived: Promise.withResolvers<void>(),
+          release: Promise.withResolvers<void>(),
+        };
+        const fx = arm({ sourceId: a, targetId: b, targetGate: gate });
+        const pending = submit(
+          { target: b, notes },
+          owner,
+          at(`tpdb/movie/${a}`),
+        );
+        await gate.arrived.promise;
+        // Hold SQLite's write lock in a side connection while the route
+        // waits for the target read: its confirmed-outcome write then
+        // fails with "database is locked" after TPDB's form POST already
+        // succeeded. The expiry rides storage's own busy timeout, so the
+        // fault is the production one and no fake timer can stand in.
+        const side = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+        side.exec("BEGIN IMMEDIATE");
+        gate.release.resolve();
+        const faulted = await pending;
+        assert.equal(faulted.status, 500);
+        assert.equal((await errorShape(faulted)).code, "internal");
+        assert.equal(posts(fx).length, 1, "TPDB received one form POST");
+        // The reservation survives the failed outcome write: the pair
+        // reads locked, as unknown, whichever key the check asks with.
+        const kept = getTpdbMergeSubmission(a, b);
+        assert.equal(kept?.state, "unknown");
+        assert.equal(kept?.sourceId, a.toLowerCase());
+        assert.equal(kept?.message, null);
+        side.exec("ROLLBACK");
+        side.close();
+        // A retry refuses with the held row's 409 and never re-posts the
+        // form for a merge TPDB already holds.
+        await fails(
+          409,
+          "merge_already_submitted",
+          { target: b, notes },
+          at(`tpdb/movie/${a}`),
+        );
+        assert.equal(posts(fx).length, 1, "the retry posts nothing");
       },
     );
 
