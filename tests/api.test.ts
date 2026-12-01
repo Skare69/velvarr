@@ -63,6 +63,7 @@ import {
   unfollowPerformer,
   getTpdbMergeSubmission,
   recordTpdbMergeSubmission,
+  revokeSession,
 } from "../src/server/storage.ts";
 import { mergeMovies } from "../src/server/movie-merge.ts";
 import { runDueWork } from "../src/server/acquisition.ts";
@@ -551,6 +552,14 @@ async function jellyfinHandler(
     });
   }
   if (p === "/Users/Me") {
+    // VELV-329: a test parks this read mid-admission (a revocation lands
+    // while the request holds) the same way /System/Info/Public parks.
+    if (fx.holdPath === p && !fx.holdRelease) {
+      fx.holdArrived?.();
+      const hold = Promise.withResolvers<void>();
+      fx.holdRelease = hold.resolve;
+      await hold.promise;
+    }
     if (fx.fail.me401 > 0) {
       fx.fail.me401 -= 1;
       return json(res, 401, {});
@@ -16642,6 +16651,82 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
       },
     );
   } finally {
+    if (previousSite === undefined) delete process.env.TPDB_SITE_URL;
+    else process.env.TPDB_SITE_URL = previousSite;
+    mergeFixture = undefined;
+    resetMetaCache();
+  }
+});
+
+test("a session revoked between admission and the handler gets 403 and posts nothing", async () => {
+  await boot();
+  const owner = await loginAs("owner");
+  const previousSite = process.env.TPDB_SITE_URL;
+  process.env.TPDB_SITE_URL = tpdbUrl;
+  resetMetaCache();
+  mergeFixture = {
+    mode: "ok",
+    sourceId: DUPLICATE_SOURCE,
+    targetId: DUPLICATE_CANDIDATE,
+    targetStatus: 200,
+    targetRow: { ...tpdbMovieRow(DUPLICATE_CANDIDATE), _id: 5388830 },
+    sessionStatus: 200,
+    sessionCookies: [
+      "XSRF-TOKEN=abc%3D%3D; path=/",
+      "theporndb_session=sess1; path=/; httponly",
+    ],
+    requests: [],
+  };
+  // Admission reads the live Jellyfin user after its session snapshot;
+  // parking that read parks the request between admission and the handler,
+  // where the revocation lands — the same mid-flight pattern as the
+  // VELV-244 held integration probe.
+  resetSessionCache();
+  const arrived = Promise.withResolvers<void>();
+  fx.holdPath = "/Users/Me";
+  fx.holdArrived = arrived.resolve;
+  let pending: Promise<Response> | undefined;
+  try {
+    pending = call(
+      "POST",
+      `/api/catalog/tpdb/movie/${DUPLICATE_SOURCE}/duplicates/merge`,
+      {
+        cookie: owner,
+        body: {
+          target: DUPLICATE_CANDIDATE,
+          notes: `Duplicate of https://theporndb.net/movies/${DUPLICATE_CANDIDATE}`,
+        },
+      },
+    );
+    await arrived.promise;
+    assert.ok(fx.holdRelease, "admission parks in the fixture /Users/Me");
+    const raw = /velvarr_session=([^;]+)/.exec(owner)?.[1];
+    assert.ok(raw, "the owner cookie carries the raw session token");
+    // The same storage call logout makes, on the raw cookie token.
+    revokeSession(raw);
+    fx.holdRelease?.();
+    const res = await pending;
+    pending = undefined;
+    assert.equal(res.status, 403);
+    assert.equal((await errorShape(res)).code, "forbidden");
+    assert.deepEqual(
+      mergeFixture?.requests,
+      [],
+      "the TPDB stub received no request",
+    );
+  } finally {
+    fx.holdRelease?.();
+    // A regression would have submitted and stored a row for this pair;
+    // drop it so later pins keep their exact merge state.
+    const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+    db.prepare(
+      "DELETE FROM tpdb_merge_submissions WHERE source_id = ? OR target_id = ?",
+    ).run(DUPLICATE_SOURCE, DUPLICATE_SOURCE);
+    db.close();
+    if (pending) await pending.catch(() => {});
+    fx.holdPath = null;
+    fx.holdArrived = null;
+    fx.holdRelease = null;
     if (previousSite === undefined) delete process.env.TPDB_SITE_URL;
     else process.env.TPDB_SITE_URL = previousSite;
     mergeFixture = undefined;

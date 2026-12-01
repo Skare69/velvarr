@@ -49,6 +49,7 @@ import {
   type AuthContext,
   type RouteDef,
   json,
+  requireLiveAdmin,
 } from "../admission.ts";
 import { AppError } from "../../../../server/http.ts";
 import { imageResponse } from "./library.ts";
@@ -174,6 +175,12 @@ async function mergeRoute(
     );
   }
   const body = await readJson(request);
+  // Admission's account is a pre-body snapshot; the merge form POST runs
+  // after this read, the stored-submission check and the upstream reads in
+  // submitTpdbMovieMerge, so the live session re-derives here the way
+  // readAdminJson and mergeMovies re-derive before their writes: a logout,
+  // demotion or disable during the body read gets 403 before any TPDB call.
+  requireLiveAdmin(ctx);
   const target = body.target;
   if (!isUuid(target))
     throw new AppError(400, "invalid_field", "Invalid target.");
