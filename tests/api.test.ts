@@ -6884,6 +6884,140 @@ describe("tpdb movie merge", () => {
     }
   });
 
+  test("unmerging one alias with approvals on every record keeps the pair to one row", async () => {
+    await bootArmed();
+    const admin = await loginAs("owner");
+    const requester = await loginAs("member");
+    const requester2 = await loginAs("member2");
+    const saveWhisparr = await call("PATCH", "/api/admin/integrations", {
+      cookie: admin,
+      body: {
+        jellyfinUrl,
+        jellyfinExternalUrl: jellyfinUrl,
+        whisparrUrl,
+        whisparrApiKey: whisparrKey,
+        delivery: {
+          enabled: true,
+          rootFolderPath: "/movies",
+          qualityProfileId: 1,
+          searchOnAdd: true,
+        },
+        pathMappings: [
+          { whisparrPrefix: "/data/whisparr", jellyfinPrefix: "/media" },
+        ],
+      },
+    });
+    assert.equal(saveWhisparr.status, 200, await saveWhisparr.clone().text());
+    const db = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+    try {
+      db.prepare(
+        "DELETE FROM acquisitions WHERE provider = ? AND kind = ? AND external_id IN (?, ?, ?)",
+      ).run("tpdb", "movie", TPDB_MERGE_A, TPDB_MERGE_B, TPDB_MERGE_C);
+    } finally {
+      db.close();
+    }
+    const approve = async (cookie: string, id: string): Promise<string> => {
+      const created = await call("POST", "/api/requests", {
+        cookie,
+        body: { media: mergeRef(id) },
+      });
+      assert.equal(created.status, 201, await created.clone().text());
+      const createdBody = (await created.json()) as {
+        request: { id: string };
+      };
+      const approved = await call(
+        "PATCH",
+        `/api/requests/${createdBody.request.id}`,
+        { cookie: admin, body: { decision: "approved" } },
+      );
+      assert.equal(approved.status, 200, await approved.clone().text());
+      return createdBody.request.id;
+    };
+    const allKeys = (states: Map<string, AcquisitionState>): string[] =>
+      [
+        `tpdb:movie:${TPDB_MERGE_A}`,
+        `tpdb:movie:${TPDB_MERGE_B}`,
+        `tpdb:movie:${TPDB_MERGE_C}`,
+      ].filter((key) => states.has(key));
+
+    let request1 = "";
+    let request2 = "";
+    let request3 = "";
+    let mergedA = false;
+    let mergedC = false;
+    try {
+      assert.equal(
+        (await postMerge(admin, TPDB_MERGE_A, TPDB_MERGE_B)).status,
+        201,
+      );
+      mergedA = true;
+      assert.equal(
+        (await postMerge(admin, TPDB_MERGE_C, TPDB_MERGE_B)).status,
+        201,
+      );
+      mergedC = true;
+      const request1b = await approve(requester, TPDB_MERGE_A);
+      const request2b = await approve(requester2, TPDB_MERGE_B);
+      request1 = request1b;
+      request2 = request2b;
+      // The owner's own POST auto-approves (admin role): every alias of the
+      // group now holds an approved request, one row serves them all.
+      const pending3 = await call("POST", "/api/requests", {
+        cookie: admin,
+        body: { media: mergeRef(TPDB_MERGE_C) },
+      });
+      assert.equal(pending3.status, 201, await pending3.clone().text());
+      request3 = ((await pending3.json()) as { request: { id: string } })
+        .request.id;
+      assert.deepEqual(allKeys(listAcquisitionStates()), [
+        `tpdb:movie:${TPDB_MERGE_A}`,
+      ]);
+
+      // Undoing one alias must not fork every former alias: the pair that
+      // stays merged is still one release and keeps exactly one row, so the
+      // remaining group never holds two acquisitions (VELV-317 send-back 3).
+      assert.equal((await unmerge(admin, TPDB_MERGE_C)).status, 200);
+      mergedC = false;
+      assert.deepEqual(allKeys(listAcquisitionStates()), [
+        `tpdb:movie:${TPDB_MERGE_A}`,
+        `tpdb:movie:${TPDB_MERGE_C}`,
+      ]);
+      const alias = getAcquisitionByReference({
+        provider: "tpdb",
+        kind: "movie",
+        id: TPDB_MERGE_A,
+      });
+      const pair = getAcquisitionByReference({
+        provider: "tpdb",
+        kind: "movie",
+        id: TPDB_MERGE_B,
+      });
+      assert.ok(alias && pair, "the still-merged pair keeps its row");
+      assert.equal(pair.id, alias.id, "the pair shares one acquisition");
+      const forked = getAcquisitionByReference({
+        provider: "tpdb",
+        kind: "movie",
+        id: TPDB_MERGE_C,
+      });
+      assert.ok(forked, "the split-off alias owns its own row");
+      assert.notEqual(forked.id, pair.id);
+    } finally {
+      if (mergedA) await unmerge(admin, TPDB_MERGE_A);
+      if (mergedC) await unmerge(admin, TPDB_MERGE_C);
+      dropRequests(
+        request3 === "" ? [request1, request2] : [request1, request2, request3],
+      );
+      await call("PATCH", "/api/admin/integrations", {
+        cookie: admin,
+        body: {
+          jellyfinUrl,
+          jellyfinExternalUrl: jellyfinUrl,
+          whisparrUrl: "",
+        },
+      });
+    }
+  });
+
   test("a merged-away movie's related rail never recommends either record of the pair", async () => {
     await bootArmed();
     const admin = await loginAs("owner");
