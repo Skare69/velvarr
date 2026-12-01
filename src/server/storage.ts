@@ -3730,7 +3730,48 @@ export function recoverAbandonedWork(): void {
  *  (no chains), and a dependent merge: when the merged-away id is itself the
  *  primary of existing links, those links would be left pointing at a
  *  merged-away record, so the call fails with 400 `dependent_merge` until
- *  they are unmerged. */
+ *  they are unmerged. The write also reconciles the group's acquisitions
+ *  (VELV-336): ids approved before the link filed one row per id, so every
+ *  never-sent row but one is withdrawn. */
+/** The merge write's acquisition reconciliation (VELV-336): ids approved
+ *  before the merge linked them filed one row per id, and every such row
+ *  dispatches, so one release would be added to Whisparr twice — the defect
+ *  bd62e1e fixed only for approvals made after the merge. The group keeps
+ *  one covering row — already-sent work first (its Whisparr entry is the
+ *  release's presence), else the primary's own row — and every other
+ *  never-sent row is withdrawn, exactly like the cancel path's
+ *  redundant-duplicate withdrawal. Sent rows keep their history;
+ *  failed_permanent covers nothing, so a lone unsent row beside terminal
+ *  rows is never withdrawn. Runs inside the caller's transaction. */
+function reconcileMergeGroupAcquisitions(
+  provider: string,
+  kind: string,
+  primaryId: string,
+): void {
+  const instance = getConfig()?.whisparr?.instanceId;
+  if (instance === undefined) return;
+  const rows = movieMergeGroupIds(provider, kind, primaryId)
+    .map(
+      (id) =>
+        S().getAcquisitionByIdentity.get(instance, provider, kind, id) as
+          AcquisitionRow | undefined,
+    )
+    .filter((row): row is AcquisitionRow => row !== undefined);
+  const coverage = rows.filter((row) => row.state !== "failed_permanent");
+  if (coverage.length === 0) return;
+  const primary = primaryId.toLowerCase();
+  const keep =
+    coverage.find((row) => !isUndispatched(row)) ??
+    coverage.find((row) => row.external_id === primary) ??
+    coverage[0];
+  if (keep === undefined) return;
+  for (const row of coverage) {
+    if (row.id !== keep.id && isUndispatched(row)) {
+      S().withdrawUndispatched.run(row.id);
+    }
+  }
+}
+
 export function recordMovieMerge(
   mergedId: string,
   primaryId: string,
@@ -3765,6 +3806,10 @@ export function recordMovieMerge(
       );
     }
     S().insertMovieMerge.run(merged, primary, createdBy, Date.now());
+    // One dispatchable row per merge group (VELV-336): rows the group's ids
+    // filed before this link are reconciled here, so a due pass can never
+    // add the release twice.
+    reconcileMergeGroupAcquisitions("tpdb", "movie", primary);
   });
 }
 
