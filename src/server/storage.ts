@@ -3051,12 +3051,14 @@ function isUndispatched(row: AcquisitionRow): boolean {
  * active intent remains for this identity's merge group (VELV-317: a
  * request stored under any group id counts, so cancelling one user's
  * request never withdraws the row another group member still wants).
- * Withdrawal itself never re-points rows: a group can hold several rows
- * (filed before the merge linked the ids), and moving one onto another's
- * identity key can only collide. When a split leaves an approval without
- * work, removeMovieMerge's repair forks it a row. Runs inside the caller's
- * transaction; a later approval re-inserts the row through INSERT OR
- * IGNORE. */
+ * Withdrawal never re-points rows (moving one onto another's identity key
+ * can only collide). It does delete the request's own undispatched row when
+ * another group id's row already covers the release and no intent on the
+ * own id remains — a group can hold several rows (filed before the merge
+ * linked the ids), and two dispatchable rows of one release would add it
+ * twice. When a split leaves an approval without work, removeMovieMerge's
+ * repair forks it a row. Runs inside the caller's transaction; a later
+ * approval re-inserts the row through INSERT OR IGNORE. */
 function withdrawIfLastIntent(row: RequestRow): void {
   const instance = getConfig()?.whisparr?.instanceId;
   if (instance === undefined) return;
@@ -3087,6 +3089,39 @@ function withdrawIfLastIntent(row: RequestRow): void {
       row.external_id,
     );
     if (shared !== undefined) S().withdrawUndispatched.run(shared.id);
+    return;
+  }
+  // Redundant duplicate (VELV-317): the request's own id holds no further
+  // intent, and another group id's row already covers the release — any row
+  // except a terminal failed_permanent one dispatches or already did, and
+  // the group-wide eligible check makes both rows dispatchable, so keeping
+  // this one would add the release twice. Delete it if it has provably
+  // never been sent, like base did on cancellation; live rows keep their
+  // history. A group can hold several rows when its ids were approved
+  // before the merge linked them.
+  const ownRow = S().getAcquisitionByIdentity.get(
+    instance,
+    row.provider,
+    row.kind,
+    row.external_id,
+  ) as AcquisitionRow | undefined;
+  if (ownRow === undefined || !isUndispatched(ownRow)) return;
+  for (const groupId of movieMergeGroupIds(
+    row.provider,
+    row.kind,
+    row.external_id,
+  )) {
+    if (groupId.toLowerCase() === spelling) continue;
+    const other = S().getAcquisitionByIdentity.get(
+      instance,
+      row.provider,
+      row.kind,
+      groupId,
+    ) as AcquisitionRow | undefined;
+    if (other !== undefined && other.state !== "failed_permanent") {
+      S().withdrawUndispatched.run(ownRow.id);
+      return;
+    }
   }
 }
 
