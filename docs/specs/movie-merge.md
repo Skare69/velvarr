@@ -83,12 +83,13 @@ stays the parent card's scope.
   keep their stored snapshots.
 - Acquisitions: the merge write reconciles rows its two ids filed before the
   link (pre-merge approvals hold one row per id, and two dispatchable rows of
-  one release would both add it to Whisparr). The group keeps one covering
-  row — already-sent work first, else the primary's own row — and every other
-  never-sent row is withdrawn (deleted, the cancel path's rule). Sent rows
-  keep their history; an unmerge re-forks work to split sides that still hold
-  approved requests — undispatched work keeps its state, and a side left
-  rowless by the merge's withdrawal (its survivor already dispatched) gets
+  one release would both add it to Whisparr). The group keeps its best-ranked
+  row — proven Whisparr presence first, then pending work; a failed add, which
+  only observes itself to terminal, never suppresses viable work — and every
+  other never-sent row is withdrawn (deleted, the cancel path's rule). Sent
+  rows keep their history. An unmerge re-forks work to split sides that still
+  hold approved requests, regardless of the survivor's outcome: undispatched
+  work keeps its state, and a side left rowless by the merge's withdrawal gets
   fresh unsent delivery (VELV-336).
 - Library: a `LibraryItem` whose `catalog` reference is a merged-away TPDB
   movie resolves to the primary at read time. Library and the Jellyfin-recent

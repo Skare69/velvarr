@@ -3733,12 +3733,35 @@ export function recoverAbandonedWork(): void {
  *  they are unmerged. The write also reconciles the group's acquisitions
  *  (VELV-336): ids approved before the link filed one row per id, so every
  *  never-sent row but one is withdrawn. */
+/** Merge and split rank of one acquisition state (VELV-336). Proven
+ *  Whisparr presence (an observed state) ranks first: the release lives
+ *  under that row's id, and a never-sent sibling would add it a second
+ *  time. Pending states (uncertain, submitting, unsent, blocked) can still
+ *  produce the first add or its resolution. A failed add ranks last — it
+ *  only observes itself to terminal and never re-adds, so it must not
+ *  suppress viable work. failed_permanent is terminal and never ranks:
+ *  both call sites filter it or fork past it. Fail-safe direction: an
+ *  approved merge-group member never ends up without work or proven
+ *  presence. */
+function acquisitionStateRank(state: string): number {
+  if (
+    state === "monitoring" ||
+    state === "downloading" ||
+    state === "imported"
+  ) {
+    return 0;
+  }
+  if (state === "uncertain" || state === "submitting") return 1;
+  if (state === "failed") return 3;
+  return 2; // unsent, blocked
+}
+
 /** The merge write's acquisition reconciliation (VELV-336): ids approved
  *  before the merge linked them filed one row per id, and every such row
  *  dispatches, so one release would be added to Whisparr twice — the defect
  *  bd62e1e fixed only for approvals made after the merge. The group keeps
- *  one covering row — already-sent work first (its Whisparr entry is the
- *  release's presence), else the primary's own row — and every other
+ *  its best-ranked row (acquisitionStateRank; equal ranks keep the group
+ *  walk's order, so the primary's own row wins equal work) and every other
  *  never-sent row is withdrawn, exactly like the cancel path's
  *  redundant-duplicate withdrawal. Sent rows keep their history;
  *  failed_permanent covers nothing, so a lone unsent row beside terminal
@@ -3759,12 +3782,11 @@ function reconcileMergeGroupAcquisitions(
     .filter((row): row is AcquisitionRow => row !== undefined);
   const coverage = rows.filter((row) => row.state !== "failed_permanent");
   if (coverage.length === 0) return;
-  const primary = primaryId.toLowerCase();
-  const keep =
-    coverage.find((row) => !isUndispatched(row)) ??
-    coverage.find((row) => row.external_id === primary) ??
-    coverage[0];
-  if (keep === undefined) return;
+  const keep = coverage.reduce((best, row) =>
+    acquisitionStateRank(row.state) < acquisitionStateRank(best.state)
+      ? row
+      : best,
+  );
   for (const row of coverage) {
     if (row.id !== keep.id && isUndispatched(row)) {
       S().withdrawUndispatched.run(row.id);
@@ -3820,8 +3842,9 @@ export function recordMovieMerge(
  * and after the delete the two sides are separate releases again — so each
  * split side that still holds an active approved request and no row of its
  * own gets one fork of the group's work, or its approval could never
- * dispatch. An undispatched source keeps its state; after the merge's
- * withdrawal (VELV-336) a sent survivor forks as fresh unsent delivery.
+ * dispatch. A never-sent source keeps its state; after the merge's
+ * withdrawal (VELV-336) any survivor outcome forks as fresh unsent
+ * delivery — the survivor's terminal state never strands the split side.
  * One fork per side, never per alias: aliases that remain
  * linked after this unmerge are still one release. */
 export function removeMovieMerge(mergedId: string): boolean {
@@ -3871,14 +3894,12 @@ function repairSplitAcquisitions(sides: string[][]): void {
       .filter((row): row is AcquisitionRow => row !== undefined),
   }));
   const allRows = sidesWithRows.flatMap(({ rows }) => rows);
-  const source =
-    allRows.find((row) => isUndispatched(row)) ??
-    // VELV-336: the merge write withdraws every never-sent row but one, so
-    // a split side can hold an approved request and no row at all while the
-    // group's survivor already dispatched. The approval is still live work:
-    // fork the survivor as fresh unsent delivery — the side is its own
-    // release again, and Whisparr holds it under the survivor's id.
-    allRows.find((row) => row.state !== "failed_permanent");
+  // VELV-336: a never-sent source keeps its state and schedule; any other
+  // state forks as fresh unsent delivery — the split side is its own
+  // release again, and the survivor's outcome (sent, failed, even a
+  // terminal absence observed under the survivor's id) never proves this
+  // side's release absent. Fail-safe: the side's approval keeps work.
+  const source = allRows.find((row) => isUndispatched(row)) ?? allRows[0];
   if (source !== undefined) {
     const now = Date.now();
     // An undispatched source keeps its own state and schedule; a sent
