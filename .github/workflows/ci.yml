@@ -37,7 +37,22 @@ jobs:
         env:
           NEXT_TELEMETRY_DISABLED: '1'
       - name: Install browser test runtime
-        run: bunx playwright install --with-deps chromium
+        # playwright's --with-deps apt fetch has no retry, and GitHub
+        # runners see transient mirror timeouts for the font packages
+        # (security.ubuntu.com, run 46668482306). Retry the whole install;
+        # apt-get update between attempts refreshes the index so the
+        # missing archives are fetched again.
+        run: |
+          for attempt in 1 2 3; do
+            if bunx playwright install --with-deps chromium; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; refreshing apt and retrying"
+            sleep 15
+            sudo apt-get update || true
+          done
+          echo "browser test runtime failed to install after 3 attempts"
+          exit 1
       - name: Settings browser regressions (production build)
         run: bun run test:ui
 
