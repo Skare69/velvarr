@@ -1377,7 +1377,12 @@ export function getConfig(): IntegrationConfig | null {
  * are never reused or scheduled. The carried row keeps the prior row's
  * observed facts (path, title, id, last observation): without them every
  * availability check reads "awaiting scan" forever, because 'imported' is
- * never scheduled for re-observation. */
+ * never scheduled for re-observation. An approval whose merge group already
+ * holds a row on this instance is skipped: the group shares one acquisition
+ * whatever id the row lives under (VELV-317), so enqueuing past that check
+ * forked the group on restart — the shared row lived under alias A, the
+ * approved alias B found nothing under its own id, and one pass added the
+ * release to Whisparr twice. decideRequest attaches through the same walk. */
 function backfillApprovals(
   instanceId: string,
   state: "unsent" | "blocked",
@@ -1385,6 +1390,16 @@ function backfillApprovals(
 ): void {
   for (const row of S().listAllRequests.all() as RequestRow[]) {
     if (row.decision !== "approved") continue;
+    if (
+      getAcquisitionInMergeGroup(
+        instanceId,
+        row.provider,
+        row.kind,
+        row.external_id,
+      ) !== undefined
+    ) {
+      continue;
+    }
     const prior = S().latestAcquisitionForReference.get(
       row.provider,
       row.kind,

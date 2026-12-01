@@ -3042,6 +3042,57 @@ test("a Whisparr URL change re-enqueues work on the new identity and retires the
   );
 });
 
+test("a restart backfill never forks the merge group's shared acquisition", () => {
+  freshDir();
+  storage.bootstrap(deliveryConfig(true), ownerUser(), "jf-owner-token");
+  const owner = storage.getAccount(ownerUser().id) as Account;
+  const MERGED: MediaReference = {
+    provider: "tpdb",
+    kind: "movie",
+    id: "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+  };
+
+  // One shared row under A. The merge redirects B's approval to it and the
+  // cancellation keeps it (B still wants the release), so exactly one row
+  // covers the group before the restart.
+  const requestA = storage.createRequest(owner.id, MOVIE);
+  storage.decideRequest(owner, requestA.id, "approved");
+  storage.recordMovieMerge(MOVIE.id, MERGED.id, owner.id);
+  // One active intent per account: the second side of the pair belongs to
+  // another user (the 409 keeps one account off both aliases).
+  const requester = admit(
+    (storage.importAccounts([otherUser()])[0] as Account).id,
+  );
+  const requestB = storage.createRequest(requester.id, MERGED);
+  storage.decideRequest(owner, requestB.id, "approved");
+  storage.cancelRequest(owner, requestA.id);
+  const shared = storage.getAcquisitionByReference(MOVIE);
+  assert.ok(shared, "the group keeps its shared row across the cancellation");
+  assert.equal(
+    storage.listDueAcquisitions(Date.now() + 60_000).length,
+    1,
+    "one dispatchable row before the restart",
+  );
+
+  // The boot repair must recognize the group's row through the shared
+  // lookup: B's approval holds no row under its own id, and enqueuing one
+  // anyway would add the release to Whisparr twice (VELV-317 blocker 7).
+  storage.closeStorage();
+  storage.initializeStorage();
+  assert.equal(
+    storage.listDueAcquisitions(Date.now() + 60_000).length,
+    1,
+    "restarting does not fork the group into two dispatchable rows",
+  );
+  const forB = storage.getAcquisitionByReference(MERGED);
+  assert.ok(forB, "B still resolves the group's work after the restart");
+  assert.equal(
+    forB.id,
+    shared.id,
+    "the restart keeps one acquisition row per release",
+  );
+});
+
 test("a URL change carries imported approvals forward and still delivers never-dispatched ones", () => {
   freshDir();
   storage.bootstrap(deliveryConfig(true), ownerUser(), "jf-owner-token");
