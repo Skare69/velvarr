@@ -48,14 +48,20 @@ stays the parent card's scope.
 
 ### Routes (in `routes/catalog.ts`)
 
-- `POST /api/catalog/tpdb/movie/:id/merge`, body `{ primary: MediaReference }`.
-  `:id` is the merged-away record. Both refs must be TPDB movie UUIDs and
-  must differ. Returns 201 `{ mergedId, primaryId }`.
-- `DELETE /api/catalog/tpdb/movie/:id/merge`. Removes the link whose
-  `merged_id` is `:id`. Returns 200 `{ removed: true }`; no such link is 404
-  `not_found`.
+- `POST /api/catalog/:provider/:kind/:id/velvarr-merge`, body `{ primary:
+  MediaReference }`. `:id` is the merged-away record. Only `tpdb` movies
+  pass the provider and kind check. Another value is refused with 400
+  `invalid_reference`. Both refs must be TPDB movie UUIDs and must differ.
+  Returns 201 `{ mergedId, primaryId }`.
+- `DELETE /api/catalog/:provider/:kind/:id/velvarr-merge`. Removes the link
+  whose `merged_id` is `:id`. Returns 200 `{ removed: true }`. No such link
+  is 404 `not_found`.
 - Both routes: session auth, then the grant check — role `admin` or
   `account.mergeDuplicates`, else 403 `forbidden`.
+- The admin TPDB submission is a different route: `POST
+  /api/catalog/:provider/:kind/:id/duplicates/merge`, admin auth only. It
+  submits the pair to TPDB. The `velvarr-merge` routes record only
+  Velvarr's own merge link and touch no TPDB data.
 
 ### Read-time resolution
 
