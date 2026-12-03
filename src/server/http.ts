@@ -11,6 +11,8 @@ import type {
   SourceError,
 } from "../lib/contracts.ts";
 
+import { tpdbChallengeFetch } from "./tpdb-flaresolverr.ts";
+
 export class AppError extends Error {
   status: number;
   code: string;
@@ -317,6 +319,10 @@ function validatePath(path: string): string {
 const AUTH_BASE =
   'MediaBrowser Client="Velvarr", Device="Server", DeviceId="velvarr", Version="0.1.0"';
 
+function upstreamTarget(baseUrl: string, path: string): string {
+  return validateBaseUrl(baseUrl) + validatePath(path);
+}
+
 async function send(
   baseUrl: string,
   path: string,
@@ -326,8 +332,9 @@ async function send(
   body: unknown,
   accept: string,
   signal: AbortSignal,
+  extra?: Record<string, string>,
 ): Promise<Response> {
-  const target = validateBaseUrl(baseUrl) + validatePath(path);
+  const target = upstreamTarget(baseUrl, path);
   const cleanToken = validateToken(token);
   const headers: Record<string, string> = { Accept: accept };
   if (service === "whisparr") headers["X-Api-Key"] = cleanToken;
@@ -351,6 +358,20 @@ async function send(
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
+  }
+  // Challenge-hook overrides (cf_clearance cookie, pinned user-agent) must
+  // replace the built headers. Header names are case-insensitive on the wire
+  // but case-sensitive on this record, so a naive Object.assign would send
+  // both User-Agent values and cf_clearance binds to one exact string.
+  if (extra) {
+    for (const [key, value] of Object.entries(extra)) {
+      for (const existing of Object.keys(headers)) {
+        if (existing.toLowerCase() === key.toLowerCase()) {
+          delete headers[existing];
+        }
+      }
+      headers[key] = value;
+    }
   }
   // redirect: 'error' — a 3xx from an upstream is a misconfiguration or an
   // attempt to move credentials elsewhere; it is never followed.
@@ -431,16 +452,47 @@ async function requestBounded(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await send(
-      baseUrl,
-      path,
-      token,
-      service,
-      method,
-      body,
-      accept,
-      controller.signal,
-    );
+    const target = upstreamTarget(baseUrl, path);
+    const res =
+      service === "tpdb"
+        ? await tpdbChallengeFetch({
+            url: target,
+            direct: (extra) =>
+              send(
+                baseUrl,
+                path,
+                token,
+                service,
+                method,
+                body,
+                accept,
+                controller.signal,
+                extra,
+              ),
+            replay: (extra) =>
+              send(
+                baseUrl,
+                path,
+                token,
+                service,
+                method,
+                body,
+                accept,
+                AbortSignal.timeout(timeoutMs),
+                extra,
+              ),
+            replayTimeoutMs: timeoutMs,
+          })
+        : await send(
+            baseUrl,
+            path,
+            token,
+            service,
+            method,
+            body,
+            accept,
+            controller.signal,
+          );
     await requireSuccess(res, service);
     const contentType = (res.headers.get("content-type") ?? "").trim();
     if (

@@ -1,0 +1,285 @@
+// Opt-in Cloudflare handling for TPDB (api.theporndb.net), which serves
+// 403/503 HTML challenge pages to plain API clients. When
+// VELVARR_TPDB_FLARESOLVER_URL is set, a challenge is solved through a
+// FlareSolverr instance and the call is replayed with the cf_clearance
+// cookie plus the pinned user-agent; unset, behavior is byte-identical to a
+// bare fetch. This module must not import ./http.ts (http.ts imports it).
+
+const DEFAULT_TTL_MS = 15 * 60_000;
+// Covers FlareSolverr's maxTimeout of 60000 plus envelope overhead.
+const DEFAULT_SOLVE_TIMEOUT_MS = 75_000;
+
+const JSON_CONTENT_TYPE = /application\/(?:[\w.+-]+\+)?json/i;
+
+export type Clearance = {
+  cookie: string;
+  userAgent: string;
+  expiresAt: number;
+};
+
+type Solved = {
+  clearance: Clearance;
+  // The page body FlareSolverr itself fetched, used only as a last resort
+  // when the direct replay is still challenged and the body parses as JSON.
+  response: { status: number; text: string } | null;
+};
+
+type SolveOptions = {
+  now: () => number;
+  ttlMs: number;
+  solveTimeoutMs: number;
+  fetchImpl: typeof fetch;
+};
+
+// Per-origin clearance cache and the in-flight solve guard; tests reset both.
+const clearanceCache = new Map<string, Clearance>();
+const inflightSolves = new Map<string, Promise<Solved | null>>();
+let warnedInvalidUrl = false;
+
+export function resetTpdbChallengeState(): void {
+  clearanceCache.clear();
+  inflightSolves.clear();
+}
+
+export function isChallengeResponse(
+  status: number,
+  contentType: string,
+  bodyText: string,
+): boolean {
+  if (status !== 403 && status !== 503) return false;
+  if (/text\/html/i.test(contentType)) return true;
+  if (JSON_CONTENT_TYPE.test(contentType)) return false;
+  return /^<(?:!doctype\s+html|html[\s>])/i.test(bodyText.trim());
+}
+
+export type ChallengeFetch = {
+  url: string;
+  direct(extra?: Record<string, string>): Promise<Response>;
+  replay(extra: Record<string, string>): Promise<Response>;
+  replayTimeoutMs: number;
+};
+
+function reconstruct(res: Response, text: string): Response {
+  return new Response(text, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
+}
+
+function sanitizeReason(reason: string): string {
+  return reason
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .trim()
+    .slice(0, 200);
+}
+
+async function doSolve(
+  origin: string,
+  flareBase: URL,
+  targetUrl: string,
+  opts: SolveOptions,
+): Promise<Solved | null> {
+  const fail = (reason: string): null => {
+    console.warn(
+      `[tpdb] flaresolverr fallback failed (${sanitizeReason(reason)}); mode=direct`,
+    );
+    return null;
+  };
+  let res: Response;
+  try {
+    res = await opts.fetchImpl(new URL("/v1", flareBase), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        cmd: "request.get",
+        url: targetUrl,
+        maxTimeout: 60000,
+      }),
+      signal: AbortSignal.timeout(opts.solveTimeoutMs),
+    });
+  } catch (err) {
+    return fail(err instanceof Error ? err.message : String(err));
+  }
+  // A non-ok HTTP status may still carry the error envelope (FlareSolverr
+  // answers 500 with {status:"error", message}), so parse first and name the
+  // real reason; the HTTP status is only the fallback message.
+  let env: Record<string, unknown> | null = null;
+  try {
+    const parsed: unknown = JSON.parse(await res.text());
+    if (typeof parsed === "object" && parsed !== null) {
+      env = parsed as Record<string, unknown>;
+    }
+  } catch {
+    return fail("flaresolverr returned a non-JSON envelope");
+  }
+  const message =
+    typeof env?.message === "string" && env.message !== ""
+      ? env.message
+      : `HTTP ${res.status}`;
+  if (env === null || env.status !== "ok") return fail(message);
+  const solution = (
+    typeof env.solution === "object" && env.solution !== null
+      ? env.solution
+      : null
+  ) as Record<string, unknown> | null;
+  if (solution === null) return fail(message);
+  const cookies: unknown[] = Array.isArray(solution.cookies)
+    ? solution.cookies
+    : [];
+  const cookieEntry = cookies.find(
+    (entry): entry is Record<string, unknown> =>
+      typeof entry === "object" &&
+      entry !== null &&
+      (entry as Record<string, unknown>).name === "cf_clearance",
+  );
+  const value = cookieEntry?.value;
+  if (typeof value !== "string" || value === "") {
+    return fail("flaresolverr returned no cf_clearance cookie");
+  }
+  const userAgent = solution.userAgent;
+  if (typeof userAgent !== "string" || userAgent === "") {
+    return fail("flaresolverr returned no userAgent");
+  }
+  const solved: Solved = {
+    clearance: {
+      cookie: `cf_clearance=${value}`,
+      userAgent,
+      expiresAt: opts.now() + opts.ttlMs,
+    },
+    response:
+      typeof solution.response === "string" && solution.response !== ""
+        ? { status: Number(solution.status) || 200, text: solution.response }
+        : null,
+  };
+  clearanceCache.set(origin, solved.clearance);
+  return solved;
+}
+
+// Single-flight per origin: concurrent callers await one solve, and the
+// guard entry is removed once it settles.
+function solveOnce(
+  origin: string,
+  flareBase: URL,
+  targetUrl: string,
+  opts: SolveOptions,
+): Promise<Solved | null> {
+  const existing = inflightSolves.get(origin);
+  if (existing) return existing;
+  const solve = doSolve(origin, flareBase, targetUrl, opts).finally(() => {
+    inflightSolves.delete(origin);
+  });
+  inflightSolves.set(origin, solve);
+  return solve;
+}
+
+export async function tpdbChallengeFetch(
+  f: ChallengeFetch,
+  options?: Partial<{
+    envUrl: () => string | undefined;
+    now: () => number;
+    ttlMs: number;
+    solveTimeoutMs: number;
+    fetchImpl: typeof fetch;
+  }>,
+): Promise<Response> {
+  const envUrl =
+    options?.envUrl ?? (() => process.env.VELVARR_TPDB_FLARESOLVER_URL);
+  const now = options?.now ?? Date.now;
+  const ttlMs = options?.ttlMs ?? DEFAULT_TTL_MS;
+  const solveTimeoutMs = options?.solveTimeoutMs ?? DEFAULT_SOLVE_TIMEOUT_MS;
+  const fetchImpl = options?.fetchImpl ?? fetch;
+
+  const rawUrl = (envUrl() ?? "").trim();
+  let flareBase: URL | null = null;
+  if (rawUrl !== "") {
+    try {
+      flareBase = new URL(rawUrl);
+    } catch {
+      flareBase = null;
+    }
+    if (flareBase === null && !warnedInvalidUrl) {
+      warnedInvalidUrl = true;
+      console.warn(
+        "[tpdb] VELVARR_TPDB_FLARESOLVER_URL is not a valid URL; FlareSolverr handling is disabled",
+      );
+    }
+  }
+  // Disabled: exactly the pre-hook path — no extra headers, no body reads,
+  // no logs.
+  if (flareBase === null) return await f.direct();
+
+  const origin = new URL(f.url).origin;
+  const cached = clearanceCache.get(origin);
+  let live: Clearance | undefined;
+  if (cached && cached.expiresAt > now()) live = cached;
+
+  const first = await f.direct(
+    live ? { cookie: live.cookie, "user-agent": live.userAgent } : undefined,
+  );
+  if (first.status !== 403 && first.status !== 503) {
+    if (live) {
+      console.log(`[tpdb] served ${origin} via direct (cached cf_clearance)`);
+    }
+    return first;
+  }
+  // Challenge pages are small HTML documents from Cloudflare/TPDB; a 403/503
+  // body never reaches parseJson, so it is read without a size cap.
+  const text = await first.text();
+  if (
+    !isChallengeResponse(
+      first.status,
+      first.headers.get("content-type") ?? "",
+      text,
+    )
+  ) {
+    return reconstruct(first, text);
+  }
+  console.warn(
+    `[tpdb] cloudflare challenge (HTTP ${first.status} html) on ${origin}; engaging flaresolverr (${flareBase})`,
+  );
+
+  const solved = await solveOnce(origin, flareBase, f.url, {
+    now,
+    ttlMs,
+    solveTimeoutMs,
+    fetchImpl,
+  });
+  if (solved === null) return reconstruct(first, text);
+
+  const second = await f.replay({
+    cookie: solved.clearance.cookie,
+    "user-agent": solved.clearance.userAgent,
+  });
+  if (second.status !== 403 && second.status !== 503) {
+    console.log(`[tpdb] served ${origin} via flaresolverr replay`);
+    return second;
+  }
+  const secondText = await second.text();
+  if (
+    !isChallengeResponse(
+      second.status,
+      second.headers.get("content-type") ?? "",
+      secondText,
+    )
+  ) {
+    return reconstruct(second, secondText);
+  }
+  // Last resort: FlareSolverr itself got the page; its body is used only
+  // when it parses as JSON, so an HTML challenge never becomes a 200.
+  if (solved.response !== null) {
+    try {
+      JSON.parse(solved.response.text);
+      console.log(
+        `[tpdb] served ${origin} via flaresolverr body (replay challenged)`,
+      );
+      return new Response(solved.response.text, {
+        status: solved.response.status,
+        headers: { "content-type": "application/json" },
+      });
+    } catch {
+      // Not JSON: fall through to the replay body.
+    }
+  }
+  return reconstruct(second, secondText);
+}

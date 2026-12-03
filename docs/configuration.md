@@ -17,6 +17,7 @@ Put the variables in `.env.local`.
 | `STASHDB_API_KEY`             | no              | StashDB key for calls made without a key saved in Settings. A saved key wins. |
 | `TPDB_BASE_URL`               | no              | TPDB API root override. Default `https://api.theporndb.net`. |
 | `TPDB_SITE_URL`               | no              | TPDB website root override, for the duplicate merge form. Default `https://theporndb.net`. |
+| `VELVARR_TPDB_FLARESOLVER_URL` | no             | FlareSolverr base URL, for example `http://flaresolverr:8192`. When set, a TPDB API call that gets a Cloudflare challenge page (HTTP 403 or 503 with an HTML body) retries through FlareSolverr and replays the original call with the solved `cf_clearance` cookie and the browser User-Agent of the solve. The pair is cached for 15 minutes per API host. FlareSolverr must run where it can reach `api.theporndb.net`. Unset keeps direct calls. |
 | `STASHDB_BASE_URL`            | no              | StashDB API root override. Default `https://stashdb.org`. |
 | `TYPESAFE_BASE_URL`           | no              | TypeSafe cloud API root override. Unset uses the TypeSafe default. |
 | `TYPESAFE_DEFAULT_MODEL`      | no              | TypeSafe decision model override. Unset uses the TypeSafe default. |

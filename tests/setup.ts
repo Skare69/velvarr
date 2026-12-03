@@ -27,6 +27,7 @@ delete process.env.TPDB_API_TOKEN;
 delete process.env.STASHDB_API_KEY;
 delete process.env.TPDB_BASE_URL;
 delete process.env.STASHDB_BASE_URL;
+delete process.env.VELVARR_TPDB_FLARESOLVER_URL;
 
 // ponytail: maxRetries/retryDelay rides out Windows AV/indexer lock grace;
 // a removal that still fails is reported, never hidden.
