@@ -412,6 +412,56 @@ test("a challenge landing after a cached clearance retries before another solve"
   }
 });
 
+test("a reused clearance that fails its replay is replaced by one fresh solve", async () => {
+  resetTpdbChallengeState();
+  let solveCount = 0;
+  const flare = await startFixture((_req, res) => {
+    solveCount++;
+    // Non-JSON solve body: the last-resort path can never mask the outcome.
+    const solution = solvedSolution();
+    solution.response = `<html>solve ${solveCount}</html>`;
+    sendJson(res, 200, flareOk(solution));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    // Caller 1 solves and serves, caching C1.
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 1 }),
+    );
+    let p1!: Promise<Response>;
+    const f2 = hookHarness(
+      async () => {
+        // Caller 2's direct lands after C1 is cached but carries nothing,
+        // so solveOnce must hand it the cached clearance (reuse) first.
+        await p1;
+        return challengeResponse();
+      },
+      () => challengeResponse(), // the reused clearance's replay fails
+    );
+    p1 = tpdbChallengeFetch(f1.f);
+    const p2 = tpdbChallengeFetch(f2.f);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.deepEqual(await r1.json(), { caller: 1 });
+    assert.equal(r2.status, 403);
+    assert.equal(await r2.text(), BLOCK_PAGE);
+    assert.equal(
+      solveCount,
+      2,
+      "the failed reuse is replaced by exactly one fresh solve",
+    );
+    assert.equal(
+      f2.replayExtras.length,
+      2,
+      "caller 2 tried the reused clearance before the fresh solve",
+    );
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
 // --- 9. solver failure falls back to the original challenge ---
 
 async function assertSolverFailure(

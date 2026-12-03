@@ -22,6 +22,9 @@ type Solved = {
   // different URL of the same origin.
   url: string;
   clearance: Clearance;
+  // True when the clearance came from the cache instead of a new solve; a
+  // reused Solved never carries a fetched body.
+  reused: boolean;
   // The page body FlareSolverr itself fetched, used only as a last resort
   // when the direct replay is still challenged and the body parses as JSON.
   response: { status: number; text: string } | null;
@@ -92,6 +95,10 @@ function sanitizeReason(reason: string): string {
     .replace(/[\u0000-\u001f\u007f]/g, " ")
     .trim()
     .slice(0, 200);
+}
+
+function clearanceHeaders(clearance: Clearance): Record<string, string> {
+  return { cookie: clearance.cookie, "user-agent": clearance.userAgent };
 }
 
 async function doSolve(
@@ -168,6 +175,7 @@ async function doSolve(
       userAgent,
       expiresAt: opts.now() + opts.ttlMs,
     },
+    reused: false,
     response:
       typeof solution.response === "string" && solution.response !== ""
         ? { status: Number(solution.status) || 200, text: solution.response }
@@ -177,14 +185,27 @@ async function doSolve(
   return solved;
 }
 
-// Single-flight per origin: concurrent callers await one solve, and the
-// guard entry is removed once it settles.
+// The one solve/reuse decision point, kept deliberately synchronous: the
+// cached clearance is compared against what this caller already tried with
+// no await in between, so a solve completing meanwhile is either joined
+// (in-flight) or its fresh clearance is reused — a caller can never start
+// a competing solve from a stale snapshot (VELV-340 send-back 2).
 function solveOnce(
   origin: string,
   flareBase: URL,
   targetUrl: string,
   opts: SolveOptions,
+  tried: Clearance | undefined,
 ): Promise<Solved | null> {
+  const fresh = liveClearance(origin, opts.now);
+  if (fresh !== undefined && fresh !== tried) {
+    return Promise.resolve({
+      url: targetUrl,
+      clearance: fresh,
+      reused: true,
+      response: null,
+    });
+  }
   const existing = inflightSolves.get(origin);
   if (existing) return existing;
   const solve = doSolve(origin, flareBase, targetUrl, opts).finally(() => {
@@ -231,13 +252,11 @@ export async function tpdbChallengeFetch(
   if (flareBase === null) return await f.direct();
 
   const origin = new URL(f.url).origin;
-  const live = liveClearance(origin, now);
+  const tried = liveClearance(origin, now);
 
-  const first = await f.direct(
-    live ? { cookie: live.cookie, "user-agent": live.userAgent } : undefined,
-  );
+  const first = await f.direct(tried ? clearanceHeaders(tried) : undefined);
   if (first.status !== 403 && first.status !== 503) {
-    if (live) {
+    if (tried) {
       console.log(`[tpdb] served ${origin} via direct (cached cf_clearance)`);
     }
     return first;
@@ -258,37 +277,26 @@ export async function tpdbChallengeFetch(
     `[tpdb] cloudflare challenge (HTTP ${first.status} html) on ${origin}; engaging flaresolverr (${flareBase})`,
   );
 
-  // An overlapping call may have solved the challenge while our direct
-  // attempt was in flight: retry with the fresh cached clearance before
-  // starting another solve. A clearance that already rode the direct
-  // attempt is not retried — it just failed.
-  if (live === undefined) {
-    const appeared = liveClearance(origin, now);
-    if (appeared) {
-      const retry = await f.replay({
-        cookie: appeared.cookie,
-        "user-agent": appeared.userAgent,
-      });
-      if (retry.status !== 403 && retry.status !== 503) {
-        console.log(`[tpdb] served ${origin} via direct (cached cf_clearance)`);
-        return retry;
-      }
-      await discard(retry);
+  const opts = { now, ttlMs, solveTimeoutMs, fetchImpl };
+  let solved = await solveOnce(origin, flareBase, f.url, opts, tried);
+  if (solved === null) return reconstruct(first, text);
+  if (solved.reused) {
+    // A solve that completed while our direct attempt was in flight left a
+    // clearance we have not tried: use it before allowing a fresh solve.
+    const retry = await f.replay(clearanceHeaders(solved.clearance));
+    if (retry.status !== 403 && retry.status !== 503) {
+      console.log(`[tpdb] served ${origin} via direct (cached cf_clearance)`);
+      return retry;
     }
+    await discard(retry);
+    // The reused clearance failed for this caller, so the comparison above
+    // no longer holds and this second call goes through to a fresh solve
+    // (or joins one another failing caller has already started).
+    solved = await solveOnce(origin, flareBase, f.url, opts, solved.clearance);
+    if (solved === null) return reconstruct(first, text);
   }
 
-  const solved = await solveOnce(origin, flareBase, f.url, {
-    now,
-    ttlMs,
-    solveTimeoutMs,
-    fetchImpl,
-  });
-  if (solved === null) return reconstruct(first, text);
-
-  const second = await f.replay({
-    cookie: solved.clearance.cookie,
-    "user-agent": solved.clearance.userAgent,
-  });
+  const second = await f.replay(clearanceHeaders(solved.clearance));
   if (second.status !== 403 && second.status !== 503) {
     console.log(`[tpdb] served ${origin} via flaresolverr replay`);
     return second;
