@@ -18,6 +18,9 @@ export type Clearance = {
 };
 
 type Solved = {
+  // The exact URL FlareSolverr fetched; its body is never served for a
+  // different URL of the same origin.
+  url: string;
   clearance: Clearance;
   // The page body FlareSolverr itself fetched, used only as a last resort
   // when the direct replay is still challenged and the body parses as JSON.
@@ -39,6 +42,23 @@ let warnedInvalidUrl = false;
 export function resetTpdbChallengeState(): void {
   clearanceCache.clear();
   inflightSolves.clear();
+}
+
+function liveClearance(
+  origin: string,
+  now: () => number,
+): Clearance | undefined {
+  const cached = clearanceCache.get(origin);
+  return cached !== undefined && cached.expiresAt > now() ? cached : undefined;
+}
+
+// Unread error paths release the socket like http.ts discardBody (VELV-217).
+async function discard(res: Response): Promise<void> {
+  try {
+    await res.body?.cancel();
+  } catch {
+    // ignore
+  }
 }
 
 export function isChallengeResponse(
@@ -142,6 +162,7 @@ async function doSolve(
     return fail("flaresolverr returned no userAgent");
   }
   const solved: Solved = {
+    url: targetUrl,
     clearance: {
       cookie: `cf_clearance=${value}`,
       userAgent,
@@ -210,9 +231,7 @@ export async function tpdbChallengeFetch(
   if (flareBase === null) return await f.direct();
 
   const origin = new URL(f.url).origin;
-  const cached = clearanceCache.get(origin);
-  let live: Clearance | undefined;
-  if (cached && cached.expiresAt > now()) live = cached;
+  const live = liveClearance(origin, now);
 
   const first = await f.direct(
     live ? { cookie: live.cookie, "user-agent": live.userAgent } : undefined,
@@ -238,6 +257,25 @@ export async function tpdbChallengeFetch(
   console.warn(
     `[tpdb] cloudflare challenge (HTTP ${first.status} html) on ${origin}; engaging flaresolverr (${flareBase})`,
   );
+
+  // An overlapping call may have solved the challenge while our direct
+  // attempt was in flight: retry with the fresh cached clearance before
+  // starting another solve. A clearance that already rode the direct
+  // attempt is not retried — it just failed.
+  if (live === undefined) {
+    const appeared = liveClearance(origin, now);
+    if (appeared) {
+      const retry = await f.replay({
+        cookie: appeared.cookie,
+        "user-agent": appeared.userAgent,
+      });
+      if (retry.status !== 403 && retry.status !== 503) {
+        console.log(`[tpdb] served ${origin} via direct (cached cf_clearance)`);
+        return retry;
+      }
+      await discard(retry);
+    }
+  }
 
   const solved = await solveOnce(origin, flareBase, f.url, {
     now,
@@ -266,8 +304,10 @@ export async function tpdbChallengeFetch(
     return reconstruct(second, secondText);
   }
   // Last resort: FlareSolverr itself got the page; its body is used only
-  // when it parses as JSON, so an HTML challenge never becomes a 200.
-  if (solved.response !== null) {
+  // when it is this exact URL (a shared solve may have fetched a different
+  // URL of the origin) and parses as JSON, so an HTML challenge never
+  // becomes a 200.
+  if (solved.response !== null && solved.url === f.url) {
     try {
       JSON.parse(solved.response.text);
       console.log(
