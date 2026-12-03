@@ -7,11 +7,21 @@ import packageJson from "../package.json" with { type: "json" };
 
 import {
   AppError,
-  createStashdbRateLimit,
+  createProviderRateLimit,
   requestBytes,
   requestJsonBytes,
   upstreamCheckError,
 } from "../src/server/http.ts";
+
+// The unit tests below drive the shared limiter logic with the budget the
+// module-global instances use; the budget tests through requestJsonBytes
+// pin the real PROVIDER_BUDGETS values end to end.
+const STASHDB_BUDGET = {
+  name: "StashDB",
+  window: "minute",
+  limit: 60,
+  windowMs: 60_000,
+};
 
 const REQUESTS = 200;
 // Keep-alive leaves at most the in-flight socket plus a freshly opened
@@ -199,7 +209,7 @@ test("public StashDB API and artwork share a budget across credentials", async (
   await assert.rejects(art(), rateLimited);
   assert.equal(sent.length, 60, "blocked requests never reach fetch");
 
-  // The public provider policy does not throttle a private Stash-Box or TPDB.
+  // The public provider policy does not throttle a private Stash-Box.
   for (const base of [
     "http://127.0.0.1:6789",
     "https://private-stash.example",
@@ -210,14 +220,6 @@ test("public StashDB API and artwork share a budget across credentials", async (
       });
     }
   }
-  await requestJsonBytes(
-    "https://api.theporndb.net",
-    "/movies",
-    "test-api-key",
-    {
-      service: "tpdb",
-    },
-  );
   assert.equal(sent.filter((host) => host === "stashdb.org").length, 60);
 
   clock = 59_999;
@@ -235,9 +237,85 @@ test("public StashDB API and artwork share a budget across credentials", async (
   assert.equal(sent.filter((host) => host === "stashdb.org").length, 120);
 });
 
+test("public TPDB API and artwork share a budget across credentials", async (t) => {
+  // The fake clock starts above any real performance.now() an earlier test
+  // in this file could have stamped into the module-global window, so
+  // leftover slots are purged instead of shrinking this test's budget.
+  let clock = 600_000;
+  t.mock.method(performance, "now", () => clock);
+  const sent: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    sent.push(url.hostname);
+    return new Response("{}", {
+      status: url.pathname === "/429" ? 429 : 200,
+      headers: { "content-type": "application/json" },
+    });
+  });
+
+  // Invalid requests consume no TPDB budget.
+  await assert.rejects(
+    requestJsonBytes("https://api.theporndb.net", "/scenes", "bad", {
+      service: "tpdb",
+    }),
+    { code: "invalid_token" },
+  );
+  const api = () =>
+    requestJsonBytes("https://api.theporndb.net", "/scenes", "test-api-key", {
+      service: "tpdb",
+    });
+  const art = () =>
+    requestBytes("https://api.theporndb.net", "/images/fixture", "", {
+      service: "tpdb",
+    });
+  // API and artwork calls across different credentials draw one budget.
+  await Promise.all(
+    Array.from({ length: 60 }, (_, i) =>
+      i % 2 === 0
+        ? requestJsonBytes(
+            "https://API.theporndb.net",
+            "/scenes",
+            `fixture-key-${i}`,
+            {
+              service: "tpdb",
+            },
+          )
+        : art(),
+    ),
+  );
+  await assert.rejects(api(), rateLimited);
+  await assert.rejects(art(), rateLimited);
+  assert.equal(sent.length, 60, "blocked requests never reach fetch");
+
+  clock = 660_000;
+  // A 429 from TPDB maps like any other upstream failure, and the dispatch
+  // it used still counts: a burst of refusals exhausts the budget the same
+  // way a burst of successes does.
+  await assert.rejects(
+    requestJsonBytes("https://api.theporndb.net", "/429", "test-api-key", {
+      service: "tpdb",
+    }),
+    { code: "upstream_unavailable", upstreamStatus: 429 },
+  );
+  for (let i = 0; i < 59; i++) await api();
+  await assert.rejects(api(), rateLimited);
+  assert.equal(sent.filter((host) => host === "api.theporndb.net").length, 120);
+
+  // The budget releases at the window boundary, and a custom TPDB base URL
+  // keeps its own policy.
+  clock = 720_000;
+  await api();
+  for (let i = 0; i < 61; i++) {
+    await requestJsonBytes("http://127.0.0.1:6789", "/scenes", "test-api-key", {
+      service: "tpdb",
+    });
+  }
+  assert.equal(sent.filter((host) => host === "api.theporndb.net").length, 121);
+});
+
 test("StashDB budget releases each request only at its window boundary", () => {
   let clock = 0;
-  const slot = createStashdbRateLimit(() => clock);
+  const slot = createProviderRateLimit(STASHDB_BUDGET, () => clock);
   for (let i = 0; i < 30; i++) slot();
   clock = 10_000;
   for (let i = 0; i < 30; i++) slot();
@@ -262,7 +340,7 @@ test("StashDB rate limit agrees with a rolling-window reference", () => {
       }),
       (deltas) => {
         let clock = 0;
-        const slot = createStashdbRateLimit(() => clock);
+        const slot = createProviderRateLimit(STASHDB_BUDGET, () => clock);
         let accepted: number[] = [];
         for (const delta of deltas) {
           clock += delta;

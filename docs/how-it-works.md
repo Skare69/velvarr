@@ -115,14 +115,18 @@ Reads never delete a file. Each actual write sweeps empty and expired entries.
 Velvarr sends its name, version, and project URL in `User-Agent` for TPDB and
 StashDB API and artwork requests.
 
-Each Velvarr process sends at most 60 requests to `stashdb.org` in any
-60-second window. API and artwork share this budget across API keys. Failed
-dispatch attempts also count. When the budget is full, Velvarr returns
+Each Velvarr process sends at most 60 requests to `stashdb.org` and at most
+60 requests to `api.theporndb.net` in any 60-second window. Each host has
+its own budget. API and artwork share a host's budget across API keys.
+Failed dispatch attempts also count. When a budget is full, Velvarr returns
 `503 upstream_rate_limited` before the request leaves the server.
-Private Stash-Box hosts and TPDB do not share this budget.
+Private Stash-Box hosts and custom TPDB base URLs do not share these
+budgets.
 
 The [StashDB API rules](https://discourse.stashapp.cc/t/rules-for-api-access/21336)
-warn that violations cause immediate loss of access.
+warn that violations cause immediate loss of access. TPDB publishes no
+request limit in its API documentation. Velvarr keeps the same budget that
+TPDB's own Jellyfin plugin uses.
 
 ## From request to playback
 

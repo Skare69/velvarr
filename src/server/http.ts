@@ -63,32 +63,64 @@ const JSON_LIMIT = 2 * 1024 * 1024;
 
 // https://discourse.stashapp.cc/t/rules-for-api-access/21336
 export const USER_AGENT = `Velvarr/${packageJson.version} (+https://github.com/Skare69/velvarr)`;
-const STASHDB_LIMIT = 60;
-const STASHDB_WINDOW_MS = 60_000;
+
+/** Dispatch budgets for the public metadata providers. StashDB's API rules
+ * require the 60-per-minute cap. TPDB publishes no limit in its OpenAPI
+ * spec (v3.24.805); its own Jellyfin plugin caps clients at 10 requests
+ * per 10 seconds and honors 429 Retry-After
+ * (Jellyfin.Plugin.ThePornDB HTTP.cs, read 2026-12-03), so Velvarr keeps
+ * the same 60-per-minute budget. Custom TPDB_BASE_URL hosts and private
+ * Stash-Box instances keep their own policy. */
+type ProviderBudget = {
+  name: string;
+  window: string;
+  limit: number;
+  windowMs: number;
+};
+
+const PROVIDER_BUDGETS: Record<string, ProviderBudget> = {
+  "api.theporndb.net": {
+    name: "TPDB",
+    window: "minute",
+    limit: 60,
+    windowMs: 60_000,
+  },
+  "stashdb.org": {
+    name: "StashDB",
+    window: "minute",
+    limit: 60,
+    windowMs: 60_000,
+  },
+};
 
 /** One sliding window for actual dispatches, with no queue or reserved slots.
  * A monotonic clock keeps wall-clock changes from releasing the budget early. */
-export function createStashdbRateLimit(
+export function createProviderRateLimit(
+  { name, window, limit, windowMs }: ProviderBudget,
   now: () => number = () => performance.now(),
 ): () => void {
   const starts: number[] = [];
   return () => {
     const time = now();
-    while (starts.length > 0 && starts[0]! <= time - STASHDB_WINDOW_MS)
-      starts.shift();
-    if (starts.length >= STASHDB_LIMIT) {
+    while (starts.length > 0 && starts[0]! <= time - windowMs) starts.shift();
+    if (starts.length >= limit) {
       throw new AppError(
         503,
         "upstream_rate_limited",
-        "StashDB allows 60 requests per minute. Velvarr paused new requests. Try again shortly.",
+        `${name} allows ${limit} requests per ${window}. Velvarr paused new requests. Try again shortly.`,
       );
     }
     starts.push(time);
   };
 }
 
-// ponytail: one process owns this budget. Use a shared store for multiple instances.
-const takeStashdbSlot = createStashdbRateLimit();
+// ponytail: one process owns these budgets. Use a shared store for multiple instances.
+const takeProviderSlot = new Map(
+  Object.entries(PROVIDER_BUDGETS).map(([hostname, budget]) => [
+    hostname,
+    createProviderRateLimit(budget),
+  ]),
+);
 
 /** Sanitized reason for degraded-mode logs. AppError messages are written for
  * operators; raw error text from anything else can echo URLs or config, so
@@ -322,9 +354,10 @@ async function send(
   }
   // redirect: 'error' — a 3xx from an upstream is a misconfiguration or an
   // attempt to move credentials elsewhere; it is never followed.
-  // Private Stash-Box instances have their own policy. API and artwork on
-  // the public host share one budget, regardless of the caller's API key.
-  if (new URL(target).hostname === "stashdb.org") takeStashdbSlot();
+  // Private Stash-Box instances and custom TPDB base URLs have their own
+  // policy. API and artwork on a public provider host share one budget,
+  // regardless of the caller's API key.
+  takeProviderSlot.get(new URL(target).hostname)?.();
   return fetch(target, init);
 }
 
