@@ -67,57 +67,97 @@ const JSON_LIMIT = 2 * 1024 * 1024;
 export const USER_AGENT = `Velvarr/${packageJson.version} (+https://github.com/Skare69/velvarr)`;
 
 /** Dispatch budgets for the public metadata providers. StashDB's API rules
- * require the 60-per-minute cap. TPDB publishes no limit in its OpenAPI
- * spec (v3.24.805); its own Jellyfin plugin caps clients at 10 requests
- * per 10 seconds and honors 429 Retry-After
- * (Jellyfin.Plugin.ThePornDB HTTP.cs, read 2026-12-03), so Velvarr keeps
- * the same 60-per-minute budget. Custom TPDB_BASE_URL hosts and private
- * Stash-Box instances keep their own policy. */
-type ProviderBudget = {
+ * require the 60-per-minute cap. TPDB announced (Discord, 2026-12-06) 120
+ * requests per minute per user plus a Cloudflare limit of 20 requests per
+ * 10 seconds of unstated scope; Velvarr keeps its conservative 60 per
+ * minute and adds the 20-per-10-seconds window, and honors TPDB's 429
+ * Retry-After. Custom TPDB_BASE_URL hosts and private Stash-Box instances
+ * keep their own policy. */
+export type RateWindow = { limit: number; windowMs: number; window: string };
+
+export type ProviderBudget = {
   name: string;
-  window: string;
-  limit: number;
-  windowMs: number;
+  windows: readonly RateWindow[];
+  honorRetryAfter?: boolean;
 };
 
 const PROVIDER_BUDGETS: Record<string, ProviderBudget> = {
   "api.theporndb.net": {
     name: "TPDB",
-    window: "minute",
-    limit: 60,
-    windowMs: 60_000,
+    windows: [
+      { limit: 60, windowMs: 60_000, window: "minute" },
+      { limit: 20, windowMs: 10_000, window: "10 seconds" },
+    ],
+    honorRetryAfter: true,
   },
   "stashdb.org": {
     name: "StashDB",
-    window: "minute",
-    limit: 60,
-    windowMs: 60_000,
+    windows: [{ limit: 60, windowMs: 60_000, window: "minute" }],
   },
 };
 
-/** One sliding window for actual dispatches, with no queue or reserved slots.
- * A monotonic clock keeps wall-clock changes from releasing the budget early. */
+/** A hostile or bogus Retry-After cannot pause a provider for longer. */
+export const MAX_RETRY_AFTER_MS = 60 * 60_000;
+
+/** Retry-After (delta-seconds or HTTP-date) as milliseconds from nowMs,
+ * clamped to [0, MAX_RETRY_AFTER_MS]. Missing, malformed, and past values
+ * are 0, so they never arm a deadline. Every HTTP-date form starts with a
+ * day name, which keeps "-3" or "1.5" out of Date.parse's lenient guesses. */
+export function parseRetryAfter(value: string | null, nowMs: number): number {
+  const text = (value ?? "").trim();
+  let ms = 0;
+  if (/^\d+$/.test(text)) ms = Number(text) * 1000;
+  else if (/^[a-z]/i.test(text)) ms = Date.parse(text) - nowMs;
+  if (!(ms > 0)) return 0;
+  return Math.min(ms, MAX_RETRY_AFTER_MS);
+}
+
+/** Sliding windows for actual dispatches, with no queue or reserved slots,
+ * plus the provider's own Retry-After cooldown. A blocked dispatch records
+ * nothing in any window. A monotonic clock keeps wall-clock changes from
+ * releasing the budget early; the wall clock only resolves HTTP dates. */
 export function createProviderRateLimit(
-  { name, window, limit, windowMs }: ProviderBudget,
+  { name, windows, honorRetryAfter }: ProviderBudget,
   now: () => number = () => performance.now(),
-): () => void {
-  const starts: number[] = [];
-  return () => {
-    const time = now();
-    while (starts.length > 0 && starts[0]! <= time - windowMs) starts.shift();
-    if (starts.length >= limit) {
-      throw new AppError(
-        503,
-        "upstream_rate_limited",
-        `${name} allows ${limit} requests per ${window}. Velvarr paused new requests. Try again shortly.`,
-      );
-    }
-    starts.push(time);
+  wallNow: () => number = () => Date.now(),
+): { take(): void; retryAfter(header: string | null): void } {
+  const starts = windows.map((): number[] => []);
+  let cooldownUntil = -Infinity;
+  return {
+    take() {
+      const time = now();
+      if (time < cooldownUntil) {
+        throw new AppError(
+          503,
+          "upstream_rate_limited",
+          `${name} asked Velvarr to wait ${Math.ceil((cooldownUntil - time) / 1000)} more seconds. Velvarr paused new requests.`,
+        );
+      }
+      windows.forEach(({ limit, windowMs, window }, i) => {
+        const list = starts[i]!;
+        while (list.length > 0 && list[0]! <= time - windowMs) list.shift();
+        if (list.length >= limit) {
+          throw new AppError(
+            503,
+            "upstream_rate_limited",
+            `${name} allows ${limit} requests per ${window}. Velvarr paused new requests. Try again shortly.`,
+          );
+        }
+      });
+      for (const list of starts) list.push(time);
+    },
+    retryAfter(header) {
+      if (!honorRetryAfter) return;
+      const delay = parseRetryAfter(header, wallNow());
+      if (delay > 0) cooldownUntil = Math.max(cooldownUntil, now() + delay);
+    },
   };
 }
 
-// ponytail: one process owns these budgets. Use a shared store for multiple instances.
-const takeProviderSlot = new Map(
+// ponytail: one process owns these budgets. Other apps and processes using
+// the same TPDB account or IP draw the same upstream quota; use a shared
+// store for multiple instances.
+const providerGates = new Map(
   Object.entries(PROVIDER_BUDGETS).map(([hostname, budget]) => [
     hostname,
     createProviderRateLimit(budget),
@@ -376,10 +416,13 @@ async function send(
   // redirect: 'error' — a 3xx from an upstream is a misconfiguration or an
   // attempt to move credentials elsewhere; it is never followed.
   // Private Stash-Box instances and custom TPDB base URLs have their own
-  // policy. API and artwork on a public provider host share one budget,
-  // regardless of the caller's API key.
-  takeProviderSlot.get(new URL(target).hostname)?.();
-  return fetch(target, init);
+  // policy. API and artwork on a public provider host share its budgets and
+  // its Retry-After cooldown, regardless of the caller's API key.
+  const gate = providerGates.get(new URL(target).hostname);
+  gate?.take();
+  const res = await fetch(target, init);
+  if (res.status === 429) gate?.retryAfter(res.headers.get("retry-after"));
+  return res;
 }
 
 // An error path that returns without reading the body leaves the undici
@@ -416,6 +459,13 @@ async function requireSuccess(res: Response, service: Service): Promise<void> {
       404,
       "upstream_not_found",
       `The requested ${serviceName(service)} resource was not found.`,
+      res.status,
+    );
+  } else if (res.status === 429 && service === "tpdb") {
+    failure = new AppError(
+      503,
+      "upstream_rate_limited",
+      "TPDB is rate limiting Velvarr. Try again shortly.",
       res.status,
     );
   } else if (!res.ok) {
@@ -482,6 +532,10 @@ async function requestBounded(
                 extra,
               ),
             replayTimeoutMs: timeoutMs,
+            // A FlareSolverr solve makes the solver fetch this TPDB URL, so
+            // it draws the same budgets and honors the same cooldown.
+            beforeSolve: () =>
+              providerGates.get(new URL(target).hostname)?.take(),
           })
         : await send(
             baseUrl,

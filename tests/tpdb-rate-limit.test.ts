@@ -1,0 +1,397 @@
+// TPDB burst limits and HTTP 429 handling end to end (VELV-344). Requests go
+// through requestJsonBytes/requestBytes with fetch, performance.now, and
+// Date.now mocked, so the module-global provider gates run as in production.
+//
+// The gates are process-global and the tests in this file run in order, so
+// each test starts its monotonic clock in its own region (region * 1e9):
+// every window entry and any cooldown (at most one hour) that an earlier
+// test left behind has expired there. This file imports only exports that
+// predate VELV-344, so it loads and fails by assertion against the pre-fix
+// code.
+
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+
+import {
+  AppError,
+  requestBytes,
+  requestJsonBytes,
+  upstreamCheckError,
+} from "../src/server/http.ts";
+import { resetTpdbChallengeState } from "../src/server/tpdb-flaresolverr.ts";
+
+const TPDB = "https://api.theporndb.net";
+const STASHDB = "https://stashdb.org";
+const MIRROR = "https://tpdb-mirror.example";
+const FLARE = "http://flaresolverr.test:8191";
+const CHALLENGE_PAGE = "<!DOCTYPE html><html>challenge</html>";
+// A whole second, so an HTTP-date built from it round-trips exactly.
+const WALL = 1_800_000_000_000;
+
+function json(status = 200, headers: Record<string, string> = {}): Response {
+  return new Response("{}", {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+// Mocks fetch and returns every URL that reached it: a request the gate
+// refuses never appears in the list.
+function mockFetch(
+  t: TestContext,
+  reply: (url: URL) => Response = () => json(),
+): URL[] {
+  const sent: URL[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    sent.push(url);
+    return reply(url);
+  });
+  return sent;
+}
+
+function hits(sent: URL[], hostname: string): number {
+  return sent.filter((url) => url.hostname === hostname).length;
+}
+
+// Puts performance.now at the start of this test's clock region and returns
+// a setter for the offset into it.
+function regionClock(
+  t: TestContext,
+  region: number,
+): (offsetMs: number) => void {
+  const base = region * 1e9;
+  let now = base;
+  t.mock.method(performance, "now", () => now);
+  return (offsetMs) => {
+    now = base + offsetMs;
+  };
+}
+
+function tpdbApi(key = "test-api-key", path = "/scenes", base = TPDB) {
+  return requestJsonBytes(base, path, key, { service: "tpdb" });
+}
+
+function tpdbArt(base = TPDB) {
+  return requestBytes(base, "/images/fixture", "", { service: "tpdb" });
+}
+
+function stash(path = "/graphql") {
+  return requestJsonBytes(STASHDB, path, "test-api-key", {
+    service: "stashdb",
+  });
+}
+
+// Refused by Velvarr's own gate: no upstream status, still status data.
+function blocked(error: unknown): boolean {
+  assert.ok(error instanceof AppError, `expected AppError, got ${error}`);
+  assert.equal(error.status, 503);
+  assert.equal(error.code, "upstream_rate_limited");
+  assert.equal(error.upstreamStatus, undefined);
+  assert.deepEqual(upstreamCheckError(error), {
+    code: error.code,
+    message: error.message,
+  });
+  return true;
+}
+
+// Refused by TPDB itself with HTTP 429.
+function refusedByTpdb(error: unknown): boolean {
+  assert.ok(error instanceof AppError, `expected AppError, got ${error}`);
+  assert.equal(error.status, 503);
+  assert.equal(error.code, "upstream_rate_limited");
+  assert.equal(error.upstreamStatus, 429);
+  assert.deepEqual(upstreamCheckError(error), {
+    code: error.code,
+    message: error.message,
+  });
+  return true;
+}
+
+function flareSolved(): Response {
+  return new Response(
+    JSON.stringify({
+      status: "ok",
+      solution: {
+        status: 200,
+        response: "<html></html>",
+        cookies: [{ name: "cf_clearance", value: "tok" }],
+        userAgent: "UA",
+      },
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+}
+
+// Opts this test into the FlareSolverr hook; the ambient env and the
+// clearance cache are restored when it ends.
+function withFlareSolverr(t: TestContext): void {
+  const saved = process.env.VELVARR_TPDB_FLARESOLVER_URL;
+  process.env.VELVARR_TPDB_FLARESOLVER_URL = FLARE;
+  resetTpdbChallengeState();
+  t.after(() => {
+    if (saved === undefined) delete process.env.VELVARR_TPDB_FLARESOLVER_URL;
+    else process.env.VELVARR_TPDB_FLARESOLVER_URL = saved;
+    resetTpdbChallengeState();
+  });
+}
+
+test("TPDB dispatches 20 requests per 10 seconds across API, artwork, and credentials", async (t) => {
+  const at = regionClock(t, 1);
+  const sent = mockFetch(t);
+  // Invalid requests consume no TPDB budget.
+  await assert.rejects(tpdbApi("bad"), { code: "invalid_token" });
+  await Promise.all(
+    Array.from({ length: 20 }, (_, i) =>
+      i % 3 === 0
+        ? tpdbArt()
+        : i % 3 === 1
+          ? tpdbApi(`fixture-key-${i}`)
+          : tpdbApi(`fixture-key-${i}`, "/scenes", "https://API.theporndb.net"),
+    ),
+  );
+  assert.equal(sent.length, 20);
+  at(9_999);
+  await assert.rejects(tpdbApi("another-key-1"), blocked);
+  await assert.rejects(tpdbArt(), blocked);
+  assert.equal(sent.length, 20, "blocked requests never reach fetch");
+});
+
+test("the TPDB short window releases each request at its exact boundary", async (t) => {
+  const at = regionClock(t, 2);
+  const sent = mockFetch(t);
+  await Promise.all(Array.from({ length: 20 }, () => tpdbApi()));
+  at(9_999);
+  await assert.rejects(tpdbApi(), blocked);
+  at(10_000);
+  for (let i = 0; i < 20; i++) await tpdbApi();
+  await assert.rejects(tpdbApi(), blocked);
+  assert.equal(sent.length, 40);
+});
+
+test("TPDB allows 60 requests per minute across short windows", async (t) => {
+  const at = regionClock(t, 3);
+  const sent = mockFetch(t);
+  for (const offset of [0, 10_000, 20_000]) {
+    at(offset);
+    for (let i = 0; i < 20; i++) await (i % 2 === 0 ? tpdbApi() : tpdbArt());
+    await assert.rejects(tpdbApi(), blocked);
+  }
+  // The short window is empty again, but the minute is spent.
+  at(30_000);
+  await assert.rejects(tpdbApi(), blocked);
+  await assert.rejects(tpdbArt(), blocked);
+  at(59_999);
+  await assert.rejects(tpdbApi(), blocked);
+  assert.equal(sent.length, 60);
+  at(60_000);
+  for (let i = 0; i < 20; i++) await tpdbApi();
+  await assert.rejects(tpdbApi(), blocked);
+  assert.equal(sent.length, 80);
+});
+
+test("failed TPDB attempts consume the budget and blocked attempts do not", async (t) => {
+  const at = regionClock(t, 4);
+  const sent = mockFetch(t, (url) =>
+    json(url.pathname === "/failure" ? 500 : 200),
+  );
+  for (let i = 0; i < 20; i++) {
+    await assert.rejects(tpdbApi("test-api-key", "/failure"), {
+      code: "upstream_unavailable",
+      upstreamStatus: 500,
+    });
+  }
+  await assert.rejects(tpdbApi(), blocked);
+  at(5_000);
+  for (let i = 0; i < 30; i++) await assert.rejects(tpdbApi(), blocked);
+  assert.equal(sent.length, 20);
+  // Had the 31 refusals counted, fewer than 20 would pass here and the
+  // minute would already be spent.
+  at(10_000);
+  for (let i = 0; i < 20; i++) await tpdbApi();
+  await assert.rejects(tpdbApi(), blocked);
+  at(20_000);
+  for (let i = 0; i < 20; i++) await tpdbApi();
+  at(30_000);
+  await assert.rejects(tpdbApi(), blocked);
+  assert.equal(sent.length, 60);
+});
+
+test("a TPDB 429 rejects as upstream_rate_limited and still counts", async (t) => {
+  regionClock(t, 5);
+  const sent = mockFetch(t, (url) => json(url.pathname === "/429" ? 429 : 200));
+  await assert.rejects(tpdbApi("test-api-key", "/429"), refusedByTpdb);
+  // Without Retry-After the next request dispatches at once; the refused
+  // dispatch holds one of the 20 short-window slots.
+  for (let i = 0; i < 19; i++) await (i % 2 === 0 ? tpdbApi() : tpdbArt());
+  await assert.rejects(tpdbApi(), blocked);
+  assert.equal(sent.length, 20);
+});
+
+test("Retry-After seconds pause every TPDB dispatch until the exact boundary", async (t) => {
+  const at = regionClock(t, 6);
+  const sent = mockFetch(t, (url) =>
+    url.pathname === "/429" ? json(429, { "retry-after": "30" }) : json(),
+  );
+  await assert.rejects(tpdbApi("test-api-key", "/429"), refusedByTpdb);
+  for (const offset of [0, 15_000, 29_999]) {
+    at(offset);
+    await assert.rejects(tpdbApi("another-key-1"), blocked);
+    await assert.rejects(tpdbArt(), blocked);
+    await assert.rejects(
+      tpdbApi("test-api-key", "/scenes", "https://API.theporndb.net"),
+      blocked,
+    );
+  }
+  assert.equal(hits(sent, "api.theporndb.net"), 1, "no dispatch in cooldown");
+  // The TPDB cooldown leaves StashDB alone.
+  await stash();
+  at(30_000);
+  await tpdbApi("another-key-1");
+  await tpdbArt();
+  assert.equal(hits(sent, "api.theporndb.net"), 3);
+  assert.equal(hits(sent, "stashdb.org"), 1);
+});
+
+test("an HTTP-date Retry-After pauses TPDB on the monotonic clock", async (t) => {
+  const at = regionClock(t, 7);
+  let wall = WALL;
+  t.mock.method(Date, "now", () => wall);
+  const sent = mockFetch(t, (url) =>
+    url.pathname === "/429"
+      ? json(429, { "retry-after": new Date(WALL + 45_000).toUTCString() })
+      : json(),
+  );
+  await assert.rejects(tpdbApi("test-api-key", "/429"), refusedByTpdb);
+  // A wall-clock jump past the date releases nothing early.
+  wall = WALL + 3_600_000;
+  at(44_999);
+  await assert.rejects(tpdbApi(), blocked);
+  assert.equal(sent.length, 1);
+  at(45_000);
+  await tpdbApi();
+  assert.equal(sent.length, 2);
+});
+
+test("missing, malformed, and past Retry-After values arm no TPDB cooldown", async (t) => {
+  regionClock(t, 8);
+  t.mock.method(Date, "now", () => WALL);
+  let retryAfter: string | undefined;
+  const sent = mockFetch(t, (url) =>
+    url.pathname === "/429"
+      ? json(429, retryAfter === undefined ? {} : { "retry-after": retryAfter })
+      : json(),
+  );
+  for (const value of [
+    undefined,
+    "later",
+    "",
+    new Date(WALL - 60_000).toUTCString(),
+  ]) {
+    retryAfter = value;
+    const before = sent.length;
+    await assert.rejects(tpdbApi("test-api-key", "/429"), refusedByTpdb);
+    await tpdbApi();
+    assert.equal(
+      sent.length,
+      before + 2,
+      `Retry-After ${JSON.stringify(value)} blocked the next request`,
+    );
+  }
+});
+
+test("StashDB keeps one 60-per-minute window and ignores Retry-After", async (t) => {
+  regionClock(t, 9);
+  const sent = mockFetch(t, (url) =>
+    url.pathname === "/429" ? json(429, { "retry-after": "30" }) : json(),
+  );
+  // 30 in one instant: StashDB has no short window.
+  await Promise.all(Array.from({ length: 30 }, () => stash()));
+  await assert.rejects(stash("/429"), {
+    code: "upstream_unavailable",
+    status: 502,
+    upstreamStatus: 429,
+  });
+  // Its Retry-After arms no cooldown: the rest of the minute dispatches.
+  for (let i = 0; i < 29; i++) await stash();
+  await assert.rejects(stash(), blocked);
+  assert.equal(sent.length, 60);
+});
+
+test("a custom TPDB host has no gate and its Retry-After pauses nothing", async (t) => {
+  regionClock(t, 10);
+  t.mock.method(Date, "now", () => WALL);
+  const sent = mockFetch(t, (url) =>
+    url.pathname === "/429" ? json(429, { "retry-after": "30" }) : json(),
+  );
+  for (let i = 0; i < 70; i++) {
+    await (i % 2 === 0
+      ? tpdbApi(`fixture-key-${i}`, "/scenes", MIRROR)
+      : tpdbArt(MIRROR));
+  }
+  // The 429 is named after the service, whatever the host.
+  await assert.rejects(tpdbApi("test-api-key", "/429", MIRROR), refusedByTpdb);
+  await tpdbApi("test-api-key", "/scenes", MIRROR);
+  await tpdbApi();
+  assert.equal(hits(sent, "tpdb-mirror.example"), 72);
+  assert.equal(hits(sent, "api.theporndb.net"), 1);
+});
+
+test("a FlareSolverr solve takes one TPDB dispatch", async (t) => {
+  const at = regionClock(t, 11);
+  t.mock.method(Date, "now", () => WALL);
+  withFlareSolverr(t);
+  let challengeNext = false;
+  const sent = mockFetch(t, (url) => {
+    if (url.hostname === "flaresolverr.test") return flareSolved();
+    if (url.pathname === "/challenged" && challengeNext) {
+      challengeNext = false;
+      return new Response(CHALLENGE_PAGE, {
+        status: 403,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    return json();
+  });
+
+  // 17 spent: direct 18, solve 19, replay 20, so the request is served and
+  // the short window is full.
+  for (let i = 0; i < 17; i++) await tpdbApi();
+  challengeNext = true;
+  await tpdbApi("test-api-key", "/challenged");
+  assert.equal(hits(sent, "api.theporndb.net"), 19);
+  assert.equal(hits(sent, "flaresolverr.test"), 1);
+  await assert.rejects(tpdbApi(), blocked);
+
+  // 18 spent: direct 19, solve 20, replay 21, so the replay is refused
+  // before it reaches TPDB.
+  at(60_000);
+  resetTpdbChallengeState();
+  for (let i = 0; i < 18; i++) await tpdbApi();
+  challengeNext = true;
+  await assert.rejects(tpdbApi("test-api-key", "/challenged"), blocked);
+  assert.equal(
+    hits(sent, "api.theporndb.net"),
+    19 + 19,
+    "18 dispatches and the direct attempt",
+  );
+  assert.equal(hits(sent, "flaresolverr.test"), 2);
+});
+
+test("a TPDB 429 is never sent to FlareSolverr", async (t) => {
+  regionClock(t, 12);
+  t.mock.method(Date, "now", () => WALL);
+  withFlareSolverr(t);
+  // An HTML 429 still is no challenge.
+  const sent = mockFetch(t, (url) =>
+    url.hostname === "flaresolverr.test"
+      ? flareSolved()
+      : new Response(CHALLENGE_PAGE, {
+          status: 429,
+          headers: { "content-type": "text/html" },
+        }),
+  );
+  await assert.rejects(tpdbApi(), refusedByTpdb);
+  assert.equal(hits(sent, "api.theporndb.net"), 1);
+  assert.equal(hits(sent, "flaresolverr.test"), 0);
+});

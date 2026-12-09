@@ -80,6 +80,10 @@ export type ChallengeFetch = {
   direct(extra?: Record<string, string>): Promise<Response>;
   replay(extra: Record<string, string>): Promise<Response>;
   replayTimeoutMs: number;
+  // Runs synchronously right before a new FlareSolverr solve (never on a
+  // reused clearance or a joined solve); a throw aborts the call before the
+  // solver is contacted. http.ts charges the solve to the TPDB budget here.
+  beforeSolve?: () => void;
 };
 
 function reconstruct(res: Response, text: string): Response {
@@ -196,6 +200,7 @@ function solveOnce(
   targetUrl: string,
   opts: SolveOptions,
   tried: Clearance | undefined,
+  beforeSolve: (() => void) | undefined,
 ): Promise<Solved | null> {
   const fresh = liveClearance(origin, opts.now);
   if (fresh !== undefined && fresh !== tried) {
@@ -208,6 +213,7 @@ function solveOnce(
   }
   const existing = inflightSolves.get(origin);
   if (existing) return existing;
+  beforeSolve?.();
   const solve = doSolve(origin, flareBase, targetUrl, opts).finally(() => {
     inflightSolves.delete(origin);
   });
@@ -278,7 +284,14 @@ export async function tpdbChallengeFetch(
   );
 
   const opts = { now, ttlMs, solveTimeoutMs, fetchImpl };
-  let solved = await solveOnce(origin, flareBase, f.url, opts, tried);
+  let solved = await solveOnce(
+    origin,
+    flareBase,
+    f.url,
+    opts,
+    tried,
+    f.beforeSolve,
+  );
   if (solved === null) return reconstruct(first, text);
   if (solved.reused) {
     // A solve that completed while our direct attempt was in flight left a
@@ -292,7 +305,14 @@ export async function tpdbChallengeFetch(
     // The reused clearance failed for this caller, so the comparison above
     // no longer holds and this second call goes through to a fresh solve
     // (or joins one another failing caller has already started).
-    solved = await solveOnce(origin, flareBase, f.url, opts, solved.clearance);
+    solved = await solveOnce(
+      origin,
+      flareBase,
+      f.url,
+      opts,
+      solved.clearance,
+      f.beforeSolve,
+    );
     if (solved === null) return reconstruct(first, text);
   }
 

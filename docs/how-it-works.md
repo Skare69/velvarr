@@ -116,17 +116,37 @@ Velvarr sends its name, version, and project URL in `User-Agent` for TPDB and
 StashDB API and artwork requests.
 
 Each Velvarr process sends at most 60 requests to `stashdb.org` and at most
-60 requests to `api.theporndb.net` in any 60-second window. Each host has
-its own budget. API and artwork share a host's budget across API keys.
-Failed dispatch attempts also count. When a budget is full, Velvarr returns
-`503 upstream_rate_limited` before the request leaves the server.
+60 requests to `api.theporndb.net` in any 60-second window. For
+`api.theporndb.net`, the process also sends at most 20 requests in any
+10-second window. Each host has its own budgets. API and artwork share a
+host's budgets across API keys. Velvarr checks the budgets immediately
+before each dispatch. Failed dispatch attempts also count. A FlareSolverr
+solve for TPDB and the replay after it count as TPDB dispatches. When a
+budget is full, Velvarr returns `503 upstream_rate_limited` before the
+request leaves the server. A blocked request uses no budget. Velvarr does
+not queue or retry blocked requests.
+
+When TPDB answers HTTP 429, Velvarr returns `503 upstream_rate_limited`
+with the upstream status 429. A 429 is never a Cloudflare challenge, so
+Velvarr never sends it to FlareSolverr. When the 429 has a valid
+`Retry-After` header (seconds or an HTTP date), Velvarr sends no TPDB
+request until that time, for all API keys. The pause is at most one hour.
+A missing, malformed, or past `Retry-After` header starts no pause.
+
 Private Stash-Box hosts and custom TPDB base URLs do not share these
-budgets.
+budgets or the TPDB pause.
+
+The budgets are local to one Velvarr process. Other apps and other
+Velvarr processes that use the same TPDB account or IP address also use
+the upstream quotas. TPDB can then answer 429 before Velvarr's own budget
+is full.
 
 The [StashDB API rules](https://discourse.stashapp.cc/t/rules-for-api-access/21336)
-warn that violations cause immediate loss of access. TPDB publishes no
-request limit in its API documentation. Velvarr keeps the same budget that
-TPDB's own Jellyfin plugin uses.
+warn that violations cause immediate loss of access. TPDB announced on
+6 December 2026 a limit of 120 requests per minute per user and a
+Cloudflare limit of 20 requests per 10 seconds. The announcement does not
+state the scope of the Cloudflare limit. Velvarr keeps its smaller budget
+of 60 requests per minute.
 
 ## From request to playback
 

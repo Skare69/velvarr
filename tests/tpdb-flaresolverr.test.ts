@@ -771,3 +771,109 @@ test("a cached clearance rides direct calls without contacting flaresolverr", as
     await flare.close();
   }
 });
+
+// --- 16. beforeSolve: the rate-limit seam for new solves ---
+
+test("beforeSolve runs once per new solve, never on a join or a reuse", async () => {
+  resetTpdbChallengeState();
+  const flare = await startFixture((_req, res) => {
+    // Real-delay exception, as in the single-flight test: the 30 ms hold
+    // opens the join window; the test awaits the callers, never the timer.
+    setTimeout(() => sendJson(res, 200, flareOk(solvedSolution())), 30);
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    // Each entry is the FlareSolverr call count when the hook ran, so a
+    // hook that runs before its own solve records the solves so far.
+    const hookRuns: number[] = [];
+    const beforeSolve = () => {
+      hookRuns.push(flare.log.length);
+    };
+
+    // Two concurrent challenges: one new solve, one join.
+    const { f } = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ ok: true }),
+    );
+    const joined = await Promise.all([
+      tpdbChallengeFetch({ ...f, beforeSolve }),
+      tpdbChallengeFetch({ ...f, beforeSolve }),
+    ]);
+    assert.deepEqual(
+      joined.map((res) => res.status),
+      [200, 200],
+    );
+    assert.equal(flare.log.length, 1);
+    assert.deepEqual(hookRuns, [0], "the joining caller runs no hook");
+
+    // A challenge confirmed after a fresh clearance landed reuses it.
+    resetTpdbChallengeState();
+    let p1!: Promise<Response>;
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 1 }),
+    );
+    const f2 = hookHarness(
+      async () => {
+        await p1;
+        return challengeResponse();
+      },
+      () => jsonReplay({ caller: 2 }),
+    );
+    p1 = tpdbChallengeFetch({ ...f1.f, beforeSolve });
+    const p2 = tpdbChallengeFetch({ ...f2.f, beforeSolve });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(flare.log.length, 2);
+    assert.deepEqual(hookRuns, [0, 1], "the reusing caller runs no hook");
+
+    // A cached clearance on the direct call needs no solve at all.
+    const cached = hookHarness(() => jsonReplay({ cached: true }), noReplay);
+    const served = await tpdbChallengeFetch({ ...cached.f, beforeSolve });
+    assert.equal(served.status, 200);
+    assert.deepEqual(hookRuns, [0, 1]);
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a throwing beforeSolve rejects before flaresolverr is contacted", async () => {
+  resetTpdbChallengeState();
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { fetchImpl, calls } = recordingFetch();
+    const refused = new Error("TPDB budget spent");
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ ok: true }),
+    );
+    await assert.rejects(
+      tpdbChallengeFetch(
+        {
+          ...f,
+          beforeSolve: () => {
+            throw refused;
+          },
+        },
+        { fetchImpl },
+      ),
+      (error) => error === refused,
+    );
+    assert.deepEqual(calls, [], "no flaresolverr contact");
+    assert.deepEqual(replayExtras, [], "no replay");
+
+    // The refusal leaves no in-flight solve behind: the next challenge
+    // solves normally.
+    const next = await tpdbChallengeFetch(f);
+    assert.equal(next.status, 200);
+    assert.equal(flare.log.length, 1);
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
