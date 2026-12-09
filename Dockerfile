@@ -7,7 +7,7 @@ WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
 
-# Build stage: Next standalone output compiled by Node 26.13.1. No env secrets required.
+# Build stage: Next standalone output compiled by the pinned node image (version tracks the FROM lines). No env secrets required.
 FROM node:26.14.0-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS build
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
