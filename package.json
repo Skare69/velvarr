@@ -46,7 +46,7 @@
     "@types/react-dom": "19.3.0",
     "fast-check": "4.11.0",
     "postcss": "8.5.34",
-    "prettier": "3.10.1",
+    "prettier": "3.10.2",
     "tailwindcss": "4.3.5",
     "typescript": "7.0.2"
   },
