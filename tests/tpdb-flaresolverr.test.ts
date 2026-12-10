@@ -877,3 +877,52 @@ test("a throwing beforeSolve rejects before flaresolverr is contacted", async ()
     await flare.close();
   }
 });
+
+// --- 17. a 429 that the solver reports is a rate limit, never a clearance ---
+
+async function assertSolverRateLimited(
+  headers: Record<string, string> | undefined,
+  retryAfter: string | null,
+): Promise<void> {
+  resetTpdbChallengeState();
+  // The envelope still carries a clearance; the hook must not use it.
+  const solution: Record<string, unknown> = {
+    ...solvedSolution(),
+    status: 429,
+    response: "",
+  };
+  if (headers !== undefined) solution.headers = headers;
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solution));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f, directExtras, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    for (let call = 1; call <= 2; call++) {
+      const result = await tpdbChallengeFetch(f);
+      assert.equal(result.status, 429);
+      assert.equal(result.headers.get("retry-after"), retryAfter);
+      assert.equal(await result.text(), "");
+    }
+    assert.deepEqual(replayExtras, [], "no replay");
+    assert.deepEqual(
+      directExtras,
+      [undefined, undefined],
+      "the next call carries no cached clearance",
+    );
+  } finally {
+    restore();
+    await flare.close();
+  }
+}
+
+test("a solver-reported 429 returns 429 with its Retry-After and no replay", async () => {
+  await assertSolverRateLimited({ "retry-after": "120" }, "120");
+});
+
+test("a solver-reported 429 without headers returns 429 without Retry-After", async () => {
+  await assertSolverRateLimited(undefined, null);
+});

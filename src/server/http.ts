@@ -96,21 +96,94 @@ const PROVIDER_BUDGETS: Record<string, ProviderBudget> = {
   },
 };
 
-/** A hostile or bogus Retry-After cannot pause a provider for longer. */
-export const MAX_RETRY_AFTER_MS = 60 * 60_000;
+const WEEKDAYS = [
+  "sunday",
+  "monday",
+  "tuesday",
+  "wednesday",
+  "thursday",
+  "friday",
+  "saturday",
+];
+const MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
 
-/** Retry-After (delta-seconds or HTTP-date) as milliseconds from nowMs,
- * clamped to [0, MAX_RETRY_AFTER_MS]. Missing, malformed, and past values
- * are 0, so they never arm a deadline. Every HTTP-date form starts with a
- * day name, which keeps "-3" or "1.5" out of Date.parse's lenient guesses. */
+/** The three HTTP-date forms (RFC 9110 §5.6.7), always UTC, as epoch ms; NaN
+ * for anything else. Date.parse is too lenient: it reads local time, takes
+ * dates without a weekday, and rolls Feb 31 into March. An impossible date
+ * or a weekday that does not match the date is invalid. */
+export function parseHttpDate(text: string, nowMs: number): number {
+  const m =
+    // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
+    /^([a-z]{3}), (\d{2}) ([a-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/i.exec(
+      text,
+    ) ??
+    // RFC 850: Sunday, 06-Nov-94 08:49:37 GMT
+    /^([a-z]{6,9}), (\d{2})-([a-z]{3})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/i.exec(
+      text,
+    );
+  // asctime: Sun Nov  6 08:49:37 1994
+  const a =
+    m === null
+      ? /^([a-z]{3}) ([a-z]{3}) ([ \d]\d) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/i.exec(
+          text,
+        )
+      : null;
+  const [weekday, day, month, rawYear, hh, mm, ss] =
+    m !== null
+      ? m.slice(1)
+      : a !== null
+        ? [a[1], a[3], a[2], a[7], a[4], a[5], a[6]]
+        : [];
+  if (weekday === undefined) return NaN;
+  const monthIndex = MONTHS.indexOf(month!.toLowerCase());
+  let year = Number(rawYear);
+  if (rawYear!.length === 2) {
+    // RFC 9110: a two-digit year more than 50 years ahead is in the past.
+    year += 2000;
+    if (year > new Date(nowMs).getUTCFullYear() + 50) year -= 100;
+  }
+  const ms = Date.UTC(year, monthIndex, Number(day), +hh!, +mm!, +ss!);
+  const date = new Date(ms);
+  const fullDay = WEEKDAYS[date.getUTCDay()] ?? "";
+  const valid =
+    monthIndex >= 0 &&
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === monthIndex &&
+    date.getUTCDate() === Number(day) &&
+    date.getUTCHours() === +hh! &&
+    date.getUTCMinutes() === +mm! &&
+    date.getUTCSeconds() === +ss! &&
+    // Short forms name the weekday in three letters, RFC 850 in full.
+    (weekday.length === 3 ? fullDay.slice(0, 3) : fullDay) ===
+      weekday.toLowerCase();
+  return valid ? ms : NaN;
+}
+
+/** Retry-After (delta-seconds or HTTP-date) as milliseconds from nowMs.
+ * Missing, malformed, and past values are 0, so they never arm a deadline.
+ * A valid value is honored in full; only a delay beyond any finite clock is
+ * clamped, so the deadline stays a real number. */
 export function parseRetryAfter(value: string | null, nowMs: number): number {
   const text = (value ?? "").trim();
-  let ms = 0;
-  if (/^\d+$/.test(text)) ms = Number(text) * 1000;
-  else if (/^[a-z]/i.test(text)) ms = Date.parse(text) - nowMs;
+  const ms = /^\d+$/.test(text)
+    ? Number(text) * 1000
+    : parseHttpDate(text, nowMs) - nowMs;
   if (!(ms > 0)) return 0;
-  return Math.min(ms, MAX_RETRY_AFTER_MS);
+  return Math.min(ms, Number.MAX_SAFE_INTEGER);
 }
+
+export type ProviderGate = {
+  take(): void;
+  retryAfter(header: string | null): void;
+};
+
+/** The mutable part of a provider gate: dispatch starts per window and the
+ * Retry-After deadline, both on the monotonic clock. Plain data, so copies
+ * of this module can share it. */
+export type ProviderGateState = {
+  starts: number[][];
+  cooldownUntil: number;
+};
 
 /** Sliding windows for actual dispatches, with no queue or reserved slots,
  * plus the provider's own Retry-After cooldown. A blocked dispatch records
@@ -120,21 +193,23 @@ export function createProviderRateLimit(
   { name, windows, honorRetryAfter }: ProviderBudget,
   now: () => number = () => performance.now(),
   wallNow: () => number = () => Date.now(),
-): { take(): void; retryAfter(header: string | null): void } {
-  const starts = windows.map((): number[] => []);
-  let cooldownUntil = -Infinity;
+  state: ProviderGateState = {
+    starts: windows.map(() => []),
+    cooldownUntil: -Infinity,
+  },
+): ProviderGate {
   return {
     take() {
       const time = now();
-      if (time < cooldownUntil) {
+      if (time < state.cooldownUntil) {
         throw new AppError(
           503,
           "upstream_rate_limited",
-          `${name} asked Velvarr to wait ${Math.ceil((cooldownUntil - time) / 1000)} more seconds. Velvarr paused new requests.`,
+          `${name} asked Velvarr to wait ${Math.ceil((state.cooldownUntil - time) / 1000)} more seconds. Velvarr paused new requests.`,
         );
       }
       windows.forEach(({ limit, windowMs, window }, i) => {
-        const list = starts[i]!;
+        const list = state.starts[i]!;
         while (list.length > 0 && list[0]! <= time - windowMs) list.shift();
         if (list.length >= limit) {
           throw new AppError(
@@ -144,23 +219,41 @@ export function createProviderRateLimit(
           );
         }
       });
-      for (const list of starts) list.push(time);
+      for (const list of state.starts) list.push(time);
     },
     retryAfter(header) {
       if (!honorRetryAfter) return;
       const delay = parseRetryAfter(header, wallNow());
-      if (delay > 0) cooldownUntil = Math.max(cooldownUntil, now() + delay);
+      if (delay > 0) {
+        state.cooldownUntil = Math.max(state.cooldownUntil, now() + delay);
+      }
     },
   };
 }
 
 // ponytail: one process owns these budgets. Other apps and processes using
 // the same TPDB account or IP draw the same upstream quota; use a shared
-// store for multiple instances.
+// store for multiple instances. The state lives on globalThis because Next
+// bundles this module separately into the API routes and the
+// instrumentation hook (discovery loop): module state alone would give each
+// bundle its own budgets and cooldown. Only plain data is shared; each copy
+// keeps its own gate functions, so a refusal is this copy's AppError.
+const gateStateRegistry = globalThis as typeof globalThis & {
+  __velvarrProviderGateState?: Record<string, ProviderGateState>;
+};
+const sharedGateState = (gateStateRegistry.__velvarrProviderGateState ??= {});
 const providerGates = new Map(
   Object.entries(PROVIDER_BUDGETS).map(([hostname, budget]) => [
     hostname,
-    createProviderRateLimit(budget),
+    createProviderRateLimit(
+      budget,
+      undefined,
+      undefined,
+      (sharedGateState[hostname] ??= {
+        starts: budget.windows.map(() => []),
+        cooldownUntil: -Infinity,
+      }),
+    ),
   ]),
 );
 
@@ -416,13 +509,10 @@ async function send(
   // redirect: 'error' — a 3xx from an upstream is a misconfiguration or an
   // attempt to move credentials elsewhere; it is never followed.
   // Private Stash-Box instances and custom TPDB base URLs have their own
-  // policy. API and artwork on a public provider host share its budgets and
-  // its Retry-After cooldown, regardless of the caller's API key.
-  const gate = providerGates.get(new URL(target).hostname);
-  gate?.take();
-  const res = await fetch(target, init);
-  if (res.status === 429) gate?.retryAfter(res.headers.get("retry-after"));
-  return res;
+  // policy. API and artwork on a public provider host share its budgets,
+  // regardless of the caller's API key.
+  providerGates.get(new URL(target).hostname)?.take();
+  return fetch(target, init);
 }
 
 // An error path that returns without reading the body leaves the undici
@@ -503,6 +593,7 @@ async function requestBounded(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const target = upstreamTarget(baseUrl, path);
+    const gate = providerGates.get(new URL(target).hostname);
     const res =
       service === "tpdb"
         ? await tpdbChallengeFetch({
@@ -534,8 +625,7 @@ async function requestBounded(
             replayTimeoutMs: timeoutMs,
             // A FlareSolverr solve makes the solver fetch this TPDB URL, so
             // it draws the same budgets and honors the same cooldown.
-            beforeSolve: () =>
-              providerGates.get(new URL(target).hostname)?.take(),
+            beforeSolve: () => gate?.take(),
           })
         : await send(
             baseUrl,
@@ -547,6 +637,9 @@ async function requestBounded(
             accept,
             controller.signal,
           );
+    // Every 429 surfaces here: a direct call, a replay, or the one the
+    // solver reported. It arms the host's shared cooldown either way.
+    if (res.status === 429) gate?.retryAfter(res.headers.get("retry-after"));
     await requireSuccess(res, service);
     const contentType = (res.headers.get("content-type") ?? "").trim();
     if (

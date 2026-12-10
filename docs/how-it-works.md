@@ -127,11 +127,13 @@ request leaves the server. A blocked request uses no budget. Velvarr does
 not queue or retry blocked requests.
 
 When TPDB answers HTTP 429, Velvarr returns `503 upstream_rate_limited`
-with the upstream status 429. A 429 is never a Cloudflare challenge, so
-Velvarr never sends it to FlareSolverr. When the 429 has a valid
-`Retry-After` header (seconds or an HTTP date), Velvarr sends no TPDB
-request until that time, for all API keys. The pause is at most one hour.
-A missing, malformed, or past `Retry-After` header starts no pause.
+with the upstream status 429. This also applies when FlareSolverr reports
+a 429 from TPDB. Then Velvarr does not replay the request. A 429 is never
+a Cloudflare challenge, so Velvarr never sends it to FlareSolverr. When the
+429 has a valid `Retry-After` header, Velvarr sends no TPDB request until
+that time, for all API keys. A valid header has a number of seconds or an
+HTTP date in one of the three forms of RFC 9110, in UTC. A missing,
+malformed, impossible, or past `Retry-After` value starts no pause.
 
 Private Stash-Box hosts and custom TPDB base URLs do not share these
 budgets or the TPDB pause.

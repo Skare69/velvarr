@@ -4,10 +4,10 @@
 //
 // The gates are process-global and the tests in this file run in order, so
 // each test starts its monotonic clock in its own region (region * 1e9):
-// every window entry and any cooldown (at most one hour) that an earlier
-// test left behind has expired there. This file imports only exports that
-// predate VELV-344, so it loads and fails by assertion against the pre-fix
-// code.
+// every window entry and any cooldown (none here is longer than 3601
+// seconds) that an earlier test left behind has expired there. This file
+// imports only exports that predate VELV-344, so it loads and fails by
+// assertion against the pre-fix code.
 
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
@@ -115,6 +115,24 @@ function flareSolved(): Response {
       solution: {
         status: 200,
         response: "<html></html>",
+        cookies: [{ name: "cf_clearance", value: "tok" }],
+        userAgent: "UA",
+      },
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+}
+
+// FlareSolverr's own fetch of TPDB got HTTP 429. The envelope still says
+// "ok" and carries a clearance, which must not be used.
+function flareRateLimited(): Response {
+  return new Response(
+    JSON.stringify({
+      status: "ok",
+      solution: {
+        status: 429,
+        headers: { "Retry-After": "60" },
+        response: "",
         cookies: [{ name: "cf_clearance", value: "tok" }],
         userAgent: "UA",
       },
@@ -394,4 +412,81 @@ test("a TPDB 429 is never sent to FlareSolverr", async (t) => {
   await assert.rejects(tpdbApi(), refusedByTpdb);
   assert.equal(hits(sent, "api.theporndb.net"), 1);
   assert.equal(hits(sent, "flaresolverr.test"), 0);
+});
+
+// The review found that the old one-hour cap cut valid cooldowns short.
+test("a Retry-After beyond one hour pauses TPDB until its exact end", async (t) => {
+  const at = regionClock(t, 13);
+  t.mock.method(Date, "now", () => WALL);
+  const sent = mockFetch(t, (url) =>
+    url.pathname === "/429" ? json(429, { "retry-after": "3601" }) : json(),
+  );
+  await assert.rejects(tpdbApi("test-api-key", "/429"), refusedByTpdb);
+  for (const offset of [3_600_000, 3_600_999]) {
+    at(offset);
+    await assert.rejects(tpdbApi(), blocked);
+    await assert.rejects(tpdbArt(), blocked);
+  }
+  assert.equal(sent.length, 1, "no dispatch in cooldown");
+  at(3_601_000);
+  await tpdbApi();
+  assert.equal(sent.length, 2);
+});
+
+test("Retry-After dates that only a lenient parser reads arm no TPDB cooldown", async (t) => {
+  regionClock(t, 14);
+  // Date.parse reads both values as later than this wall time: the first
+  // has no weekday and reads 30 s ahead, the second rolls Feb 31 into
+  // March 3.
+  t.mock.method(Date, "now", () => Date.UTC(2027, 0, 10));
+  let retryAfter = "";
+  const sent = mockFetch(t, (url) =>
+    url.pathname === "/429" ? json(429, { "retry-after": retryAfter }) : json(),
+  );
+  for (const value of [
+    "Jan 10 2027 00:00:30 GMT",
+    "Sun, 31 Feb 2027 00:00:00 GMT",
+  ]) {
+    retryAfter = value;
+    const before = sent.length;
+    await assert.rejects(tpdbApi("test-api-key", "/429"), refusedByTpdb);
+    await tpdbApi();
+    assert.equal(
+      sent.length,
+      before + 2,
+      `Retry-After ${JSON.stringify(value)} blocked the next request`,
+    );
+  }
+});
+
+test("a TPDB 429 that FlareSolverr reports is never replayed and pauses TPDB", async (t) => {
+  const at = regionClock(t, 15);
+  t.mock.method(Date, "now", () => WALL);
+  withFlareSolverr(t);
+  let challengeNext = true;
+  const sent = mockFetch(t, (url) => {
+    if (url.hostname === "flaresolverr.test") return flareRateLimited();
+    if (challengeNext) {
+      challengeNext = false;
+      return new Response(CHALLENGE_PAGE, {
+        status: 403,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    return json();
+  });
+
+  await assert.rejects(tpdbApi(), refusedByTpdb);
+  assert.equal(hits(sent, "api.theporndb.net"), 1, "no replay");
+  assert.equal(hits(sent, "flaresolverr.test"), 1);
+
+  // The solver's Retry-After arms the shared TPDB cooldown.
+  at(59_999);
+  await assert.rejects(tpdbApi(), blocked);
+  await assert.rejects(tpdbArt(), blocked);
+  assert.equal(hits(sent, "api.theporndb.net"), 1, "no dispatch in cooldown");
+  at(60_000);
+  await tpdbApi();
+  assert.equal(hits(sent, "api.theporndb.net"), 2);
+  assert.equal(hits(sent, "flaresolverr.test"), 1);
 });

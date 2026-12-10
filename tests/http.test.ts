@@ -8,7 +8,7 @@ import packageJson from "../package.json" with { type: "json" };
 import {
   AppError,
   createProviderRateLimit,
-  MAX_RETRY_AFTER_MS,
+  parseHttpDate,
   parseRetryAfter,
   requestBytes,
   requestJsonBytes,
@@ -441,8 +441,7 @@ test("an HTTP-date Retry-After pauses TPDB on the monotonic clock", () => {
 });
 
 test("invalid, zero, and past Retry-After values arm no TPDB cooldown", () => {
-  // "-3" and "1.5" fail the delay-seconds grammar; V8's Date.parse reads
-  // them as 2001 dates, which are in the past.
+  // "-3" and "1.5" fail both the delay-seconds and the HTTP-date grammar.
   for (const header of [
     null,
     "",
@@ -480,12 +479,25 @@ test("a later, shorter Retry-After never shortens an armed TPDB cooldown", () =>
   take();
 });
 
-test("Retry-After pauses TPDB for at most one hour", () => {
+// The review found that the old one-hour cap cut valid cooldowns short: a
+// 3601-second Retry-After now pauses TPDB until its exact end.
+test("a Retry-After beyond one hour pauses TPDB in full", () => {
+  const { clock, take, retryAfter } = limiter(TPDB_BUDGET);
+  retryAfter("3601");
+  clock.now = 3_600_000;
+  assert.throws(take, rateLimited);
+  clock.now = 3_600_999;
+  assert.throws(take, rateLimited);
+  clock.now = 3_601_000;
+  take();
+});
+
+test("a Retry-After beyond any finite clock still keeps a real deadline", () => {
   const { clock, take, retryAfter } = limiter(TPDB_BUDGET);
   retryAfter("99999999999999999999");
-  clock.now = 3_599_999;
+  clock.now = Number.MAX_SAFE_INTEGER - 1;
   assert.throws(take, rateLimited);
-  clock.now = 3_600_000;
+  clock.now = Number.MAX_SAFE_INTEGER;
   take();
 });
 
@@ -512,21 +524,29 @@ test("parseRetryAfter reads delay-seconds and HTTP-dates", () => {
   assert.equal(parseRetryAfter(" 120 ", WALL), 120_000);
   assert.equal(parseRetryAfter("0", WALL), 0);
   assert.equal(parseRetryAfter("3600", WALL), 3_600_000);
-  assert.equal(parseRetryAfter("3601", WALL), 3_600_000);
+  // The review found that the old one-hour cap cut valid cooldowns short.
+  assert.equal(parseRetryAfter("3601", WALL), 3_601_000);
+  assert.equal(
+    parseRetryAfter("99999999999999999999", WALL),
+    Number.MAX_SAFE_INTEGER,
+  );
   assert.equal(
     parseRetryAfter(new Date(WALL + 7_000).toUTCString(), WALL),
     7_000,
   );
   assert.equal(parseRetryAfter(new Date(WALL - 7_000).toUTCString(), WALL), 0);
+  // The review found that the old one-hour cap cut valid cooldowns short.
   assert.equal(
     parseRetryAfter(new Date(WALL + 86_400_000).toUTCString(), WALL),
-    3_600_000,
+    86_400_000,
   );
   for (const value of [null, "", "soon", "-3", "1.5", "1e3", "Infinity"]) {
     assert.equal(parseRetryAfter(value, WALL), 0, JSON.stringify(value));
   }
 });
 
+// The review found that the old one-hour cap cut valid cooldowns short, so
+// the only bound left is the largest exact deadline.
 test("property: parseRetryAfter is always a bounded, finite delay", () => {
   const header = fc.oneof(
     fc.string(),
@@ -541,14 +561,18 @@ test("property: parseRetryAfter is always a bounded, finite delay", () => {
     fc.property(header, nowMs, (value, now) => {
       const delay = parseRetryAfter(value, now);
       assert.ok(
-        Number.isFinite(delay) && delay >= 0 && delay <= MAX_RETRY_AFTER_MS,
+        Number.isFinite(delay) &&
+          delay >= 0 &&
+          delay <= Number.MAX_SAFE_INTEGER,
         `parseRetryAfter(${JSON.stringify(value)}, ${now}) = ${delay}`,
       );
     }),
   );
 });
 
-test("property: delay-seconds ignore the clock and cap at one hour", () => {
+// The review found that the old one-hour cap cut valid cooldowns short:
+// delay-seconds are honored in full up to the largest exact deadline.
+test("property: delay-seconds ignore the clock and are honored in full", () => {
   fc.assert(
     fc.property(
       fc.integer({ min: 0, max: Number.MAX_SAFE_INTEGER }),
@@ -556,9 +580,331 @@ test("property: delay-seconds ignore the clock and cap at one hour", () => {
       (seconds, now) => {
         assert.equal(
           parseRetryAfter(String(seconds), now),
-          Math.min(seconds * 1000, MAX_RETRY_AFTER_MS),
+          Math.min(seconds * 1000, Number.MAX_SAFE_INTEGER),
         );
       },
     ),
   );
+});
+
+const DAY_NAMES = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+];
+const MONTH_NAMES = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+type HttpDateFields = {
+  weekday: string;
+  day: number;
+  month: string;
+  year: number;
+  hour: number;
+  minute: number;
+  second: number;
+};
+
+// The three RFC 9110 HTTP-date forms, built field by field without the
+// parser under test. The fields may name an impossible date.
+function renderHttpDate(
+  form: "imf" | "rfc850" | "asctime",
+  f: HttpDateFields,
+): string {
+  const time = `${pad2(f.hour)}:${pad2(f.minute)}:${pad2(f.second)}`;
+  switch (form) {
+    case "imf":
+      return `${f.weekday}, ${pad2(f.day)} ${f.month} ${f.year} ${time} GMT`;
+    case "rfc850":
+      return `${f.weekday}, ${pad2(f.day)}-${f.month}-${pad2(f.year % 100)} ${time} GMT`;
+    case "asctime":
+      return `${f.weekday} ${f.month} ${String(f.day).padStart(2, " ")} ${time} ${f.year}`;
+  }
+}
+
+// The canonical renderings of one instant: IMF-fixdate and asctime name the
+// weekday in three letters, RFC 850 in full.
+function httpDates(ms: number): {
+  imf: string;
+  rfc850: string;
+  asctime: string;
+} {
+  const d = new Date(ms);
+  const fullDay = DAY_NAMES[d.getUTCDay()] ?? "";
+  const fields: HttpDateFields = {
+    weekday: fullDay.slice(0, 3),
+    day: d.getUTCDate(),
+    month: MONTH_NAMES[d.getUTCMonth()] ?? "",
+    year: d.getUTCFullYear(),
+    hour: d.getUTCHours(),
+    minute: d.getUTCMinutes(),
+    second: d.getUTCSeconds(),
+  };
+  return {
+    imf: renderHttpDate("imf", fields),
+    rfc850: renderHttpDate("rfc850", { ...fields, weekday: fullDay }),
+    asctime: renderHttpDate("asctime", fields),
+  };
+}
+
+test("parseHttpDate reads IMF-fixdate, RFC 850, and asctime alike", () => {
+  const target = WALL + 30_000;
+  const forms = httpDates(target);
+  assert.deepEqual(forms, {
+    imf: "Fri, 15 Jan 2027 08:00:30 GMT",
+    rfc850: "Friday, 15-Jan-27 08:00:30 GMT",
+    asctime: "Fri Jan 15 08:00:30 2027",
+  });
+  assert.equal(forms.imf, new Date(target).toUTCString());
+  for (const text of Object.values(forms)) {
+    assert.equal(parseHttpDate(text, WALL), target, text);
+    assert.equal(parseRetryAfter(text, WALL), 30_000, text);
+    assert.equal(parseHttpDate(text.toUpperCase(), WALL), target, text);
+  }
+  // The RFC 9110 examples name one instant.
+  const example = Date.UTC(1994, 10, 6, 8, 49, 37);
+  for (const text of [
+    "Sun, 06 Nov 1994 08:49:37 GMT",
+    "Sunday, 06-Nov-94 08:49:37 GMT",
+    "Sun Nov  6 08:49:37 1994",
+  ]) {
+    assert.equal(parseHttpDate(text, WALL), example, text);
+  }
+});
+
+test("an asctime date pads a single-digit day with a space", () => {
+  const feb6 = Date.UTC(2027, 1, 6, 8, 49, 37);
+  assert.equal(httpDates(feb6).asctime, "Sat Feb  6 08:49:37 2027");
+  assert.equal(parseHttpDate("Sat Feb  6 08:49:37 2027", WALL), feb6);
+  assert.equal(parseRetryAfter("Sat Feb  6 08:49:37 2027", WALL), feb6 - WALL);
+  assert.ok(Number.isNaN(parseHttpDate("Sat Feb 6 08:49:37 2027", WALL)));
+  assert.equal(parseRetryAfter("Sat Feb 6 08:49:37 2027", WALL), 0);
+});
+
+test("an RFC 850 year more than 50 years ahead is in the past", () => {
+  // WALL is in 2027: 76 and 77 are at most 50 years ahead, 78 is not.
+  for (const expected of [
+    Date.UTC(2076, 5, 1),
+    Date.UTC(2077, 11, 31, 23, 59, 59),
+    Date.UTC(1978, 0, 1),
+    Date.UTC(2027, 0, 1),
+  ]) {
+    const text = httpDates(expected).rfc850;
+    assert.equal(parseHttpDate(text, WALL), expected, text);
+  }
+});
+
+test("parseHttpDate rejects dates that Date.parse accepts", () => {
+  // No weekday: V8 reads it 30 s ahead of this wall clock.
+  const jan10 = Date.UTC(2027, 0, 10);
+  const noWeekday = "Jan 10 2027 00:00:30 GMT";
+  assert.equal(Date.parse(noWeekday) - jan10, 30_000);
+  assert.ok(Number.isNaN(parseHttpDate(noWeekday, jan10)));
+  assert.equal(parseRetryAfter(noWeekday, jan10), 0);
+
+  // An impossible date: V8 rolls Feb 31 into March 3.
+  const feb1 = Date.UTC(2027, 1, 1);
+  const feb31 = "Sun, 31 Feb 2027 00:00:00 GMT";
+  assert.equal(Date.parse(feb31), Date.UTC(2027, 2, 3));
+  assert.ok(Number.isNaN(parseHttpDate(feb31, feb1)));
+  assert.equal(parseRetryAfter(feb31, feb1), 0);
+
+  // The right format with the wrong weekday: 2027-01-15 is a Friday.
+  const { imf, rfc850, asctime } = httpDates(WALL + 30_000);
+  for (const text of [
+    imf.replace("Fri,", "Sat,"),
+    rfc850.replace("Friday,", "Saturday,"),
+    asctime.replace("Fri ", "Sat "),
+    // Each form names the weekday in its own length.
+    imf.replace("Fri,", "Friday,"),
+    rfc850.replace("Friday,", "Fri,"),
+    // Other syntax Date.parse reads.
+    "2027-01-15T08:00:30Z",
+    "Fri, 15 Jan 2027 08:00:30 +0000",
+    "Fri, 15 Jan 2027 08:00:30 UTC",
+    "Fri, 15 Jan 2027 08:00:30",
+    "Fri Jan 15 08:00:30 2027 GMT",
+    "Fri, 15 Jan 2027 24:00:30 GMT",
+    "Fri, 15 Jan 2027 08:00:60 GMT",
+    "Fri, 15 Foo 2027 08:00:30 GMT",
+  ]) {
+    assert.ok(Number.isNaN(parseHttpDate(text, WALL)), text);
+    assert.equal(parseRetryAfter(text, WALL), 0, text);
+  }
+});
+
+test("parseHttpDate reads asctime as UTC in any local time zone", (t) => {
+  const saved = process.env.TZ;
+  t.after(() => {
+    if (saved === undefined) delete process.env.TZ;
+    else process.env.TZ = saved;
+  });
+  const { asctime } = httpDates(WALL + 30_000);
+  for (const zone of ["Asia/Tokyo", "America/Los_Angeles"]) {
+    process.env.TZ = zone;
+    // The zone took effect: a local-time parse is hours off.
+    assert.notEqual(new Date(WALL).getTimezoneOffset(), 0, zone);
+    assert.notEqual(Date.parse(asctime) - WALL, 30_000, zone);
+    assert.equal(parseHttpDate(asctime, WALL), WALL + 30_000, zone);
+    assert.equal(parseRetryAfter(asctime, WALL), 30_000, zone);
+  }
+});
+
+// Whole seconds from 1990 through 2090.
+const wholeSecond = fc
+  .integer({
+    min: Date.UTC(1990, 0, 1) / 1000,
+    max: Date.UTC(2091, 0, 1) / 1000 - 1,
+  })
+  .map((seconds) => seconds * 1000);
+
+test("property: parseHttpDate reads every rendering of an instant back exactly", () => {
+  fc.assert(
+    fc.property(
+      wholeSecond,
+      fc.double({ noNaN: true }),
+      // RFC 850 has a two-digit year: it names the instant only while the
+      // clock is less than 50 years after it and at most 50 years before.
+      fc.integer({ min: -50, max: 49 }),
+      fc.integer({ min: 0, max: 364 * 86_400_000 }),
+      (t, now, yearOffset, intoYear) => {
+        const forms = httpDates(t);
+        assert.equal(parseHttpDate(new Date(t).toUTCString(), now), t);
+        assert.equal(parseHttpDate(forms.imf, now), t);
+        assert.equal(parseHttpDate(forms.asctime, now), t);
+        const year = new Date(t).getUTCFullYear();
+        const nearNow = Date.UTC(year + yearOffset, 0, 1) + intoYear;
+        assert.equal(parseHttpDate(forms.rfc850, nearNow), t);
+      },
+    ),
+  );
+});
+
+// A result that is not NaN renders back to the exact text that was parsed:
+// no rolled-over date, no ignored weekday, no fractional second.
+test("property: parseHttpDate never reads a date other than the one written", () => {
+  const written = fc
+    .record({
+      form: fc.constantFrom("imf", "rfc850", "asctime"),
+      weekday: fc.constantFrom(
+        ...DAY_NAMES,
+        ...DAY_NAMES.map((name) => name.slice(0, 3)),
+        "Fry",
+      ),
+      day: fc.integer({ min: 0, max: 39 }),
+      month: fc.constantFrom(...MONTH_NAMES, "Foo"),
+      year: fc.integer({ min: 1900, max: 2199 }),
+      hour: fc.integer({ min: 0, max: 29 }),
+      minute: fc.integer({ min: 0, max: 69 }),
+      second: fc.integer({ min: 0, max: 69 }),
+    })
+    .map(({ form, ...fields }) => renderHttpDate(form, fields));
+  const nowMs = fc.oneof(
+    fc.double({ noNaN: true }),
+    fc.integer({ min: Date.UTC(1900, 0, 1), max: Date.UTC(2200, 0, 1) }),
+  );
+  fc.assert(
+    fc.property(fc.oneof(written, fc.string()), nowMs, (text, now) => {
+      const v = parseHttpDate(text, now);
+      if (Number.isNaN(v)) return;
+      // Pre-1970 instants are negative, and -0 % 1000 is -0.
+      assert.ok(v % 1000 === 0, `${text} -> ${v}`);
+      assert.ok(
+        Object.values(httpDates(v)).some(
+          (form) => form.toLowerCase() === text.toLowerCase(),
+        ),
+        `${JSON.stringify(text)} read as ${new Date(v).toISOString()}`,
+      );
+    }),
+  );
+});
+
+// Next bundles http.ts separately into the API routes and the
+// instrumentation hook. A distinct specifier loads a second module instance
+// the same way; both must draw one TPDB budget and one cooldown. Keep this
+// test last: it leaves TPDB gate state at 9e12 on the monotonic clock.
+test("two bundled copies of http.ts share one TPDB budget and cooldown", async (t) => {
+  type Http = {
+    AppError: typeof AppError;
+    requestJsonBytes: typeof requestJsonBytes;
+  };
+  const a: Http = { AppError, requestJsonBytes };
+  // Dynamic on purpose: a static import of the same file shares one module
+  // instance, so only a second URL can stand in for a second bundle.
+  const b: Http = await import(
+    new URL("../src/server/http.ts?bundle=2", import.meta.url).href
+  );
+  assert.notEqual(
+    b.requestJsonBytes,
+    a.requestJsonBytes,
+    "a distinct URL loads a second module instance",
+  );
+  assert.notEqual(b.AppError, a.AppError);
+
+  const base = 9e12;
+  let now = base;
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(Date, "now", () => WALL);
+  const sent: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    sent.push(url.pathname);
+    const limited = url.pathname === "/429";
+    return new Response("{}", {
+      status: limited ? 429 : 200,
+      headers: {
+        "content-type": "application/json",
+        ...(limited ? { "retry-after": "30" } : {}),
+      },
+    });
+  });
+  const tpdb = (http: Http, path = "/scenes") =>
+    http.requestJsonBytes("https://api.theporndb.net", path, "test-api-key", {
+      service: "tpdb",
+    });
+  // Each instance throws its own AppError class.
+  const refused =
+    (http: Http, upstreamStatus?: number) =>
+    (error: unknown): boolean => {
+      assert.ok(error instanceof http.AppError, `expected AppError: ${error}`);
+      assert.equal(error.status, 503);
+      assert.equal(error.code, "upstream_rate_limited");
+      assert.equal(error.upstreamStatus, upstreamStatus);
+      return true;
+    };
+
+  for (let i = 0; i < 20; i++) await tpdb(a);
+  await assert.rejects(tpdb(b), refused(b));
+  assert.equal(sent.length, 20, "request 21 never reaches fetch");
+
+  now = base + 60_000;
+  await assert.rejects(tpdb(b, "/429"), refused(b, 429));
+  for (const offset of [60_000, 89_999]) {
+    now = base + offset;
+    await assert.rejects(tpdb(a), refused(a));
+  }
+  assert.equal(sent.length, 21, "the cooldown from B blocks A");
+  now = base + 90_000;
+  await tpdb(a);
+  assert.equal(sent.length, 22);
 });

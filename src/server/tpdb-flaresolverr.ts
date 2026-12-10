@@ -30,6 +30,20 @@ type Solved = {
   response: { status: number; text: string } | null;
 };
 
+// TPDB answered FlareSolverr's own fetch with HTTP 429. That is a rate
+// limit, never a challenge: the caller gets the 429 and does not replay.
+type SolverRateLimited = { rateLimited: true; retryAfter: string | null };
+
+function solverRetryAfter(headers: unknown): string | null {
+  if (typeof headers !== "object" || headers === null) return null;
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === "retry-after" && typeof value === "string") {
+      return value;
+    }
+  }
+  return null;
+}
+
 type SolveOptions = {
   now: () => number;
   ttlMs: number;
@@ -39,7 +53,10 @@ type SolveOptions = {
 
 // Per-origin clearance cache and the in-flight solve guard; tests reset both.
 const clearanceCache = new Map<string, Clearance>();
-const inflightSolves = new Map<string, Promise<Solved | null>>();
+const inflightSolves = new Map<
+  string,
+  Promise<Solved | SolverRateLimited | null>
+>();
 let warnedInvalidUrl = false;
 
 export function resetTpdbChallengeState(): void {
@@ -86,6 +103,15 @@ export type ChallengeFetch = {
   beforeSolve?: () => void;
 };
 
+// The solver's 429 as the caller's own response, so http.ts names it
+// upstream_rate_limited and arms the shared cooldown from its Retry-After.
+function rateLimitedResponse({ retryAfter }: SolverRateLimited): Response {
+  return new Response(null, {
+    status: 429,
+    headers: retryAfter === null ? {} : { "retry-after": retryAfter },
+  });
+}
+
 function reconstruct(res: Response, text: string): Response {
   return new Response(text, {
     status: res.status,
@@ -110,7 +136,7 @@ async function doSolve(
   flareBase: URL,
   targetUrl: string,
   opts: SolveOptions,
-): Promise<Solved | null> {
+): Promise<Solved | SolverRateLimited | null> {
   const fail = (reason: string): null => {
     console.warn(
       `[tpdb] flaresolverr fallback failed (${sanitizeReason(reason)}); mode=direct`,
@@ -155,6 +181,13 @@ async function doSolve(
       : null
   ) as Record<string, unknown> | null;
   if (solution === null) return fail(message);
+  if (Number(solution.status) === 429) {
+    console.warn("[tpdb] flaresolverr reported HTTP 429 from TPDB; no replay");
+    return {
+      rateLimited: true,
+      retryAfter: solverRetryAfter(solution.headers),
+    };
+  }
   const cookies: unknown[] = Array.isArray(solution.cookies)
     ? solution.cookies
     : [];
@@ -201,7 +234,7 @@ function solveOnce(
   opts: SolveOptions,
   tried: Clearance | undefined,
   beforeSolve: (() => void) | undefined,
-): Promise<Solved | null> {
+): Promise<Solved | SolverRateLimited | null> {
   const fresh = liveClearance(origin, opts.now);
   if (fresh !== undefined && fresh !== tried) {
     return Promise.resolve({
@@ -293,6 +326,7 @@ export async function tpdbChallengeFetch(
     f.beforeSolve,
   );
   if (solved === null) return reconstruct(first, text);
+  if ("rateLimited" in solved) return rateLimitedResponse(solved);
   if (solved.reused) {
     // A solve that completed while our direct attempt was in flight left a
     // clearance we have not tried: use it before allowing a fresh solve.
@@ -314,6 +348,7 @@ export async function tpdbChallengeFetch(
       f.beforeSolve,
     );
     if (solved === null) return reconstruct(first, text);
+    if ("rateLimited" in solved) return rateLimitedResponse(solved);
   }
 
   const second = await f.replay(clearanceHeaders(solved.clearance));
