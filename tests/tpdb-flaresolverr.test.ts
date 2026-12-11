@@ -13,6 +13,7 @@ import {
   tpdbChallengeFetch,
   type ChallengeFetch,
 } from "../src/server/tpdb-flaresolverr.ts";
+import type * as ChallengeModule from "../src/server/tpdb-flaresolverr.ts";
 import { requestJsonBytes } from "../src/server/http.ts";
 import { appError, sendBytes, sendJson, startFixture } from "./fixture.ts";
 
@@ -980,4 +981,125 @@ test("a solver-reported 429 returns 429 with its Retry-After and no replay", asy
 
 test("a solver-reported 429 without headers returns 429 without Retry-After", async () => {
   await assertSolverRateLimited(undefined, null);
+});
+
+// --- bundle-shared solve state (VELV-355) ---
+
+// Next builds this module into more than one server chunk (the API routes and
+// the instrumentation discovery loop), so one process holds several copies of
+// this module. A query-string specifier imports a second copy of exactly that
+// kind: a different module record, but the same globalThis. The clearance
+// cache and the in-flight solve map must live on a shared registry there, or
+// every bundle solves its own challenge.
+function secondModuleCopy(): Promise<typeof ChallengeModule> {
+  return import(
+    new URL("../src/server/tpdb-flaresolverr.ts?copyB", import.meta.url).href
+  ) as Promise<typeof ChallengeModule>;
+}
+
+function solutionWithToken(token: string): Record<string, unknown> {
+  return {
+    ...solvedSolution(),
+    cookies: [
+      { name: "__cf_bm", value: "x" },
+      { name: "cf_clearance", value: token },
+    ],
+  };
+}
+
+test("a solve started by one module copy is joined by a second copy", async () => {
+  resetTpdbChallengeState();
+  const copyB = await secondModuleCopy();
+  // Real-delay exception (suite precedent: "concurrent challenges share one
+  // flaresolverr solve"): the 30 ms hold keeps copy A's solve genuinely in
+  // flight on a live socket when copy B arrives — with an instant answer the
+  // solve would complete first and copy B would exercise the cache-reuse path
+  // instead of the join. The test awaits firstHit and the callers' promises;
+  // it never sleeps on the delay.
+  const firstHit = Promise.withResolvers<void>();
+  let hits = 0;
+  const flare = await startFixture((_req, res) => {
+    const token = `tok${++hits}`;
+    firstHit.resolve();
+    setTimeout(() => sendJson(res, 200, flareOk(solutionWithToken(token))), 30);
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const a = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ from: "A" }),
+    );
+    const b = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ from: "B" }),
+    );
+    const charged: string[] = [];
+    a.f.beforeSolve = () => charged.push("A");
+    b.f.beforeSolve = () => charged.push("B");
+    const joined = firstHit.promise.then(() => copyB.tpdbChallengeFetch(b.f));
+    const ra = await tpdbChallengeFetch(a.f);
+    const rb = await joined;
+    assertSolveRequest(flare.log, TARGET);
+    assert.equal(ra.status, 200);
+    assert.equal(rb.status, 200);
+    assert.deepEqual(await ra.json(), { from: "A" });
+    assert.deepEqual(await rb.json(), { from: "B" });
+    assert.deepEqual(
+      a.replayExtras,
+      [{ cookie: "cf_clearance=tok1", "user-agent": WIRED_UA }],
+      "copy A replayed with its own solve's clearance",
+    );
+    assert.deepEqual(
+      b.replayExtras,
+      [{ cookie: "cf_clearance=tok1", "user-agent": WIRED_UA }],
+      "copy B joined copy A's solve and replayed with its clearance",
+    );
+    assert.deepEqual(
+      charged,
+      ["A"],
+      "a joined solve never charges the joiner's budget",
+    );
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a clearance cached by one module copy is reused by a second copy", async () => {
+  resetTpdbChallengeState();
+  const copyB = await secondModuleCopy();
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solutionWithToken("tok1")));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const a = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ first: true }),
+    );
+    const ra = await tpdbChallengeFetch(a.f);
+    assert.equal(ra.status, 200);
+    assertSolveRequest(flare.log, TARGET);
+    // Copy B faces the origin again: its first direct attempt must already
+    // carry copy A's cached clearance, the origin accepts it, and no second
+    // solve happens.
+    const b = hookHarness(() => jsonReplay({ cached: true }), noReplay);
+    const rb = await copyB.tpdbChallengeFetch(b.f);
+    assert.equal(rb.status, 200);
+    assert.deepEqual(await rb.json(), { cached: true });
+    assert.deepEqual(
+      b.directExtras,
+      [{ cookie: "cf_clearance=tok1", "user-agent": WIRED_UA }],
+      "copy B's first attempt carries copy A's cached clearance",
+    );
+    assert.deepEqual(
+      b.replayExtras,
+      [],
+      "a cached clearance never contacts flaresolverr again",
+    );
+    assert.equal(flare.log.length, 1, "one solve across both copies");
+  } finally {
+    restore();
+    await flare.close();
+  }
 });

@@ -53,23 +53,34 @@ type SolveOptions = {
 };
 
 // Per-origin clearance cache and the in-flight solve guard; tests reset both.
-const clearanceCache = new Map<string, Clearance>();
-const inflightSolves = new Map<
-  string,
-  Promise<Solved | SolverRateLimited | null>
->();
+// The state lives on globalThis because Next bundles this module separately
+// into the API routes and the instrumentation hook (discovery loop): module
+// state alone would give each bundle its own clearance cache and solve guard,
+// so a challenge would be solved once per bundle (VELV-355).
+type TpdbChallengeState = {
+  clearance: Map<string, Clearance>;
+  inflight: Map<string, Promise<Solved | SolverRateLimited | null>>;
+};
+const challengeStateRegistry = globalThis as typeof globalThis & {
+  __velvarrTpdbChallengeState?: TpdbChallengeState;
+};
+const sharedChallengeState =
+  (challengeStateRegistry.__velvarrTpdbChallengeState ??= {
+    clearance: new Map<string, Clearance>(),
+    inflight: new Map<string, Promise<Solved | SolverRateLimited | null>>(),
+  });
 let warnedInvalidUrl = false;
 
 export function resetTpdbChallengeState(): void {
-  clearanceCache.clear();
-  inflightSolves.clear();
+  sharedChallengeState.clearance.clear();
+  sharedChallengeState.inflight.clear();
 }
 
 function liveClearance(
   origin: string,
   now: () => number,
 ): Clearance | undefined {
-  const cached = clearanceCache.get(origin);
+  const cached = sharedChallengeState.clearance.get(origin);
   return cached !== undefined && cached.expiresAt > now() ? cached : undefined;
 }
 
@@ -219,7 +230,7 @@ async function doSolve(
         ? { status: Number(solution.status) || 200, text: solution.response }
         : null,
   };
-  clearanceCache.set(origin, solved.clearance);
+  sharedChallengeState.clearance.set(origin, solved.clearance);
   return solved;
 }
 
@@ -245,13 +256,13 @@ function solveOnce(
       response: null,
     });
   }
-  const existing = inflightSolves.get(origin);
+  const existing = sharedChallengeState.inflight.get(origin);
   if (existing) return existing;
   beforeSolve?.();
   const solve = doSolve(origin, flareBase, targetUrl, opts).finally(() => {
-    inflightSolves.delete(origin);
+    sharedChallengeState.inflight.delete(origin);
   });
-  inflightSolves.set(origin, solve);
+  sharedChallengeState.inflight.set(origin, solve);
   return solve;
 }
 
