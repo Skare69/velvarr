@@ -749,7 +749,7 @@ test("a garbage flaresolverr URL warns exactly once", async (t) => {
     delete process.env.VELVARR_TPDB_FLARESOLVER_URL;
     assert.equal((await tpdbChallengeFetch(f)).status, 200);
     assert.deepEqual(warns, [
-      "[tpdb] VELVARR_TPDB_FLARESOLVER_URL is not a valid URL; FlareSolverr handling is disabled",
+      "[tpdb] VELVARR_TPDB_FLARESOLVER_URL (or its alias VELVARR_TPDB_FLARESOLVERR_URL) is not a valid URL; FlareSolverr handling is disabled",
     ]);
   } finally {
     restore();
@@ -1151,6 +1151,1053 @@ test("a clearance cached by one module copy is reused by a second copy", async (
       "a cached clearance never contacts flaresolverr again",
     );
     assert.equal(flare.log.length, 1, "one solve across both copies");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+// --- 18. mutation-killer pins: classifier edges (VELV-357) ---
+
+test("classifier edges pin the JSON and html sniff boundaries", () => {
+  assert.equal(
+    isChallengeResponse(403, "application/vnd.api+json", "<!DOCTYPE html>"),
+    false,
+    "a +json content type is JSON whatever its vendor prefix",
+  );
+  assert.equal(
+    isChallengeResponse(403, "", "<!doctypehtml>"),
+    false,
+    "the doctype sniff needs whitespace before html",
+  );
+  assert.equal(
+    isChallengeResponse(403, "", "<htmlx>"),
+    false,
+    "the html sniff needs a separator after html",
+  );
+  assert.equal(
+    isChallengeResponse(403, "", "junk <!DOCTYPE html>"),
+    false,
+    "the doctype sniff is anchored at the start",
+  );
+  assert.equal(
+    isChallengeResponse(403, "", "<!DOCTYPE  html>"),
+    true,
+    "the doctype sniff takes any run of whitespace",
+  );
+});
+
+// --- 19. mutation-killer pins: env parsing ---
+
+test("an unset hook parses no URL and logs nothing", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const restore = setEnv({});
+  try {
+    const { fetchImpl, calls } = recordingFetch();
+    const direct = jsonReplay({ passthrough: true });
+    const { f } = hookHarness(() => direct, noReplay);
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result, direct);
+    assert.deepEqual(calls, [], "no flaresolverr contact");
+    assert.deepEqual(warns, [], "an unset hook logs nothing");
+  } finally {
+    restore();
+  }
+});
+
+test("an unset hook passes a challenge through untouched", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const restore = setEnv({});
+  try {
+    const { fetchImpl, calls } = recordingFetch();
+    const challenge = challengeResponse();
+    const { f } = hookHarness(() => challenge, noReplay);
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result, challenge, "the challenge object comes back as-is");
+    assert.deepEqual(calls, [], "no flaresolverr contact");
+    assert.deepEqual(warns, [], "the disabled hook never announces a solve");
+  } finally {
+    restore();
+  }
+});
+
+test("URLs with untrimmable whitespace still enable the hook", async () => {
+  resetTpdbChallengeState();
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  // NBSP is whitespace for String.trim but not for the URL parser, so only
+  // a trimmed value parses here.
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: ` \u00a0${flare.origin}\u00a0 `,
+  });
+  try {
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ ok: true }),
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 200);
+    assert.equal(flare.log.length, 1, "the hook is enabled");
+    assert.equal(replayExtras.length, 1);
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+// --- 20. mutation-killer pins: solver envelope and failure reasons ---
+
+test("a solver fetch failure logs the sanitized reason", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: "http://x.test" });
+  try {
+    const { f } = hookHarness(() => challengeResponse(), noReplay);
+    const throwing = (message: string) => async () => {
+      throw new Error(message);
+    };
+    const r1 = await tpdbChallengeFetch(f, {
+      fetchImpl: throwing(" \u0007a\u0007b "),
+    });
+    assert.equal(r1.status, 403);
+    assert.equal(await r1.text(), BLOCK_PAGE);
+    assertSolveWarns(warns, "a b");
+    warns.length = 0;
+    const r2 = await tpdbChallengeFetch(f, {
+      fetchImpl: throwing("x" + "A".repeat(210)),
+    });
+    assert.equal(r2.status, 403);
+    assertSolveWarns(warns, `x${"A".repeat(199)}`);
+  } finally {
+    restore();
+  }
+});
+
+test("a non-JSON solver envelope fails with a named reason", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const flare = await startFixture((_req, res) => {
+    sendBytes(res, 200, "not json", "text/plain");
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f } = hookHarness(() => challengeResponse(), noReplay);
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 403);
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assertSolveWarns(warns, "flaresolverr returned a non-JSON envelope");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a JSON null envelope fails with the HTTP status reason", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const flare = await startFixture((_req, res) => {
+    sendBytes(res, 200, "null", "application/json");
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f } = hookHarness(() => challengeResponse(), noReplay);
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 403);
+    assertSolveWarns(warns, "HTTP 200");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("an empty envelope message falls back to the HTTP status", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, { status: "ok", message: "" });
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f } = hookHarness(() => challengeResponse(), noReplay);
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 403);
+    assertSolveWarns(warns, "HTTP 200");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("an error envelope never solves even with a clearance", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, {
+      status: "error",
+      message: "Cloudflare blocked",
+      solution: solvedSolution(),
+    });
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 403);
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, [], "no replay for an error envelope");
+    assertSolveWarns(warns, "Cloudflare blocked");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a missing solution fails with the envelope message", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, { status: "ok", message: "no solution here" });
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f } = hookHarness(() => challengeResponse(), noReplay);
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 403);
+    assertSolveWarns(warns, "no solution here");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("the solve request posts JSON headers", async () => {
+  resetTpdbChallengeState();
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f } = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ ok: true }),
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 200);
+    assert.equal(flare.log.length, 1);
+    const solve = flare.log[0];
+    assert.ok(solve !== undefined);
+    assert.equal(solve.headers["content-type"], "application/json");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+// --- 21. mutation-killer pins: the solver's own Retry-After ---
+
+test("solver Retry-After headers match case-insensitively with strict types", async (t) => {
+  const cases: { headers: unknown; retryAfter: string | null }[] = [
+    { headers: null, retryAfter: null },
+    { headers: { "RETRY-AFTER": "90" }, retryAfter: "90" },
+    { headers: { "content-type": "x", "Retry-After": "30" }, retryAfter: "30" },
+    { headers: { "Retry-After": { x: 1 } }, retryAfter: null },
+  ];
+  for (const c of cases) {
+    resetTpdbChallengeState();
+    const { warns } = captureConsole(t);
+    const solution: Record<string, unknown> = {
+      ...solvedSolution(),
+      status: 429,
+      response: "",
+      headers: c.headers,
+    };
+    const flare = await startFixture((_req, res) => {
+      sendJson(res, 200, flareOk(solution));
+    });
+    const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+    try {
+      const { f, replayExtras } = hookHarness(
+        () => challengeResponse(),
+        noReplay,
+      );
+      const result = await tpdbChallengeFetch(f);
+      assert.equal(result.status, 429);
+      assert.equal(result.headers.get("retry-after"), c.retryAfter);
+      assert.deepEqual(replayExtras, [], "no replay");
+      assert.equal(warns.length, 2);
+      assert.match(
+        warns[0] ?? "",
+        /^\[tpdb\] cloudflare challenge \(HTTP 403 html\) on https:\/\/api\.theporndb\.net; engaging flaresolverr \(/,
+      );
+      assert.equal(
+        warns[1] ?? "",
+        "[tpdb] flaresolverr reported HTTP 429 from TPDB; no replay",
+      );
+    } finally {
+      restore();
+      await flare.close();
+    }
+  }
+});
+
+// --- 22. mutation-killer pins: solution validation ---
+
+test("an empty cf_clearance cookie value is a failed solve", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, {
+      status: "ok",
+      message: "Challenge solved!",
+      solution: {
+        ...solvedSolution(),
+        cookies: [{ name: "cf_clearance", value: "" }],
+      },
+    });
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 403);
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, []);
+    assertSolveWarns(warns, "flaresolverr returned no cf_clearance cookie");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a non-string userAgent is a failed solve", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, {
+      status: "ok",
+      message: "Challenge solved!",
+      solution: { ...solvedSolution(), userAgent: 42 },
+    });
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 403);
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, []);
+    assertSolveWarns(warns, "flaresolverr returned no userAgent");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a non-array cookies list fails back to the original challenge", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, {
+      status: "ok",
+      message: "Challenge solved!",
+      solution: { ...solvedSolution(), cookies: "nope" },
+    });
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 403);
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, []);
+    assertSolveWarns(warns, "flaresolverr returned no cf_clearance cookie");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a null cookie entry never matches cf_clearance", async () => {
+  resetTpdbChallengeState();
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, {
+      status: "ok",
+      message: "Challenge solved!",
+      solution: {
+        ...solvedSolution(),
+        cookies: [null, { name: "cf_clearance", value: "tok" }],
+      },
+    });
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ ok: true }),
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 200);
+    assert.deepEqual(replayExtras, [
+      { cookie: "cf_clearance=tok", "user-agent": WIRED_UA },
+    ]);
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a non-string solver response is never served", async () => {
+  resetTpdbChallengeState();
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, {
+      status: "ok",
+      message: "Challenge solved!",
+      solution: { ...solvedSolution(), response: 123 },
+    });
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f } = hookHarness(
+      () => challengeResponse(),
+      () => challengeResponse(),
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 403);
+    assert.equal(await result.text(), BLOCK_PAGE);
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a zero solution status serves the body with status 200", async () => {
+  resetTpdbChallengeState();
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, {
+      status: "ok",
+      message: "Challenge solved!",
+      solution: { ...solvedSolution(), status: 0, response: '{"ok":1}' },
+    });
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f } = hookHarness(
+      () => challengeResponse(),
+      () => challengeResponse(),
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 200);
+    assert.deepEqual(await result.json(), { ok: 1 });
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a solve without a response field never serves a body", async () => {
+  resetTpdbChallengeState();
+  const { response: _omitted, ...bare } = solvedSolution();
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(bare));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f } = hookHarness(
+      () => challengeResponse(),
+      () => challengeResponse(),
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 403);
+    assert.equal(await result.text(), BLOCK_PAGE);
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+// --- 23. mutation-killer pins: flow decisions and logs ---
+
+test("the cached clearance logs one direct-serve line and only when cached", async (t) => {
+  resetTpdbChallengeState();
+  const { logs } = captureConsole(t);
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const first = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ c: 1 }),
+    );
+    assert.equal((await tpdbChallengeFetch(first.f)).status, 200);
+    assert.deepEqual(logs, [
+      "[tpdb] served https://api.theporndb.net via flaresolverr replay",
+    ]);
+    logs.length = 0;
+    const second = hookHarness(() => jsonReplay({ cached: true }), noReplay);
+    assert.equal((await tpdbChallengeFetch(second.f)).status, 200);
+    assert.deepEqual(logs, [
+      "[tpdb] served https://api.theporndb.net via direct (cached cf_clearance)",
+    ]);
+    resetTpdbChallengeState();
+    logs.length = 0;
+    const third = hookHarness(() => jsonReplay({ fresh: true }), noReplay);
+    assert.equal((await tpdbChallengeFetch(third.f)).status, 200);
+    assert.deepEqual(logs, [], "an uncached direct serve logs nothing");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("the engaging warn and the replay log are pinned", async (t) => {
+  resetTpdbChallengeState();
+  const { warns, logs } = captureConsole(t);
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f } = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ ok: true }),
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 200);
+    assert.deepEqual(warns, [
+      `[tpdb] cloudflare challenge (HTTP 403 html) on https://api.theporndb.net; engaging flaresolverr (${new URL(flare.origin).href})`,
+    ]);
+    assert.deepEqual(logs, [
+      "[tpdb] served https://api.theporndb.net via flaresolverr replay",
+    ]);
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a successful reuse logs the cached-direct line", async (t) => {
+  resetTpdbChallengeState();
+  const { logs } = captureConsole(t);
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 1 }),
+    );
+    let p1!: Promise<Response>;
+    const f2 = hookHarness(
+      async () => {
+        await p1;
+        return challengeResponse();
+      },
+      () => jsonReplay({ caller: 2 }),
+    );
+    p1 = tpdbChallengeFetch(f1.f);
+    const p2 = tpdbChallengeFetch(f2.f);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(flare.log.length, 1, "one shared solve");
+    assert.deepEqual(logs, [
+      "[tpdb] served https://api.theporndb.net via flaresolverr replay",
+      "[tpdb] served https://api.theporndb.net via direct (cached cf_clearance)",
+    ]);
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("the last-resort body log is pinned", async (t) => {
+  resetTpdbChallengeState();
+  const { logs } = captureConsole(t);
+  const solution = solvedSolution();
+  solution.response = '{"a":1}';
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solution));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f } = hookHarness(
+      () => challengeResponse(),
+      () => challengeResponse(),
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 200);
+    assert.deepEqual(logs, [
+      "[tpdb] served https://api.theporndb.net via flaresolverr body (replay challenged)",
+    ]);
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a JSON-content-type 403 on the first leg is passed through", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const { fetchImpl, calls } = recordingFetch();
+    const direct = new Response("<html></html>", {
+      status: 403,
+      headers: { "content-type": "application/json" },
+    });
+    const { f, replayExtras } = hookHarness(() => direct, noReplay);
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 403);
+    assert.equal(await result.text(), "<html></html>");
+    assert.equal(result.headers.get("content-type"), "application/json");
+    assert.deepEqual(calls, [], "no flaresolverr contact");
+    assert.deepEqual(replayExtras, [], "no replay");
+    assert.deepEqual(warns, [], "no challenge is announced");
+  } finally {
+    restore();
+  }
+});
+
+test("a JSON-content-type replay is passed through without the solver body", async () => {
+  resetTpdbChallengeState();
+  const solution = solvedSolution();
+  solution.response = '{"page":"a"}';
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solution));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const replay = new Response("<html></html>", {
+      status: 403,
+      headers: { "content-type": "application/json" },
+    });
+    const { f } = hookHarness(
+      () => challengeResponse(),
+      () => replay,
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 403);
+    assert.equal(await result.text(), "<html></html>");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a clearance expiring exactly now is stale", async () => {
+  resetTpdbChallengeState();
+  let clock = 1_000;
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const opts = { now: () => clock, ttlMs: 5_000 };
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ c: 1 }),
+    );
+    assert.equal((await tpdbChallengeFetch(f1.f, opts)).status, 200);
+    clock = 6_000;
+    const f2 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ c: 2 }),
+    );
+    const result = await tpdbChallengeFetch(f2.f, opts);
+    assert.equal(result.status, 200);
+    assert.equal(
+      flare.log.length,
+      2,
+      "a clearance expiring exactly now solves again",
+    );
+    assert.deepEqual(
+      f2.directExtras,
+      [undefined],
+      "the expired clearance rides nothing",
+    );
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a clearance that expires during the direct attempt is not reused", async () => {
+  resetTpdbChallengeState();
+  let clock = 1_000;
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const opts = { now: () => clock, ttlMs: 1_000 };
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ c: 1 }),
+    );
+    assert.equal((await tpdbChallengeFetch(f1.f, opts)).status, 200);
+    const f2 = hookHarness(
+      async () => {
+        clock = 2_500;
+        return challengeResponse();
+      },
+      () => jsonReplay({ c: 2 }),
+    );
+    const result = await tpdbChallengeFetch(f2.f, opts);
+    assert.equal(result.status, 200);
+    assert.equal(flare.log.length, 2, "an expired clearance is re-solved");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a reset during an in-flight solve makes the next challenge solve again", async () => {
+  resetTpdbChallengeState();
+  let solveCount = 0;
+  const held = Promise.withResolvers<ServerResponse>();
+  const flare = await startFixture((_req, res) => {
+    solveCount += 1;
+    if (solveCount === 2) {
+      // Hold the solve in flight: resolve the signal, answer only later.
+      held.resolve(res);
+      return;
+    }
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ c: 1 }),
+    );
+    assert.equal((await tpdbChallengeFetch(f1.f)).status, 200);
+    const f2 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ c: 2 }),
+    );
+    const pending = tpdbChallengeFetch(f2.f);
+    const heldRes = await held.promise; // the held solve request arrived
+    resetTpdbChallengeState();
+    // The next challenge starts after the reset and before the held solve
+    // completes: it must start its own solve, not join the stale entry.
+    const f3 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ c: 3 }),
+    );
+    const r3 = tpdbChallengeFetch(f3.f);
+    sendJson(heldRes, 200, flareOk(solvedSolution()));
+    assert.equal((await pending).status, 200);
+    assert.equal((await r3).status, 200);
+    assert.equal(
+      solveCount,
+      3,
+      "a reset during a solve makes the next challenge solve again",
+    );
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a failed reuse discards the retry body", async () => {
+  resetTpdbChallengeState();
+  let solveCount = 0;
+  const flare = await startFixture((_req, res) => {
+    solveCount += 1;
+    const solution = solvedSolution();
+    solution.response = `<html>solve ${solveCount}</html>`;
+    sendJson(res, 200, flareOk(solution));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 1 }),
+    );
+    let p1!: Promise<Response>;
+    const retry = challengeResponse();
+    let replayCalls = 0;
+    const f2 = hookHarness(
+      async () => {
+        await p1;
+        return challengeResponse();
+      },
+      () => {
+        replayCalls += 1;
+        return replayCalls === 1 ? retry : challengeResponse();
+      },
+    );
+    p1 = tpdbChallengeFetch(f1.f);
+    const p2 = tpdbChallengeFetch(f2.f);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 403);
+    assert.equal(solveCount, 2);
+    await assert.rejects(
+      retry.text(),
+      /unusable/,
+      "the failed retry body was discarded",
+    );
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a retry response without a body is discarded without error", async () => {
+  resetTpdbChallengeState();
+  let solveCount = 0;
+  const flare = await startFixture((_req, res) => {
+    solveCount += 1;
+    const solution = solvedSolution();
+    solution.response = `<html>solve ${solveCount}</html>`;
+    sendJson(res, 200, flareOk(solution));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 1 }),
+    );
+    let p1!: Promise<Response>;
+    let replayCalls = 0;
+    const f2 = hookHarness(
+      async () => {
+        await p1;
+        return challengeResponse();
+      },
+      () => {
+        replayCalls += 1;
+        return replayCalls === 1
+          ? new Response(null, {
+              status: 403,
+              headers: { "content-type": "text/html" },
+            })
+          : challengeResponse();
+      },
+    );
+    p1 = tpdbChallengeFetch(f1.f);
+    const p2 = tpdbChallengeFetch(f2.f);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 403);
+    assert.equal(solveCount, 2);
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a 503 on the reused replay is a failure, not a serve", async () => {
+  resetTpdbChallengeState();
+  let solveCount = 0;
+  const flare = await startFixture((_req, res) => {
+    solveCount += 1;
+    const solution = solvedSolution();
+    solution.response = `<html>solve ${solveCount}</html>`;
+    sendJson(res, 200, flareOk(solution));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 1 }),
+    );
+    let p1!: Promise<Response>;
+    let replayCalls = 0;
+    const f2 = hookHarness(
+      async () => {
+        await p1;
+        return challengeResponse();
+      },
+      () => {
+        replayCalls += 1;
+        return replayCalls === 1
+          ? new Response(BLOCK_PAGE, {
+              status: 503,
+              headers: { "content-type": "text/html" },
+            })
+          : jsonReplay({ caller: 2 });
+      },
+    );
+    p1 = tpdbChallengeFetch(f1.f);
+    const p2 = tpdbChallengeFetch(f2.f);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200, "the fresh solve's replay serves");
+    assert.equal(solveCount, 2, "the 503 replay is replaced by a fresh solve");
+    assert.equal(f2.replayExtras.length, 2);
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a 503 after a fresh solve is still a challenge", async () => {
+  resetTpdbChallengeState();
+  const solution = solvedSolution();
+  solution.response = '{"a":1}';
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solution));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f } = hookHarness(
+      () => challengeResponse(),
+      () =>
+        new Response(BLOCK_PAGE, {
+          status: 503,
+          headers: { "content-type": "text/html" },
+        }),
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 200);
+    assert.deepEqual(await result.json(), { a: 1 });
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a solver failure after a reuse returns the original challenge", async () => {
+  resetTpdbChallengeState();
+  let solveCount = 0;
+  const flare = await startFixture((_req, res) => {
+    solveCount += 1;
+    if (solveCount === 2) {
+      sendJson(res, 200, {
+        status: "error",
+        message: "solver died",
+      });
+      return;
+    }
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 1 }),
+    );
+    let p1!: Promise<Response>;
+    const f2 = hookHarness(
+      async () => {
+        await p1;
+        return challengeResponse();
+      },
+      () => challengeResponse(),
+    );
+    p1 = tpdbChallengeFetch(f1.f);
+    const p2 = tpdbChallengeFetch(f2.f);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 403);
+    assert.equal(await r2.text(), BLOCK_PAGE);
+    assert.equal(solveCount, 2);
+    assert.equal(
+      f2.replayExtras.length,
+      1,
+      "no second replay after the failed fresh solve",
+    );
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a fresh solve that the solver rate-limits is returned as a 429", async () => {
+  resetTpdbChallengeState();
+  let solveCount = 0;
+  const flare = await startFixture((_req, res) => {
+    solveCount += 1;
+    if (solveCount === 2) {
+      sendJson(res, 200, {
+        status: "ok",
+        message: "Challenge solved!",
+        solution: {
+          ...solvedSolution(),
+          status: 429,
+          response: "",
+          headers: { "Retry-After": "60" },
+        },
+      });
+      return;
+    }
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 1 }),
+    );
+    let p1!: Promise<Response>;
+    const f2 = hookHarness(
+      async () => {
+        await p1;
+        return challengeResponse();
+      },
+      () => challengeResponse(),
+    );
+    p1 = tpdbChallengeFetch(f1.f);
+    const p2 = tpdbChallengeFetch(f2.f);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 429);
+    assert.equal(r2.headers.get("retry-after"), "60");
+    assert.equal(solveCount, 2);
+    assert.equal(
+      f2.replayExtras.length,
+      1,
+      "the solver's 429 is never replayed",
+    );
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a 503 challenge on the first leg engages the solver and the replay serves", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f, replayExtras } = hookHarness(
+      () =>
+        new Response(BLOCK_PAGE, {
+          status: 503,
+          headers: { "content-type": "text/html" },
+        }),
+      () => jsonReplay({ ok: true }),
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 200);
+    assert.equal(replayExtras.length, 1);
+    assert.match(
+      warns[0] ?? "",
+      /^\[tpdb\] cloudflare challenge \(HTTP 503 html\)/,
+    );
   } finally {
     restore();
     await flare.close();
