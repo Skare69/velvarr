@@ -26,6 +26,7 @@ const BLOCK_PAGE =
 
 const HOOK_ENV_KEYS = [
   "VELVARR_TPDB_FLARESOLVER_URL",
+  "VELVARR_TPDB_FLARESOLVERR_URL",
   "TPDB_BASE_URL",
 ] as const;
 
@@ -263,6 +264,60 @@ test("env set with a direct 200 never contacts flaresolverr", async () => {
     assert.deepEqual(calls, []);
   } finally {
     restore();
+  }
+});
+
+// The FlareSolverr product name spells FLARESOLVERR (VELV-358): a plausible
+// typo of the variable name must not silently disable the hook, so the
+// product spelling is an alias that applies only when the primary is unset.
+test("the product spelling VELVARR_TPDB_FLARESOLVERR_URL opts in alone", async () => {
+  resetTpdbChallengeState();
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVERR_URL: flare.origin });
+  try {
+    const replayResponse = jsonReplay({ data: [1] });
+    const { f, directExtras, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      () => replayResponse,
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result, replayResponse, "the replay response is served");
+    assert.deepEqual(directExtras, [undefined], "first call has no cache yet");
+    assert.deepEqual(replayExtras, [
+      { cookie: "cf_clearance=tok123", "user-agent": WIRED_UA },
+    ]);
+    assertSolveRequest(flare.log, TARGET);
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("the primary URL wins over the alias when both are set", async () => {
+  resetTpdbChallengeState();
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: flare.origin,
+    // A closed port: an alias-wins bug would fail the solve and serve the
+    // original challenge instead of the replay.
+    VELVARR_TPDB_FLARESOLVERR_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const replayResponse = jsonReplay({ data: [1] });
+    const { f } = hookHarness(
+      () => challengeResponse(),
+      () => replayResponse,
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result, replayResponse, "the primary served the replay");
+    assertSolveRequest(flare.log, TARGET);
+  } finally {
+    restore();
+    await flare.close();
   }
 });
 

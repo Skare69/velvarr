@@ -1,9 +1,10 @@
 // Opt-in Cloudflare handling for TPDB (api.theporndb.net), which serves
 // 403/503 HTML challenge pages to plain API clients. When
-// VELVARR_TPDB_FLARESOLVER_URL is set, a challenge is solved through a
-// FlareSolverr instance and the call is replayed with the cf_clearance
-// cookie plus the pinned user-agent; unset, behavior is byte-identical to a
-// bare fetch. This module must not import ./http.ts (http.ts imports it).
+// VELVARR_TPDB_FLARESOLVER_URL (alias VELVARR_TPDB_FLARESOLVERR_URL) is
+// set, a challenge is solved through a FlareSolverr instance and the call
+// is replayed with the cf_clearance cookie plus the pinned user-agent;
+// unset, behavior is byte-identical to a bare fetch. This module must not
+// import ./http.ts (http.ts imports it).
 
 const DEFAULT_TTL_MS = 15 * 60_000;
 // Covers FlareSolverr's maxTimeout of 60000 plus envelope overhead.
@@ -254,6 +255,16 @@ function solveOnce(
   return solve;
 }
 
+// The FlareSolverr product name spells FLARESOLVERR, so the primary
+// variable name is easy to misspell (VELV-358). The alias applies only
+// when the primary is unset: a deployment that sets either variable keeps
+// its exact semantics, and an empty primary still disables the hook.
+function defaultEnvUrl(): string | undefined {
+  const primary = process.env.VELVARR_TPDB_FLARESOLVER_URL;
+  if (primary !== undefined) return primary;
+  return process.env.VELVARR_TPDB_FLARESOLVERR_URL;
+}
+
 export async function tpdbChallengeFetch(
   f: ChallengeFetch,
   options?: Partial<{
@@ -264,8 +275,7 @@ export async function tpdbChallengeFetch(
     fetchImpl: typeof fetch;
   }>,
 ): Promise<Response> {
-  const envUrl =
-    options?.envUrl ?? (() => process.env.VELVARR_TPDB_FLARESOLVER_URL);
+  const envUrl = options?.envUrl ?? defaultEnvUrl;
   const now = options?.now ?? Date.now;
   const ttlMs = options?.ttlMs ?? DEFAULT_TTL_MS;
   const solveTimeoutMs = options?.solveTimeoutMs ?? DEFAULT_SOLVE_TIMEOUT_MS;
@@ -282,7 +292,7 @@ export async function tpdbChallengeFetch(
     if (flareBase === null && !warnedInvalidUrl) {
       warnedInvalidUrl = true;
       console.warn(
-        "[tpdb] VELVARR_TPDB_FLARESOLVER_URL is not a valid URL; FlareSolverr handling is disabled",
+        "[tpdb] VELVARR_TPDB_FLARESOLVER_URL (or its alias VELVARR_TPDB_FLARESOLVERR_URL) is not a valid URL; FlareSolverr handling is disabled",
       );
     }
   }
