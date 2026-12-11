@@ -60,6 +60,10 @@ type SolveOptions = {
 type TpdbChallengeState = {
   clearance: Map<string, Clearance>;
   inflight: Map<string, Promise<Solved | SolverRateLimited | null>>;
+  // Clearances whose cached serve the log already announced: one line per
+  // clearance, never per request. Shared like the cache, so a second module
+  // copy does not log the same clearance again.
+  logged: WeakSet<Clearance>;
 };
 const challengeStateRegistry = globalThis as typeof globalThis & {
   __velvarrTpdbChallengeState?: TpdbChallengeState;
@@ -68,6 +72,7 @@ const sharedChallengeState =
   (challengeStateRegistry.__velvarrTpdbChallengeState ??= {
     clearance: new Map<string, Clearance>(),
     inflight: new Map<string, Promise<Solved | SolverRateLimited | null>>(),
+    logged: new WeakSet<Clearance>(),
   });
 let warnedInvalidUrl = false;
 
@@ -142,6 +147,14 @@ function sanitizeReason(reason: string): string {
 
 function clearanceHeaders(clearance: Clearance): Record<string, string> {
   return { cookie: clearance.cookie, "user-agent": clearance.userAgent };
+}
+
+// Announces the cached serve once per clearance object; a repeat ride stays
+// silent. Identity is stable: the cache stores the same object it serves.
+function logCachedServe(clearance: Clearance, origin: string): void {
+  if (sharedChallengeState.logged.has(clearance)) return;
+  sharedChallengeState.logged.add(clearance);
+  console.log(`[tpdb] served ${origin} via direct (cached cf_clearance)`);
 }
 
 async function doSolve(
@@ -319,9 +332,7 @@ export async function tpdbChallengeFetch(
 
   const first = await f.direct(tried ? clearanceHeaders(tried) : undefined);
   if (first.status !== 403 && first.status !== 503) {
-    if (tried) {
-      console.log(`[tpdb] served ${origin} via direct (cached cf_clearance)`);
-    }
+    if (tried) logCachedServe(tried, origin);
     return first;
   }
   // Challenge pages are small HTML documents from Cloudflare/TPDB; a 403/503
@@ -337,8 +348,10 @@ export async function tpdbChallengeFetch(
   ) {
     return reconstruct(first, text);
   }
+  // host, never the href: basic-auth userinfo in the solver URL must not
+  // reach the log.
   console.warn(
-    `[tpdb] cloudflare challenge (HTTP ${first.status} html) on ${origin}; engaging flaresolverr (${flareBase})`,
+    `[tpdb] cloudflare challenge (HTTP ${first.status} html) on ${origin}; engaging flaresolverr (${flareBase.host})`,
   );
 
   const opts = { now, ttlMs, solveTimeoutMs, fetchImpl };
@@ -357,7 +370,7 @@ export async function tpdbChallengeFetch(
     // clearance we have not tried: use it before allowing a fresh solve.
     const retry = await f.replay(clearanceHeaders(solved.clearance));
     if (retry.status !== 403 && retry.status !== 503) {
-      console.log(`[tpdb] served ${origin} via direct (cached cf_clearance)`);
+      logCachedServe(solved.clearance, origin);
       return retry;
     }
     await discard(retry);

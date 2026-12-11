@@ -1679,7 +1679,9 @@ test("the engaging warn and the replay log are pinned", async (t) => {
     const result = await tpdbChallengeFetch(f);
     assert.equal(result.status, 200);
     assert.deepEqual(warns, [
-      `[tpdb] cloudflare challenge (HTTP 403 html) on https://api.theporndb.net; engaging flaresolverr (${new URL(flare.origin).href})`,
+      // host, never the href: the warn must not carry basic-auth userinfo
+      // from VELVARR_TPDB_FLARESOLVER_URL (VELV-359 moved this pin from .href).
+      `[tpdb] cloudflare challenge (HTTP 403 html) on https://api.theporndb.net; engaging flaresolverr (${new URL(flare.origin).host})`,
     ]);
     assert.deepEqual(logs, [
       "[tpdb] served https://api.theporndb.net via flaresolverr replay",
@@ -3548,5 +3550,75 @@ test("an empty solver error message degrades with the HTTP status", async (t) =>
   } finally {
     restore2();
     warn.mock.restore();
+  }
+});
+
+// --- 24. log hygiene: one cached-serve line per clearance, no credentials ---
+
+test("a cached clearance logs its serve once across five rides", async (t) => {
+  resetTpdbChallengeState();
+  const { logs } = captureConsole(t);
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    let directCall = 0;
+    const cached = jsonReplay({ cached: true });
+    const { f } = hookHarness(
+      () => (directCall++ === 0 ? challengeResponse() : cached),
+      () => jsonReplay({ data: [1] }),
+    );
+    const first = await tpdbChallengeFetch(f);
+    assert.equal(first.status, 200, "the solve call serves");
+    assert.equal(flare.log.length, 1);
+    for (let i = 0; i < 5; i++) {
+      const ride = await tpdbChallengeFetch(f);
+      assert.equal(ride.status, 200, `ride ${i + 1} serves from cache`);
+    }
+    assert.deepEqual(
+      logs.filter((line) => line.includes("via direct (cached cf_clearance)")),
+      [
+        "[tpdb] served https://api.theporndb.net via direct (cached cf_clearance)",
+      ],
+      "one cached-serve line per clearance, whatever the ride count",
+    );
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("the engage warn carries the solver host, never its credentials", async (t) => {
+  resetTpdbChallengeState();
+  const { warns, logs } = captureConsole(t);
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://u:secret@flare.test:8191",
+  });
+  try {
+    const { f } = hookHarness(() => challengeResponse(), noReplay);
+    const result = await tpdbChallengeFetch(f, {
+      fetchImpl: async () => {
+        throw new Error("no solver in this test");
+      },
+    });
+    assert.equal(
+      result.status,
+      403,
+      "the failed solve falls back to the challenge",
+    );
+    const joined = [...warns, ...logs].join("\n");
+    assert.match(
+      joined,
+      /engaging flaresolverr \(flare\.test:8191\)/,
+      "the solver host is named without its userinfo",
+    );
+    assert.equal(
+      joined.includes("secret"),
+      false,
+      "console output must not contain flaresolverr credentials",
+    );
+  } finally {
+    restore();
   }
 });
