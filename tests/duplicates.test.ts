@@ -11,7 +11,7 @@ import {
   posterDistance,
 } from "../src/server/duplicates.ts";
 import { resetMetaCache } from "../src/server/providers.ts";
-import { AppError } from "../src/server/http.ts";
+import { AppError, resetProviderGateState } from "../src/server/http.ts";
 import { startFixture, sendJson, sendBytes, type Fixture } from "./fixture.ts";
 
 const id = (n: number) =>
@@ -144,6 +144,9 @@ after(async () => {
 });
 beforeEach(() => {
   resetMetaCache();
+  // Poster fetches draw the shared provider gates; earlier tests in this
+  // file would otherwise fill the 20-per-10-seconds window (VELV-354).
+  resetProviderGateState();
   source = row(1);
   candidates = [row(2)];
   metadataFailPage = 0;

@@ -14,6 +14,8 @@ import type {
 import {
   PROVIDER_BUDGETS,
   createProviderRateLimit,
+  type ProviderBudget,
+  type ProviderGate,
   type ProviderGateFailure,
   type ProviderGateState,
 } from "../lib/provider-gate.ts";
@@ -93,21 +95,52 @@ const failAppError = ({
 }: ProviderGateFailure): never => {
   throw new AppError(status, code, message);
 };
+
+function gateFor(hostname: string, budget: ProviderBudget): ProviderGate {
+  return createProviderRateLimit(
+    budget,
+    failAppError,
+    undefined,
+    undefined,
+    (sharedGateState[hostname] ??= {
+      starts: budget.windows.map(() => []),
+      cooldownUntil: -Infinity,
+    }),
+  );
+}
+
+// Hostnames that draw another host's gate. TPDB artwork resolves to CDN
+// hosts behind the same Cloudflare zone as the API host, and TPDB's
+// announced 20-per-10-seconds limit names no host scope, so artwork bursts
+// draw the API host's shared budgets and cooldown (VELV-354).
+const GATE_HOST_ALIASES: Record<string, string> = {
+  "cdn.theporndb.net": "api.theporndb.net",
+  "thumb.theporndb.net": "api.theporndb.net",
+};
+
 const providerGates = new Map(
   Object.entries(PROVIDER_BUDGETS).map(([hostname, budget]) => [
     hostname,
-    createProviderRateLimit(
-      budget,
-      failAppError,
-      undefined,
-      undefined,
-      (sharedGateState[hostname] ??= {
-        starts: budget.windows.map(() => []),
-        cooldownUntil: -Infinity,
-      }),
-    ),
+    gateFor(hostname, budget),
   ]),
 );
+for (const [alias, hostname] of Object.entries(GATE_HOST_ALIASES)) {
+  const budget = PROVIDER_BUDGETS[hostname];
+  if (budget) providerGates.set(alias, gateFor(hostname, budget));
+}
+
+/** Test support: clears every gate's shared state in place, so gates already
+ * handed out see the cleared windows and cooldown. A suite that exercises the
+ * real request path calls it between tests to stay independent of how many
+ * dispatches earlier tests made. */
+export function resetProviderGateState(): void {
+  for (const state of Object.values(sharedGateState)) {
+    state.starts.forEach((list) => {
+      list.length = 0;
+    });
+    state.cooldownUntil = -Infinity;
+  }
+}
 
 /** Sanitized reason for degraded-mode logs. AppError messages are written for
  * operators; raw error text from anything else can echo URLs or config, so

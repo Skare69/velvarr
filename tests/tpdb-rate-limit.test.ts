@@ -21,6 +21,9 @@ import {
 import { resetTpdbChallengeState } from "../src/server/tpdb-flaresolverr.ts";
 
 const TPDB = "https://api.theporndb.net";
+// Real TPDB artwork lives on these CDN hosts (VELV-354).
+const TPDB_ART = "https://cdn.theporndb.net";
+const TPDB_THUMB = "https://thumb.theporndb.net";
 const STASHDB = "https://stashdb.org";
 const MIRROR = "https://tpdb-mirror.example";
 const FLARE = "http://flaresolverr.test:8191";
@@ -72,7 +75,7 @@ function tpdbApi(key = "test-api-key", path = "/scenes", base = TPDB) {
   return requestJsonBytes(base, path, key, { service: "tpdb" });
 }
 
-function tpdbArt(base = TPDB) {
+function tpdbArt(base = TPDB_ART) {
   return requestBytes(base, "/images/fixture", "", { service: "tpdb" });
 }
 
@@ -267,7 +270,10 @@ test("Retry-After seconds pause every TPDB dispatch until the exact boundary", a
   at(30_000);
   await tpdbApi("another-key-1");
   await tpdbArt();
-  assert.equal(hits(sent, "api.theporndb.net"), 3);
+  // Artwork dispatches to its real CDN host (VELV-354); the shared cooldown
+  // released both hosts at the boundary.
+  assert.equal(hits(sent, "api.theporndb.net"), 2);
+  assert.equal(hits(sent, "cdn.theporndb.net"), 1);
   assert.equal(hits(sent, "stashdb.org"), 1);
 });
 
@@ -663,4 +669,19 @@ test("an invalid FlareSolverr URL warns the disabled notice exactly once", async
     "[tpdb] VELVARR_TPDB_FLARESOLVER_URL (or its alias VELVARR_TPDB_FLARESOLVERR_URL) is not a valid URL; FlareSolverr handling is disabled",
   ]);
   assert.equal(sent.length, 2, "the hook stays disabled for both calls");
+});
+// VELV-354: real TPDB artwork resolves to the CDN hosts, which must draw the
+// same shared gate as the API host. Otherwise a Browse grid bursts the CDN
+// with no budget and keeps dispatching through a Retry-After pause.
+test("TPDB artwork on the CDN hosts draws the shared 20-per-10-seconds gate", async (t) => {
+  regionClock(t, 23);
+  const sent = mockFetch(t);
+  await Promise.all(Array.from({ length: 20 }, () => tpdbArt()));
+  // The 21st dispatch, from the second CDN host, is refused by the shared
+  // gate and never reaches fetch.
+  const error = await tpdbArt(TPDB_THUMB).catch((e) => e);
+  assert.ok(blocked(error));
+  assert.equal(hits(sent, "cdn.theporndb.net"), 20);
+  assert.equal(hits(sent, "thumb.theporndb.net"), 0);
+  assert.equal(sent.length, 20);
 });

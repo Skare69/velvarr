@@ -119,8 +119,10 @@ Each Velvarr process sends at most 60 requests to `stashdb.org` and at most
 60 requests to `api.theporndb.net` in any 60-second window. For
 `api.theporndb.net`, the process also sends at most 20 requests in any
 10-second window. Each host has its own budgets. API and artwork share a
-host's budgets across API keys. Velvarr checks the budgets immediately
-before each dispatch. Failed dispatch attempts also count. A FlareSolverr
+host's budgets across API keys. TPDB artwork comes from
+`cdn.theporndb.net` and `thumb.theporndb.net`. Requests to those hosts
+draw the `api.theporndb.net` budgets and honor the TPDB pause. Velvarr
+checks the budgets immediately before each dispatch. Failed dispatch attempts also count. A FlareSolverr
 solve for TPDB and the replay after it count as TPDB dispatches. When a
 budget is full, Velvarr returns `503 upstream_rate_limited` before the
 request leaves the server. A blocked request uses no budget. Velvarr does
