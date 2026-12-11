@@ -11,6 +11,13 @@ import type {
   SourceError,
 } from "../lib/contracts.ts";
 
+import {
+  PROVIDER_BUDGETS,
+  createProviderRateLimit,
+  type ProviderGateFailure,
+  type ProviderGateState,
+} from "../lib/provider-gate.ts";
+
 import { tpdbChallengeFetch } from "./tpdb-flaresolverr.ts";
 
 export class AppError extends Error {
@@ -66,171 +73,6 @@ const JSON_LIMIT = 2 * 1024 * 1024;
 // https://discourse.stashapp.cc/t/rules-for-api-access/21336
 export const USER_AGENT = `Velvarr/${packageJson.version} (+https://github.com/Skare69/velvarr)`;
 
-/** Dispatch budgets for the public metadata providers. StashDB's API rules
- * require the 60-per-minute cap. TPDB announced (Discord, 2026-12-06) 120
- * requests per minute per user plus a Cloudflare limit of 20 requests per
- * 10 seconds of unstated scope; Velvarr keeps its conservative 60 per
- * minute and adds the 20-per-10-seconds window, and honors TPDB's 429
- * Retry-After. Custom TPDB_BASE_URL hosts and private Stash-Box instances
- * keep their own policy. */
-export type RateWindow = { limit: number; windowMs: number; window: string };
-
-export type ProviderBudget = {
-  name: string;
-  windows: readonly RateWindow[];
-  honorRetryAfter?: boolean;
-};
-
-const PROVIDER_BUDGETS: Record<string, ProviderBudget> = {
-  "api.theporndb.net": {
-    name: "TPDB",
-    windows: [
-      { limit: 60, windowMs: 60_000, window: "minute" },
-      { limit: 20, windowMs: 10_000, window: "10 seconds" },
-    ],
-    honorRetryAfter: true,
-  },
-  "stashdb.org": {
-    name: "StashDB",
-    windows: [{ limit: 60, windowMs: 60_000, window: "minute" }],
-  },
-};
-
-const WEEKDAYS = [
-  "sunday",
-  "monday",
-  "tuesday",
-  "wednesday",
-  "thursday",
-  "friday",
-  "saturday",
-];
-const MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
-
-/** The three HTTP-date forms (RFC 9110 §5.6.7), always UTC, as epoch ms; NaN
- * for anything else. Date.parse is too lenient: it reads local time, takes
- * dates without a weekday, and rolls Feb 31 into March. An impossible date
- * or a weekday that does not match the date is invalid. */
-export function parseHttpDate(text: string, nowMs: number): number {
-  const m =
-    // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
-    /^([a-z]{3}), (\d{2}) ([a-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/i.exec(
-      text,
-    ) ??
-    // RFC 850: Sunday, 06-Nov-94 08:49:37 GMT
-    /^([a-z]{6,9}), (\d{2})-([a-z]{3})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/i.exec(
-      text,
-    );
-  // asctime: Sun Nov  6 08:49:37 1994
-  const a =
-    m === null
-      ? /^([a-z]{3}) ([a-z]{3}) ([ \d]\d) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/i.exec(
-          text,
-        )
-      : null;
-  const [weekday, day, month, rawYear, hh, mm, ss] =
-    m !== null
-      ? m.slice(1)
-      : a !== null
-        ? [a[1], a[3], a[2], a[7], a[4], a[5], a[6]]
-        : [];
-  if (weekday === undefined) return NaN;
-  const monthIndex = MONTHS.indexOf(month!.toLowerCase());
-  let year = Number(rawYear);
-  if (rawYear!.length === 2) {
-    // RFC 9110: a two-digit year more than 50 years ahead is in the past.
-    year += 2000;
-    if (year > new Date(nowMs).getUTCFullYear() + 50) year -= 100;
-  }
-  const ms = Date.UTC(year, monthIndex, Number(day), +hh!, +mm!, +ss!);
-  const date = new Date(ms);
-  const fullDay = WEEKDAYS[date.getUTCDay()] ?? "";
-  const valid =
-    monthIndex >= 0 &&
-    date.getUTCFullYear() === year &&
-    date.getUTCMonth() === monthIndex &&
-    date.getUTCDate() === Number(day) &&
-    date.getUTCHours() === +hh! &&
-    date.getUTCMinutes() === +mm! &&
-    date.getUTCSeconds() === +ss! &&
-    // Short forms name the weekday in three letters, RFC 850 in full.
-    (weekday.length === 3 ? fullDay.slice(0, 3) : fullDay) ===
-      weekday.toLowerCase();
-  return valid ? ms : NaN;
-}
-
-/** Retry-After (delta-seconds or HTTP-date) as milliseconds from nowMs.
- * Missing, malformed, and past values are 0, so they never arm a deadline.
- * A valid value is honored in full; only a delay beyond any finite clock is
- * clamped, so the deadline stays a real number. */
-export function parseRetryAfter(value: string | null, nowMs: number): number {
-  const text = (value ?? "").trim();
-  const ms = /^\d+$/.test(text)
-    ? Number(text) * 1000
-    : parseHttpDate(text, nowMs) - nowMs;
-  if (!(ms > 0)) return 0;
-  return Math.min(ms, Number.MAX_SAFE_INTEGER);
-}
-
-export type ProviderGate = {
-  take(): void;
-  retryAfter(header: string | null): void;
-};
-
-/** The mutable part of a provider gate: dispatch starts per window and the
- * Retry-After deadline, both on the monotonic clock. Plain data, so copies
- * of this module can share it. */
-export type ProviderGateState = {
-  starts: number[][];
-  cooldownUntil: number;
-};
-
-/** Sliding windows for actual dispatches, with no queue or reserved slots,
- * plus the provider's own Retry-After cooldown. A blocked dispatch records
- * nothing in any window. A monotonic clock keeps wall-clock changes from
- * releasing the budget early; the wall clock only resolves HTTP dates. */
-export function createProviderRateLimit(
-  { name, windows, honorRetryAfter }: ProviderBudget,
-  now: () => number = () => performance.now(),
-  wallNow: () => number = () => Date.now(),
-  state: ProviderGateState = {
-    starts: windows.map(() => []),
-    cooldownUntil: -Infinity,
-  },
-): ProviderGate {
-  return {
-    take() {
-      const time = now();
-      if (time < state.cooldownUntil) {
-        throw new AppError(
-          503,
-          "upstream_rate_limited",
-          `${name} asked Velvarr to wait ${Math.ceil((state.cooldownUntil - time) / 1000)} more seconds. Velvarr paused new requests.`,
-        );
-      }
-      windows.forEach(({ limit, windowMs, window }, i) => {
-        const list = state.starts[i]!;
-        while (list.length > 0 && list[0]! <= time - windowMs) list.shift();
-        if (list.length >= limit) {
-          throw new AppError(
-            503,
-            "upstream_rate_limited",
-            `${name} allows ${limit} requests per ${window}. Velvarr paused new requests. Try again shortly.`,
-          );
-        }
-      });
-      for (const list of state.starts) list.push(time);
-    },
-    retryAfter(header) {
-      if (!honorRetryAfter) return;
-      const delay = parseRetryAfter(header, wallNow());
-      if (delay > 0) {
-        state.cooldownUntil = Math.max(state.cooldownUntil, now() + delay);
-      }
-    },
-  };
-}
-
 // ponytail: one process owns these budgets. Other apps and processes using
 // the same TPDB account or IP draw the same upstream quota; use a shared
 // store for multiple instances. The state lives on globalThis because Next
@@ -242,11 +84,21 @@ const gateStateRegistry = globalThis as typeof globalThis & {
   __velvarrProviderGateState?: Record<string, ProviderGateState>;
 };
 const sharedGateState = (gateStateRegistry.__velvarrProviderGateState ??= {});
+// The gate reports a refusal as plain data (src/lib/provider-gate.ts keeps
+// no http.ts import); this copy of http.ts turns it into its own AppError.
+const failAppError = ({
+  status,
+  code,
+  message,
+}: ProviderGateFailure): never => {
+  throw new AppError(status, code, message);
+};
 const providerGates = new Map(
   Object.entries(PROVIDER_BUDGETS).map(([hostname, budget]) => [
     hostname,
     createProviderRateLimit(
       budget,
+      failAppError,
       undefined,
       undefined,
       (sharedGateState[hostname] ??= {

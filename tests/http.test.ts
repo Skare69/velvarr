@@ -7,14 +7,17 @@ import packageJson from "../package.json" with { type: "json" };
 
 import {
   AppError,
-  createProviderRateLimit,
-  parseHttpDate,
-  parseRetryAfter,
   requestBytes,
   requestJsonBytes,
   upstreamCheckError,
-  type ProviderBudget,
 } from "../src/server/http.ts";
+import {
+  PROVIDER_BUDGETS,
+  createProviderRateLimit,
+  parseHttpDate,
+  parseRetryAfter,
+  type ProviderBudget,
+} from "../src/lib/provider-gate.ts";
 
 // The unit tests below drive the shared limiter logic with the budgets the
 // module-global instances use; the StashDB budget test through
@@ -274,6 +277,9 @@ function limiter(budget: ProviderBudget) {
   const clock = { now: 0, wall: WALL };
   const slot = createProviderRateLimit(
     budget,
+    ({ status, code, message }) => {
+      throw new AppError(status, code, message);
+    },
     () => clock.now,
     () => clock.wall,
   );
@@ -907,4 +913,84 @@ test("two bundled copies of http.ts share one TPDB budget and cooldown", async (
   now = base + 90_000;
   await tpdb(a);
   assert.equal(sent.length, 22);
+});
+
+// --- VELV-357 mutation-killer pins: the budget table ---
+
+test("PROVIDER_BUDGETS pins the provider budget table", () => {
+  assert.deepEqual(PROVIDER_BUDGETS, {
+    "api.theporndb.net": {
+      name: "TPDB",
+      windows: [
+        { limit: 60, windowMs: 60_000, window: "minute" },
+        { limit: 20, windowMs: 10_000, window: "10 seconds" },
+      ],
+      honorRetryAfter: true,
+    },
+    "stashdb.org": {
+      name: "StashDB",
+      windows: [{ limit: 60, windowMs: 60_000, window: "minute" }],
+    },
+  });
+});
+
+// --- VELV-357 mutation-killer pins: strict HTTP-date forms ---
+
+test("parseHttpDate rejects dates that are not exactly RFC 9110 forms", () => {
+  const imf = "Sun, 06 Nov 1994 08:49:37 GMT";
+  const rfc = "Sunday, 06-Nov-94 08:49:37 GMT";
+  const asc = "Sun Nov  6 08:49:37 1994";
+  for (const text of [imf, rfc, asc]) {
+    assert.ok(!Number.isNaN(parseHttpDate(text, WALL)), text);
+  }
+  assert.ok(Number.isNaN(parseHttpDate(`x${imf}`, WALL)));
+  assert.ok(Number.isNaN(parseHttpDate(`${imf}x`, WALL)));
+  assert.ok(Number.isNaN(parseHttpDate(`x${rfc}`, WALL)));
+  assert.ok(Number.isNaN(parseHttpDate(`${rfc}x`, WALL)));
+  // A non-letter prefix is skipped by an unanchored scan, so it must still
+  // be rejected.
+  assert.ok(Number.isNaN(parseHttpDate(` ${rfc}`, WALL)));
+  assert.ok(Number.isNaN(parseHttpDate(`x${asc}`, WALL)));
+  // A composed date whose weekday matches the text must still be rejected:
+  // Feb 31 2027 composes into Wednesday, Mar 3.
+  assert.ok(Number.isNaN(parseHttpDate("Wed, 31 Feb 2027 08:49:37 GMT", WALL)));
+});
+
+test("parseHttpDate rejects a month name it does not know", () => {
+  // An unknown month composes into December of the previous year; the
+  // strict chain must reject it, not accept the composed date.
+  assert.ok(Number.isNaN(parseHttpDate("Sun, 06 dez 2027 08:49:37 GMT", WALL)));
+});
+
+test("parseHttpDate rejects a four-digit year before 100", () => {
+  // Date.UTC maps years 0-99 onto 1900-1999; "0000" composes into
+  // Tue 06 Nov 1900, whose weekday the text names, so only the year
+  // check rejects it.
+  assert.ok(Number.isNaN(parseHttpDate("Tue, 06 Nov 0000 08:49:37 GMT", WALL)));
+});
+
+// --- VELV-357 mutation-killer pins: refusal messages ---
+
+test("refusal messages name the remaining wait and the spent budget", () => {
+  const cooldown = limiter(TPDB_BUDGET);
+  cooldown.clock.now = 5_000;
+  cooldown.retryAfter("30");
+  assert.throws(cooldown.take, (error: unknown) => {
+    assert.ok(error instanceof AppError);
+    assert.equal(
+      error.message,
+      "TPDB asked Velvarr to wait 30 more seconds. Velvarr paused new requests.",
+    );
+    return true;
+  });
+  const burst = limiter(TPDB_BUDGET);
+  takeN(burst.take, 20);
+  assert.throws(burst.take, (error: unknown) => {
+    assert.ok(error instanceof AppError);
+    assert.equal(
+      error.message,
+      "TPDB allows 20 requests per 10 seconds. Velvarr paused new requests. Try again shortly.",
+    );
+    return true;
+  });
 });

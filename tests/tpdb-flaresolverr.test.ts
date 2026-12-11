@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import type { ServerResponse } from "node:http";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import fc from "fast-check";
 
 import {
@@ -51,6 +51,36 @@ function setEnv(
       else process.env[k] = v;
     }
   };
+}
+
+// Captures console.warn/console.log while a decision path runs: several
+// mutants only differ in the exact lines the hook logs, so the assertions
+// pin the full captured lists. t.mock restores both methods at test end.
+function captureConsole(t: TestContext): { warns: string[]; logs: string[] } {
+  const warns: string[] = [];
+  const logs: string[] = [];
+  t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map((a) => String(a)).join(" "));
+  });
+  t.mock.method(console, "log", (...args: unknown[]) => {
+    logs.push(args.map((a) => String(a)).join(" "));
+  });
+  return { warns, logs };
+}
+
+// The challenge-engagement warn carries the fixture's random port, so pins
+// for the lines that follow it check the count, the engagement prefix, and
+// the exact second line.
+function assertSolveWarns(warns: string[], reason: string): void {
+  assert.equal(warns.length, 2);
+  assert.match(
+    warns[0] ?? "",
+    /^\[tpdb\] cloudflare challenge \(HTTP 403 html\) on https:\/\/api\.theporndb\.net; engaging flaresolverr \(/,
+  );
+  assert.equal(
+    warns[1] ?? "",
+    `[tpdb] flaresolverr fallback failed (${reason}); mode=direct`,
+  );
 }
 
 function challengeResponse(): Response {
@@ -700,6 +730,29 @@ test("a shared solve body is never served for another URL of the origin", async 
   } finally {
     restore();
     await flare.close();
+  }
+});
+
+// --- 12b. garbage-URL warning is once-only (VELV-357 killer) ---
+// Must run before the section-13 garbage test: the module's warning flag is
+// once-only state with no reset, so this test spends it deliberately.
+test("a garbage flaresolverr URL warns exactly once", async (t) => {
+  resetTpdbChallengeState();
+  const { warns } = captureConsole(t);
+  const restore = setEnv({});
+  try {
+    const { f } = hookHarness(() => jsonReplay({ ok: true }), noReplay);
+    process.env.VELVARR_TPDB_FLARESOLVER_URL = "not-a-url";
+    assert.equal((await tpdbChallengeFetch(f)).status, 200);
+    process.env.VELVARR_TPDB_FLARESOLVER_URL = "also-not-a-url";
+    assert.equal((await tpdbChallengeFetch(f)).status, 200);
+    delete process.env.VELVARR_TPDB_FLARESOLVER_URL;
+    assert.equal((await tpdbChallengeFetch(f)).status, 200);
+    assert.deepEqual(warns, [
+      "[tpdb] VELVARR_TPDB_FLARESOLVER_URL is not a valid URL; FlareSolverr handling is disabled",
+    ]);
+  } finally {
+    restore();
   }
 });
 

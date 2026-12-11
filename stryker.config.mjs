@@ -49,9 +49,11 @@ process.env.TMPDIR = process.env.TEMP = process.env.TMP = mutationTestParent;
 process.env.VELVARR_DATA_DIR = mutationTestParent;
 
 /**
- * Mutation testing over the pure decision logic: the src/lib modules plus the
- * pure parts of src/server (planBrowseSides/mergeStreams in browse.ts via
- * in-file disable markers, related.ts whole, judgment.ts and discovery.ts
+ * Mutation testing over the pure decision logic: the src/lib modules (the
+ * provider rate-limit and HTTP-date logic of src/server/http.ts moved to
+ * provider-gate.ts to sit under this glob) plus the pure parts of src/server
+ * (planBrowseSides/mergeStreams in browse.ts via in-file disable markers,
+ * related.ts whole, judgment.ts and discovery.ts whole, tpdb-flaresolverr.ts
  * whole — their effect glue is covered by the faked-fetch suites below or
  * carries in-file disable markers). Effect-heavy adapters stay out.
  * The tap runner runs each suite of the hand-picked list below in its own
@@ -66,6 +68,7 @@ process.env.VELVARR_DATA_DIR = mutationTestParent;
 const config = {
   packageManager: "npm",
   testRunner: "tap",
+
   // Per-test coverage with the tap runner means per test FILE: each suite in
   // tap.testFiles runs as the main module of its own node process, its
   // coverage lands in one pid-keyed stryker-output dump on process exit, and
@@ -107,6 +110,10 @@ const config = {
     "src/server/update.ts",
     "src/server/judgment.ts",
     "src/server/discovery.ts",
+    // tpdb-flaresolverr.ts whole: the solve/reuse/replay decisions (cache
+    // validity, single-flight join, the solver's 429) are the logic; its
+    // fetch calls are faked in tests/tpdb-flaresolverr.test.ts.
+    "src/server/tpdb-flaresolverr.ts",
     // admission.ts via in-file disable markers: only the per-account
     // rate-budget section is under mutation — the session-cache and
     // requireSession glue carries disable markers like the effect adapters.
@@ -217,7 +224,21 @@ const config = {
   // whole-string case fold keeps every pair's equality, so dedupe outcomes
   // cannot change), and credential-card.ts's pristine-state identity
   // return in dropDraftResult (the reset branch spreads the same values,
-  // so the branch choice is invisible in the resulting state).
+  // so the branch choice is invisible in the resulting state),
+  // and, from the VELV-357 coverage (2026-12-11): provider-gate.ts's
+  // validity-chain true-flips (an unknown month composes into the previous
+  // year and the hour/minute/second overflows roll the date, so the next
+  // conjunct rejects what the flipped one would accept), the parseRetryAfter
+  // boundary flips (0 falls through to Math.min(0, MAX_SAFE_INTEGER), a
+  // negative delay is refused by the delay > 0 gate) and the window-prune
+  // flips (an empty list stops on the undefined boundary either way), and
+  // tpdb-flaresolverr.ts's response-line flips (an empty response string
+  // fails JSON.parse and falls through to the same reconstruct), the
+  // cookies fallback (a seeded non-object cookie entry can never match
+  // cf_clearance, so find returns the same entry as with []), the cookie
+  // predicate's true-flip (a non-object entry has no name property, so the
+  // next conjunct rejects it anyway) and the last-resort guard (the
+  // JSON.parse try/catch also swallows the null dereference).
   thresholds: { high: 85, low: 75, break: 88.2 },
 };
 

@@ -87,6 +87,7 @@ function liveClearance(
 // Unread error paths release the socket like http.ts discardBody (VELV-217).
 async function discard(res: Response): Promise<void> {
   try {
+    // Stryker disable next-line OptionalChaining -- the surrounding catch swallows the null-body throw, so the optional chain changes nothing
     await res.body?.cancel();
   } catch {
     // ignore
@@ -176,6 +177,7 @@ async function doSolve(
   let env: Record<string, unknown> | null = null;
   try {
     const parsed: unknown = JSON.parse(await res.text());
+    // Stryker disable next-line ConditionalExpression,LogicalOperator -- a non-object envelope carries no status or solution, so every branch fails with the same "HTTP <status>" message
     if (typeof parsed === "object" && parsed !== null) {
       env = parsed as Record<string, unknown>;
     }
@@ -196,6 +198,7 @@ async function doSolve(
   if (Number(solution.status) === 429) {
     console.warn("[tpdb] flaresolverr reported HTTP 429 from TPDB; no replay");
     return {
+      // Stryker disable next-line BooleanLiteral -- the 429 branch checks property presence only, never the flag's value
       rateLimited: true,
       retryAfter: solverRetryAfter(solution.headers),
     };
@@ -298,7 +301,7 @@ export async function tpdbChallengeFetch(
     try {
       flareBase = new URL(rawUrl);
     } catch {
-      flareBase = null;
+      // not a URL: flareBase stays null and the hook stays disabled
     }
     if (flareBase === null && !warnedInvalidUrl) {
       warnedInvalidUrl = true;
@@ -327,6 +330,7 @@ export async function tpdbChallengeFetch(
   if (
     !isChallengeResponse(
       first.status,
+      // Stryker disable next-line StringLiteral -- a missing content-type header and the placeholder both fall through to the same body sniff
       first.headers.get("content-type") ?? "",
       text,
     )
@@ -381,6 +385,7 @@ export async function tpdbChallengeFetch(
   if (
     !isChallengeResponse(
       second.status,
+      // Stryker disable next-line StringLiteral -- a missing content-type header and the placeholder both fall through to the same body sniff
       second.headers.get("content-type") ?? "",
       secondText,
     )
