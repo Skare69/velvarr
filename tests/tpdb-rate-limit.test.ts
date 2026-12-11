@@ -490,3 +490,177 @@ test("a TPDB 429 that FlareSolverr reports is never replayed and pauses TPDB", a
   assert.equal(hits(sent, "api.theporndb.net"), 2);
   assert.equal(hits(sent, "flaresolverr.test"), 1);
 });
+
+// The remaining gate decisions from VELV-356: only a 429 response may arm
+// the Retry-After cooldown, the request deadline must abort a hung
+// dispatch, and the 429 rejection names TPDB. Regions 16-18 keep these
+// tests clear of the window entries and cooldowns that the tests above
+// leave behind.
+test("a non-429 TPDB status with Retry-After arms no cooldown", async (t) => {
+  regionClock(t, 16);
+  const sent = mockFetch(t, (url) =>
+    url.pathname === "/degraded" ? json(503, { "retry-after": "300" }) : json(),
+  );
+  // A 503 with Retry-After still surfaces as an upstream failure; the
+  // header belongs to TPDB's own retry advice, not to Velvarr's gate.
+  await assert.rejects(tpdbApi("test-api-key", "/degraded"), (error) => {
+    assert.ok(error instanceof AppError);
+    assert.equal(error.status, 502);
+    assert.equal(error.code, "upstream_unavailable");
+    assert.equal(error.upstreamStatus, 503);
+    return true;
+  });
+  // A 503 Retry-After never pauses TPDB: the next dispatch goes through.
+  await tpdbApi();
+  assert.equal(sent.length, 2);
+});
+
+test("the request deadline aborts a hung TPDB call", async (t) => {
+  regionClock(t, 17);
+  // No FlareSolverr hook, so the direct dispatch is the call the deadline
+  // aborts. Save and restore the ambient value as withFlareSolverr does.
+  const savedFlareUrl = process.env.VELVARR_TPDB_FLARESOLVER_URL;
+  delete process.env.VELVARR_TPDB_FLARESOLVER_URL;
+  t.after(() => {
+    if (savedFlareUrl === undefined)
+      delete process.env.VELVARR_TPDB_FLARESOLVER_URL;
+    else process.env.VELVARR_TPDB_FLARESOLVER_URL = savedFlareUrl;
+  });
+  // A fetch that never settles and rejects only when the caller's signal
+  // aborts, like undici does against a silent upstream.
+  t.mock.method(
+    globalThis,
+    "fetch",
+    (_input: string | URL | Request, init?: RequestInit) => {
+      const { promise, reject } = Promise.withResolvers<Response>();
+      init?.signal?.addEventListener("abort", () => {
+        const err = new Error("This operation was aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+      return promise;
+    },
+  );
+  // The deadline arms a real setTimeout, so this test runs against the
+  // platform clock; fake timers cannot separate the 50 ms abort from the
+  // watchdog that must stay armed when the deadline never fires. The race
+  // fails this test in 500 ms instead of hanging the suite.
+  const stillHung = Promise.withResolvers<"still-hung">();
+  setTimeout(() => stillHung.resolve("still-hung"), 500);
+  const outcome = await Promise.race([
+    requestJsonBytes(TPDB, "/hung", "test-api-key", {
+      service: "tpdb",
+      timeoutMs: 50,
+    }).then(
+      () => "served" as const,
+      (error) => error,
+    ),
+    stillHung.promise,
+  ]);
+  assert.ok(
+    outcome instanceof AppError,
+    `deadline did not abort the hung call: ${String(outcome)}`,
+  );
+  assert.equal((outcome as AppError).status, 504);
+  assert.equal((outcome as AppError).code, "upstream_timeout");
+});
+
+test("a TPDB 429 error names TPDB and the upstream status", async (t) => {
+  regionClock(t, 18);
+  const sent = mockFetch(t, (url) =>
+    url.pathname === "/429" ? json(429, { "retry-after": "10" }) : json(),
+  );
+  await assert.rejects(tpdbApi("test-api-key", "/429"), (error) => {
+    assert.ok(error instanceof AppError);
+    assert.equal(error.status, 503);
+    assert.equal(error.code, "upstream_rate_limited");
+    assert.equal(error.upstreamStatus, 429);
+    assert.equal(
+      error.message,
+      "TPDB is rate limiting Velvarr. Try again shortly.",
+    );
+    return true;
+  });
+  assert.equal(sent.length, 1);
+});
+
+// --- VELV-356 residue: the module-global gates' own refusal copy ---
+// The limiter-section tests drive budget copies; these drive the real
+// providerGates through requestJsonBytes, so the PROVIDER_BUDGETS literals
+// themselves are on the wire.
+
+test("the real TPDB short-window refusal names TPDB and its window", async (t) => {
+  const at = regionClock(t, 19);
+  const sent = mockFetch(t);
+  for (let i = 0; i < 20; i++) await tpdbApi();
+  at(5_000);
+  await assert.rejects(tpdbApi(), (error) => {
+    assert.ok(error instanceof AppError);
+    assert.equal(error.status, 503);
+    assert.equal(error.code, "upstream_rate_limited");
+    assert.equal(
+      error.message,
+      "TPDB allows 20 requests per 10 seconds. Velvarr paused new requests. Try again shortly.",
+    );
+    return true;
+  });
+  assert.equal(sent.length, 20);
+});
+
+test("the real TPDB minute-window refusal names the minute", async (t) => {
+  const at = regionClock(t, 20);
+  const sent = mockFetch(t);
+  for (const offset of [0, 10_000, 20_000]) {
+    at(offset);
+    for (let i = 0; i < 20; i++) await tpdbApi();
+  }
+  at(30_000);
+  await assert.rejects(tpdbApi(), (error) => {
+    assert.ok(error instanceof AppError);
+    assert.equal(
+      error.message,
+      "TPDB allows 60 requests per minute. Velvarr paused new requests. Try again shortly.",
+    );
+    return true;
+  });
+  assert.equal(sent.length, 60);
+});
+
+test("the real StashDB gate refusal names StashDB and the minute", async (t) => {
+  regionClock(t, 21);
+  const sent = mockFetch(t);
+  await Promise.all(Array.from({ length: 60 }, () => stash()));
+  await assert.rejects(stash(), (error) => {
+    assert.ok(error instanceof AppError);
+    assert.equal(
+      error.message,
+      "StashDB allows 60 requests per minute. Velvarr paused new requests. Try again shortly.",
+    );
+    return true;
+  });
+  assert.equal(sent.length, 60);
+});
+
+test("an invalid FlareSolverr URL warns the disabled notice exactly once", async (t) => {
+  regionClock(t, 22);
+  const saved = process.env.VELVARR_TPDB_FLARESOLVER_URL;
+  process.env.VELVARR_TPDB_FLARESOLVER_URL = "not-a-url";
+  resetTpdbChallengeState();
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  t.after(() => {
+    warn.mock.restore();
+    if (saved === undefined) delete process.env.VELVARR_TPDB_FLARESOLVER_URL;
+    else process.env.VELVARR_TPDB_FLARESOLVER_URL = saved;
+    resetTpdbChallengeState();
+  });
+  const sent = mockFetch(t);
+  await tpdbApi();
+  await tpdbApi();
+  assert.deepEqual(warns, [
+    "[tpdb] VELVARR_TPDB_FLARESOLVER_URL is not a valid URL; FlareSolverr handling is disabled",
+  ]);
+  assert.equal(sent.length, 2, "the hook stays disabled for both calls");
+});

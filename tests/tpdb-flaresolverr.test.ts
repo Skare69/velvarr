@@ -2203,3 +2203,1350 @@ test("a 503 challenge on the first leg engages the solver and the replay serves"
     await flare.close();
   }
 });
+
+// --- 18. solver error paths and passthroughs (VELV-356 mutation gap) ---
+//
+// Each test pins one guarded decision of the hook: a failing solve degrades
+// to the original challenge and names the reason on console.warn, a
+// non-challenge response passes through untouched, and the 503 retry paths
+// either solve again or serve the response they were given.
+
+// Asserts one captured warn names the reason; the hook emits several warns
+// per call, so scan them all.
+function assertWarned(warns: string[], needle: string): void {
+  assert.ok(
+    warns.some((message) => message.includes(needle)),
+    `expected a warning containing ${JSON.stringify(needle)}, got: ` +
+      JSON.stringify(warns),
+  );
+}
+
+// The solver's ok envelope as fetchImpl would answer it.
+function solverEnvelope(solution: Record<string, unknown>): Response {
+  return new Response(JSON.stringify(flareOk(solution)), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+// A 503 challenge page, as TPDB answers a replay whose clearance stopped
+// working.
+function challenged503(): Response {
+  return new Response(BLOCK_PAGE, {
+    status: 503,
+    headers: { "content-type": "text/html" },
+  });
+}
+
+test("an unreachable solver returns the original challenge and names the error", async (t) => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  try {
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      throw new Error("solver down");
+    };
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 403);
+    assert.equal(result.headers.get("content-type"), "text/html");
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, [], "no replay after a failed solve");
+    assert.equal(solverCalls, 1, "exactly one solver attempt");
+    assertWarned(
+      warns,
+      "flaresolverr fallback failed (solver down); mode=direct",
+    );
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("a non-Error solver rejection still names the reason", async (t) => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  try {
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      throw "boom";
+    };
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 403);
+    assert.equal(result.headers.get("content-type"), "text/html");
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, []);
+    assert.equal(solverCalls, 1);
+    assertWarned(warns, "flaresolverr fallback failed (boom); mode=direct");
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("a non-JSON solver envelope fails back with a named reason", async (t) => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  try {
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return new Response("<html>not json</html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    };
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 403);
+    assert.equal(result.headers.get("content-type"), "text/html");
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, []);
+    assert.equal(solverCalls, 1);
+    assertWarned(warns, "flaresolverr returned a non-JSON envelope");
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("a solve whose cookies are not an array fails back with a named reason", async (t) => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  try {
+    const solution = solvedSolution();
+    solution.cookies = "nope";
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return solverEnvelope(solution);
+    };
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 403);
+    assert.equal(result.headers.get("content-type"), "text/html");
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, []);
+    assert.equal(solverCalls, 1);
+    assertWarned(warns, "flaresolverr returned no cf_clearance cookie");
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("an empty cf_clearance value fails back and caches nothing", async (t) => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  try {
+    const solution = solvedSolution();
+    solution.cookies = [{ name: "cf_clearance", value: "" }];
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return solverEnvelope(solution);
+    };
+    const { f, directExtras, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const first = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(first.status, 403);
+    assert.equal(first.headers.get("content-type"), "text/html");
+    assert.equal(await first.text(), BLOCK_PAGE);
+    const second = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(second.status, 403);
+    assert.equal(await second.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, [], "no replay");
+    assert.equal(solverCalls, 2, "the failed solve is never negatively cached");
+    assert.deepEqual(
+      directExtras,
+      [undefined, undefined],
+      "the next call carries no cached clearance",
+    );
+    assertWarned(warns, "flaresolverr returned no cf_clearance cookie");
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("a solve without a userAgent property fails back and caches nothing", async (t) => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  try {
+    // The cookie is fine; only the userAgent property is missing entirely.
+    const solution: Record<string, unknown> = {
+      status: 200,
+      response: "<html>ignored</html>",
+      cookies: [{ name: "cf_clearance", value: "tok123" }],
+    };
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return solverEnvelope(solution);
+    };
+    const { f, directExtras, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const first = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(first.status, 403);
+    assert.equal(first.headers.get("content-type"), "text/html");
+    assert.equal(await first.text(), BLOCK_PAGE);
+    const second = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(second.status, 403);
+    assert.equal(await second.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, [], "no replay");
+    assert.equal(solverCalls, 2, "the failed solve is never negatively cached");
+    assert.deepEqual(
+      directExtras,
+      [undefined, undefined],
+      "the next call carries no cached clearance",
+    );
+    assertWarned(warns, "flaresolverr returned no userAgent");
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("a non-challenge 403 passes through without contacting the solver", async () => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const { fetchImpl, calls } = recordingFetch();
+    const denied = new Response('{"error":"denied"}', {
+      status: 403,
+      headers: { "content-type": "application/json" },
+    });
+    const { f, directExtras, replayExtras } = hookHarness(
+      () => denied,
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 403);
+    assert.equal(result.headers.get("content-type"), "application/json");
+    assert.deepEqual(await result.json(), { error: "denied" });
+    assert.deepEqual(
+      calls,
+      [],
+      "a non-challenge body never engages flaresolverr",
+    );
+    assert.deepEqual(replayExtras, []);
+    assert.deepEqual(directExtras, [undefined]);
+  } finally {
+    restore();
+  }
+});
+
+test("a 503 on the reused-clearance retry triggers one fresh solve", async () => {
+  resetTpdbChallengeState();
+  let solverCalls = 0;
+  const fetchImpl: typeof fetch = async () => {
+    solverCalls += 1;
+    // Non-JSON solve body: the last-resort path can never mask the outcome.
+    const solution = solvedSolution();
+    solution.cookies = [{ name: "cf_clearance", value: `tok${solverCalls}` }];
+    solution.response = `<html>solve ${solverCalls}</html>`;
+    return solverEnvelope(solution);
+  };
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    // Caller 1 solves and serves, caching tok1.
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 1 }),
+      `${TARGET}/a`,
+    );
+    let p1!: Promise<Response>;
+    let secondCallerReplays = 0;
+    const f2 = hookHarness(
+      async () => {
+        // Caller 2's direct lands only after caller 1 is fully served, so
+        // the fresh clearance is already cached and handed over as a reuse.
+        await p1;
+        return challengeResponse();
+      },
+      () => {
+        secondCallerReplays += 1;
+        if (secondCallerReplays === 1) {
+          return challenged503(); // the reused clearance's replay fails
+        }
+        return jsonReplay({ caller: 2 });
+      },
+      `${TARGET}/b`,
+    );
+    p1 = tpdbChallengeFetch(f1.f, { fetchImpl });
+    const p2 = tpdbChallengeFetch(f2.f, { fetchImpl });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.deepEqual(await r1.json(), { caller: 1 });
+    assert.equal(r2.status, 200);
+    assert.deepEqual(await r2.json(), { caller: 2 });
+    assert.equal(
+      solverCalls,
+      2,
+      "the failed reuse is replaced by exactly one fresh solve",
+    );
+    assert.deepEqual(f2.directExtras, [undefined]);
+    assert.deepEqual(f2.replayExtras, [
+      { cookie: "cf_clearance=tok1", "user-agent": WIRED_UA },
+      { cookie: "cf_clearance=tok2", "user-agent": WIRED_UA },
+    ]);
+  } finally {
+    restore();
+  }
+});
+
+test("a failed second solve returns the original challenge", async (t) => {
+  resetTpdbChallengeState();
+  let solverCalls = 0;
+  const fetchImpl: typeof fetch = async () => {
+    solverCalls += 1;
+    if (solverCalls === 1) {
+      const solution = solvedSolution();
+      solution.cookies = [{ name: "cf_clearance", value: "tok1" }];
+      solution.response = "<html>solve 1</html>";
+      return solverEnvelope(solution);
+    }
+    return new Response(
+      JSON.stringify({ status: "error", message: "solver died" }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  try {
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 1 }),
+      `${TARGET}/a`,
+    );
+    let p1!: Promise<Response>;
+    let secondCallerReplays = 0;
+    const f2 = hookHarness(
+      async () => {
+        await p1;
+        return challengeResponse();
+      },
+      () => {
+        secondCallerReplays += 1;
+        if (secondCallerReplays === 1) {
+          return challenged503(); // the reused clearance's replay fails
+        }
+        throw new Error("the failed second solve must not replay again");
+      },
+      `${TARGET}/b`,
+    );
+    p1 = tpdbChallengeFetch(f1.f, { fetchImpl });
+    const p2 = tpdbChallengeFetch(f2.f, { fetchImpl });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.deepEqual(await r1.json(), { caller: 1 });
+    assert.equal(r2.status, 403);
+    assert.equal(await r2.text(), BLOCK_PAGE);
+    assert.equal(r2.headers.get("content-type"), "text/html");
+    assert.equal(solverCalls, 2, "one reuse attempt, then the failed solve");
+    assert.equal(
+      f2.replayExtras.length,
+      1,
+      "only the reused clearance was tried",
+    );
+    assertWarned(
+      warns,
+      "flaresolverr fallback failed (solver died); mode=direct",
+    );
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("a 503 JSON replay passes through with its own body", async () => {
+  resetTpdbChallengeState();
+  let solverCalls = 0;
+  const fetchImpl: typeof fetch = async () => {
+    solverCalls += 1;
+    const solution = solvedSolution();
+    // JSON solve body: if the replay's 503 were misrouted into the
+    // last-resort path, this body would be served instead and the
+    // assertions below would see 200 and { solver: "body" }.
+    solution.response = '{"solver":"body"}';
+    return solverEnvelope(solution);
+  };
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const busy = new Response(JSON.stringify({ tooBusy: true }), {
+      status: 503,
+      headers: { "content-type": "application/json" },
+    });
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      () => busy,
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 503);
+    assert.equal(result.headers.get("content-type"), "application/json");
+    assert.deepEqual(await result.json(), { tooBusy: true });
+    assert.equal(solverCalls, 1);
+    assert.equal(replayExtras.length, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("a 503 HTML replay with a JSON solve body serves the solver body", async () => {
+  resetTpdbChallengeState();
+  let solverCalls = 0;
+  const fetchImpl: typeof fetch = async () => {
+    solverCalls += 1;
+    const solution = solvedSolution();
+    solution.response = '{"page":"x"}';
+    return solverEnvelope(solution);
+  };
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      () => challenged503(), // the replay stays challenged
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get("content-type"), "application/json");
+    assert.deepEqual(await result.json(), { page: "x" });
+    assert.equal(solverCalls, 1);
+    assert.equal(replayExtras.length, 1);
+  } finally {
+    restore();
+  }
+});
+
+// --- 19. remaining VELV-356 mutant kills ---
+//
+// These pins close the survivors the baseline run could not see: reason
+// sanitization, the solver Retry-After matrix, junk cookie entries, the
+// last-resort body rules, env hygiene, TTL boundaries, a mid-flight state
+// reset, serving logs and classifier anchors.
+
+test("sanitizeReason turns each control character into one space and trims", async (t) => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  try {
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      throw new Error(" \u0007bad\u0001chars\n ");
+    };
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 403);
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, []);
+    assert.equal(solverCalls, 1);
+    assert.equal(
+      warns.length,
+      2,
+      "the engagement warn and the fallback warn, nothing else",
+    );
+    assert.ok(
+      warns.includes(
+        "[tpdb] flaresolverr fallback failed (bad chars); mode=direct",
+      ),
+      `expected the sanitized reason, got ${JSON.stringify(warns)}`,
+    );
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("a solver 429 arms Retry-After only from a string header value", async (t) => {
+  resetTpdbChallengeState();
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const cases: { headers: unknown; expected: string | null }[] = [
+      { headers: { "content-type": "text/html" }, expected: null },
+      { headers: { "retry-after": 123 }, expected: null },
+      { headers: null, expected: null },
+      { headers: { "retry-after": "120", x: "1" }, expected: "120" },
+    ];
+    let current: Record<string, unknown> = {};
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return solverEnvelope(current);
+    };
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    for (const { headers, expected } of cases) {
+      resetTpdbChallengeState();
+      current = { ...solvedSolution(), status: 429, response: "", headers };
+      const result = await tpdbChallengeFetch(f, { fetchImpl });
+      assert.equal(result.status, 429);
+      assert.equal(await result.text(), "");
+      assert.equal(
+        result.headers.get("retry-after"),
+        expected,
+        `headers ${JSON.stringify(headers)}`,
+      );
+    }
+    assert.deepEqual(replayExtras, [], "a 429 never replays");
+    assert.equal(solverCalls, 4, "a 429 is never cached");
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("junk cookie entries before the real cf_clearance do not break the solve", async () => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const solution = solvedSolution();
+    solution.cookies = [
+      null,
+      "junk",
+      { name: "cf_clearance", value: "tok123" },
+    ];
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return solverEnvelope(solution);
+    };
+    const replayResponse = jsonReplay({ served: true });
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      () => replayResponse,
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(
+      result,
+      replayResponse,
+      "the solve succeeds and the replay serves",
+    );
+    assert.deepEqual(replayExtras, [
+      { cookie: "cf_clearance=tok123", "user-agent": WIRED_UA },
+    ]);
+    assert.equal(solverCalls, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("a cf_clearance entry without a value fails back with a named reason", async (t) => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  try {
+    const solution = solvedSolution();
+    solution.cookies = [{ name: "cf_clearance", value: null }];
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return solverEnvelope(solution);
+    };
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 403);
+    assert.equal(result.headers.get("content-type"), "text/html");
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, []);
+    assert.equal(solverCalls, 1);
+    assertWarned(warns, "flaresolverr returned no cf_clearance cookie");
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("a non-string solver response is never served as a last resort", async () => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const solution = solvedSolution();
+    solution.response = 42;
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return solverEnvelope(solution);
+    };
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      () => challengeResponse(), // the replay stays challenged
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 403);
+    assert.equal(result.headers.get("content-type"), "text/html");
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.equal(replayExtras.length, 1);
+    assert.equal(solverCalls, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("a solver status of 503 is served with its JSON body as a last resort", async () => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const solution = solvedSolution();
+    solution.status = 503;
+    solution.response = '{"ok":1}';
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return solverEnvelope(solution);
+    };
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      () => challengeResponse(), // the replay stays challenged
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 503);
+    assert.equal(result.headers.get("content-type"), "application/json");
+    assert.deepEqual(await result.json(), { ok: 1 });
+    assert.equal(replayExtras.length, 1);
+    assert.equal(solverCalls, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("an unset env URL passes a challenge through untouched and silent", async (t) => {
+  resetTpdbChallengeState();
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: undefined });
+  try {
+    const { fetchImpl, calls } = recordingFetch();
+    const direct = challengeResponse();
+    const { f, directExtras } = hookHarness(() => direct, noReplay);
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result, direct, "the challenge object itself comes back");
+    assert.deepEqual(directExtras, [undefined]);
+    assert.deepEqual(calls, [], "no solver contact");
+    assert.deepEqual(warns, [], "the disabled path warns nothing");
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("a provided envUrl wins over the ambient env", async (t) => {
+  resetTpdbChallengeState();
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const { fetchImpl, calls } = recordingFetch();
+    const direct = challengeResponse();
+    const { f, directExtras } = hookHarness(() => direct, noReplay);
+    const result = await tpdbChallengeFetch(f, {
+      fetchImpl,
+      envUrl: () => undefined,
+    });
+    assert.equal(result, direct, "the hook stays disabled for this caller");
+    assert.deepEqual(directExtras, [undefined]);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(warns, [], "the ambient env must be ignored entirely");
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("a garbage env URL warns once per process and never engages the solver", async (t) => {
+  resetTpdbChallengeState();
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: "not-a-url" });
+  try {
+    const { fetchImpl, calls } = recordingFetch();
+    const direct = jsonReplay({ passthrough: true });
+    const { f, directExtras } = hookHarness(() => direct, noReplay);
+    const before = warns.length;
+    const first = await tpdbChallengeFetch(f, { fetchImpl });
+    const afterFirst = warns.length;
+    const second = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(first, direct, "the direct response object comes back as-is");
+    assert.equal(second, direct);
+    assert.deepEqual(directExtras, [undefined, undefined]);
+    assert.deepEqual(calls, [], "no solver contact on a garbage URL");
+    assert.equal(
+      warns.length - afterFirst,
+      0,
+      "the second garbage call adds no new warn",
+    );
+    assert.ok(
+      afterFirst - before <= 1,
+      "the invalid-URL warn fires at most once per process",
+    );
+    for (const message of warns.slice(before)) {
+      assert.equal(
+        message,
+        "[tpdb] VELVARR_TPDB_FLARESOLVER_URL is not a valid URL; FlareSolverr handling is disabled",
+      );
+    }
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("the default TTL rides direct calls immediately and past 100 s", async (t) => {
+  resetTpdbChallengeState();
+  const logs: string[] = [];
+  const log = t.mock.method(console, "log", (...args: unknown[]) => {
+    logs.push(args.map(String).join(" "));
+  });
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return solverEnvelope(solvedSolution());
+    };
+    let directCall = 0;
+    const { f, directExtras, replayExtras } = hookHarness(
+      () => {
+        directCall += 1;
+        if (directCall === 1) {
+          return challengeResponse();
+        }
+        return jsonReplay({ cached: true });
+      },
+      () => jsonReplay({ solved: true }),
+    );
+    const first = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(first.status, 200);
+    const second = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(second.status, 200);
+    const later = await tpdbChallengeFetch(f, {
+      fetchImpl,
+      now: () => Date.now() + 100_000,
+    });
+    assert.equal(later.status, 200);
+    assert.equal(solverCalls, 1, "all three rides use the one solve");
+    assert.deepEqual(directExtras, [
+      undefined,
+      { cookie: "cf_clearance=tok123", "user-agent": WIRED_UA },
+      { cookie: "cf_clearance=tok123", "user-agent": WIRED_UA },
+    ]);
+    assert.equal(replayExtras.length, 1);
+  } finally {
+    restore();
+    log.mock.restore();
+  }
+});
+
+test("a zero ttlMs clearance is already expired for the next caller", async () => {
+  resetTpdbChallengeState();
+  let solverCalls = 0;
+  const fetchImpl: typeof fetch = async () => {
+    solverCalls += 1;
+    const solution = solvedSolution();
+    solution.cookies = [{ name: "cf_clearance", value: `tok${solverCalls}` }];
+    return solverEnvelope(solution);
+  };
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    let p1!: Promise<Response>;
+    let replayCount = 0;
+    const { f, directExtras, replayExtras } = hookHarness(
+      async () => {
+        // Caller 1 starts the solve; caller 2 lands only after it is served.
+        if (p1 !== undefined) await p1;
+        return challengeResponse();
+      },
+      () => {
+        replayCount += 1;
+        return jsonReplay({ caller: replayCount });
+      },
+    );
+    p1 = tpdbChallengeFetch(f, { fetchImpl, now: () => 1_000, ttlMs: 0 });
+    const p2 = tpdbChallengeFetch(f, { fetchImpl, now: () => 1_000, ttlMs: 0 });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.deepEqual(await r1.json(), { caller: 1 });
+    assert.equal(r2.status, 200);
+    assert.deepEqual(await r2.json(), { caller: 2 });
+    assert.equal(
+      solverCalls,
+      2,
+      "an expired clearance is never reused at its expiry instant",
+    );
+    assert.deepEqual(directExtras, [undefined, undefined]);
+    assert.deepEqual(replayExtras, [
+      { cookie: "cf_clearance=tok1", "user-agent": WIRED_UA },
+      { cookie: "cf_clearance=tok2", "user-agent": WIRED_UA },
+    ]);
+  } finally {
+    restore();
+  }
+});
+
+test("a mid-flight resetTpdbChallengeState splits the in-flight solve", async () => {
+  resetTpdbChallengeState();
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+  const { promise: solveEntered, resolve: signalEntered } =
+    Promise.withResolvers<void>();
+  let solverCalls = 0;
+  const fetchImpl: typeof fetch = async () => {
+    solverCalls += 1;
+    const n = solverCalls;
+    if (n === 1) {
+      // Call 1 is now inside its solve; hold it until the test releases it.
+      signalEntered();
+      await gate;
+    }
+    const solution = solvedSolution();
+    solution.cookies = [{ name: "cf_clearance", value: `tok${n}` }];
+    solution.response = `<html>solve ${n}</html>`;
+    return solverEnvelope(solution);
+  };
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 1 }),
+    );
+    const f2 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 2 }),
+    );
+    const p1 = tpdbChallengeFetch(f1.f, { fetchImpl });
+    // Wait until call 1 is inside its registered in-flight solve.
+    await solveEntered;
+    resetTpdbChallengeState();
+    const p2 = tpdbChallengeFetch(f2.f, { fetchImpl });
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.deepEqual(await r1.json(), { caller: 1 });
+    assert.equal(r2.status, 200);
+    assert.deepEqual(await r2.json(), { caller: 2 });
+    assert.equal(
+      solverCalls,
+      2,
+      "the reset must detach the pre-reset in-flight solve",
+    );
+    assert.deepEqual(f1.replayExtras, [
+      { cookie: "cf_clearance=tok1", "user-agent": WIRED_UA },
+    ]);
+    assert.deepEqual(f2.replayExtras, [
+      { cookie: "cf_clearance=tok2", "user-agent": WIRED_UA },
+    ]);
+  } finally {
+    restore();
+  }
+});
+
+test("serving logs name the replay and cached-direct paths", async (t) => {
+  resetTpdbChallengeState();
+  const logs: string[] = [];
+  const log = t.mock.method(console, "log", (...args: unknown[]) => {
+    logs.push(args.map(String).join(" "));
+  });
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return solverEnvelope(solvedSolution());
+    };
+    let directCall = 0;
+    const { f, replayExtras } = hookHarness(
+      () => {
+        directCall += 1;
+        if (directCall === 1) {
+          return challengeResponse();
+        }
+        return jsonReplay({ cached: true });
+      },
+      () => jsonReplay({ solved: true }),
+    );
+    const first = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(first.status, 200);
+    assert.ok(
+      logs.some((message) =>
+        message.includes(
+          "served https://api.theporndb.net via flaresolverr replay",
+        ),
+      ),
+      `expected the replay log, got ${JSON.stringify(logs)}`,
+    );
+    assert.deepEqual(
+      logs.filter((message) => message.includes("via direct (cached")),
+      [],
+      "the first solve must not log a cached ride",
+    );
+    const second = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(second.status, 200);
+    assert.ok(
+      logs.some((message) =>
+        message.includes(
+          "served https://api.theporndb.net via direct (cached cf_clearance)",
+        ),
+      ),
+      `expected the cached-ride log, got ${JSON.stringify(logs)}`,
+    );
+    assert.ok(
+      warns.some((message) =>
+        message.includes("cloudflare challenge (HTTP 403 html)"),
+      ),
+      `expected the engagement warn, got ${JSON.stringify(warns)}`,
+    );
+    assert.equal(replayExtras.length, 1);
+    assert.equal(solverCalls, 1);
+  } finally {
+    restore();
+    log.mock.restore();
+    warn.mock.restore();
+  }
+});
+
+test("the last-resort solver body logs its own serving path", async (t) => {
+  resetTpdbChallengeState();
+  const logs: string[] = [];
+  const log = t.mock.method(console, "log", (...args: unknown[]) => {
+    logs.push(args.map(String).join(" "));
+  });
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      const solution = solvedSolution();
+      solution.response = '{"page":"x"}';
+      return solverEnvelope(solution);
+    };
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      () => challengeResponse(), // the replay stays challenged
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 200);
+    assert.deepEqual(await result.json(), { page: "x" });
+    assert.ok(
+      logs.some((message) =>
+        message.includes("via flaresolverr body (replay challenged)"),
+      ),
+      `expected the last-resort log, got ${JSON.stringify(logs)}`,
+    );
+    assert.equal(replayExtras.length, 1);
+    assert.equal(solverCalls, 1);
+  } finally {
+    restore();
+    log.mock.restore();
+  }
+});
+
+test("classifier edges: vendor JSON types and doctype anchors", () => {
+  assert.equal(
+    isChallengeResponse(403, "application/vnd.api+json", BLOCK_PAGE),
+    false,
+  );
+  assert.equal(isChallengeResponse(503, "", "junk <!doctype html>"), false);
+  assert.equal(isChallengeResponse(503, "", "<!doctype  html>"), true);
+});
+
+test("a JSON null solver body fails back with the HTTP-status reason", async (t) => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  try {
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return new Response("null", {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 403);
+    assert.equal(result.headers.get("content-type"), "text/html");
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, []);
+    assert.equal(solverCalls, 1);
+    assertWarned(warns, "flaresolverr fallback failed (HTTP 200); mode=direct");
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("the solve POST carries its JSON content type on the wire", async () => {
+  resetTpdbChallengeState();
+  const flare = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk(solvedSolution()));
+  });
+  const restore = setEnv({ VELVARR_TPDB_FLARESOLVER_URL: flare.origin });
+  try {
+    const { f } = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ ok: true }),
+    );
+    const result = await tpdbChallengeFetch(f);
+    assert.equal(result.status, 200);
+    assertSolveRequest(flare.log, TARGET);
+    const solveCall = flare.log[0];
+    assert.ok(solveCall !== undefined);
+    assert.equal(solveCall.headers["content-type"], "application/json");
+  } finally {
+    restore();
+    await flare.close();
+  }
+});
+
+test("a JSON content type with an HTML body passes through untouched", async () => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const { fetchImpl, calls } = recordingFetch();
+    const denied = new Response(BLOCK_PAGE, {
+      status: 403,
+      headers: { "content-type": "application/json" },
+    });
+    const { f, directExtras, replayExtras } = hookHarness(
+      () => denied,
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 403);
+    assert.equal(result.headers.get("content-type"), "application/json");
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.deepEqual(calls, [], "a JSON content type never engages the solver");
+    assert.deepEqual(replayExtras, []);
+    assert.deepEqual(directExtras, [undefined]);
+  } finally {
+    restore();
+  }
+});
+
+test("a JSON content type on the replay passes through before the last resort", async () => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      const solution = solvedSolution();
+      // JSON solve body: a misrouted replay would serve this instead.
+      solution.response = '{"solver":true}';
+      return solverEnvelope(solution);
+    };
+    const busy = new Response(BLOCK_PAGE, {
+      status: 503,
+      headers: { "content-type": "application/json" },
+    });
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      () => busy,
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 503);
+    assert.equal(result.headers.get("content-type"), "application/json");
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.equal(solverCalls, 1);
+    assert.equal(replayExtras.length, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("a successful reuse logs the cached-direct serving path", async (t) => {
+  resetTpdbChallengeState();
+  const logs: string[] = [];
+  const log = t.mock.method(console, "log", (...args: unknown[]) => {
+    logs.push(args.map(String).join(" "));
+  });
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return solverEnvelope(solvedSolution());
+    };
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 1 }),
+    );
+    let p1!: Promise<Response>;
+    const f2 = hookHarness(
+      async () => {
+        await p1;
+        return challengeResponse();
+      },
+      () => jsonReplay({ caller: 2 }),
+    );
+    p1 = tpdbChallengeFetch(f1.f, { fetchImpl });
+    const p2 = tpdbChallengeFetch(f2.f, { fetchImpl });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.deepEqual(await r1.json(), { caller: 1 });
+    assert.equal(r2.status, 200);
+    assert.deepEqual(await r2.json(), { caller: 2 });
+    assert.ok(
+      logs.some((message) =>
+        message.includes(
+          "served https://api.theporndb.net via direct (cached cf_clearance)",
+        ),
+      ),
+      `expected the reuse log, got ${JSON.stringify(logs)}`,
+    );
+    assert.equal(
+      solverCalls,
+      1,
+      "the second caller reused the fresh clearance",
+    );
+    assert.deepEqual(f2.replayExtras, [
+      { cookie: "cf_clearance=tok123", "user-agent": WIRED_UA },
+    ]);
+  } finally {
+    restore();
+    log.mock.restore();
+  }
+});
+
+test("a rate-limited second solve returns the solver's 429", async (t) => {
+  resetTpdbChallengeState();
+  let solverCalls = 0;
+  const fetchImpl: typeof fetch = async () => {
+    solverCalls += 1;
+    if (solverCalls === 2) {
+      return solverEnvelope({
+        status: 429,
+        response: "",
+        headers: { "retry-after": "90" },
+      });
+    }
+    const solution = solvedSolution();
+    solution.cookies = [{ name: "cf_clearance", value: `tok${solverCalls}` }];
+    solution.response = `<html>solve ${solverCalls}</html>`;
+    return solverEnvelope(solution);
+  };
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  try {
+    const f1 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 1 }),
+    );
+    let p1!: Promise<Response>;
+    let secondCallerReplays = 0;
+    const f2 = hookHarness(
+      async () => {
+        await p1;
+        return challengeResponse();
+      },
+      () => {
+        secondCallerReplays += 1;
+        if (secondCallerReplays === 1) {
+          return challenged503(); // the reused clearance's replay fails
+        }
+        throw new Error("a rate-limited second solve must not replay again");
+      },
+    );
+    p1 = tpdbChallengeFetch(f1.f, { fetchImpl });
+    const p2 = tpdbChallengeFetch(f2.f, { fetchImpl });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.deepEqual(await r1.json(), { caller: 1 });
+    assert.equal(r2.status, 429);
+    assert.equal(r2.headers.get("retry-after"), "90");
+    assert.equal(await r2.text(), "");
+    assert.equal(solverCalls, 2);
+    assert.equal(f2.replayExtras.length, 1, "no replay after the 429");
+    assertWarned(warns, "flaresolverr reported HTTP 429 from TPDB; no replay");
+    // A 429 is never cached: a third call contacts the solver again.
+    const f3 = hookHarness(
+      () => challengeResponse(),
+      () => jsonReplay({ caller: 3 }),
+    );
+    const r3 = await tpdbChallengeFetch(f3.f, { fetchImpl });
+    assert.equal(r3.status, 200);
+    assert.deepEqual(await r3.json(), { caller: 3 });
+    assert.equal(solverCalls, 3, "the 429 left nothing cached");
+    // The 429 clears nothing: the still-live tok1 clearance rides the third
+    // direct attempt, and only its renewed challenge triggers solve 3.
+    assert.deepEqual(f3.directExtras, [
+      { cookie: "cf_clearance=tok1", "user-agent": WIRED_UA },
+    ]);
+    assert.deepEqual(f3.replayExtras, [
+      { cookie: "cf_clearance=tok3", "user-agent": WIRED_UA },
+    ]);
+  } finally {
+    restore();
+    warn.mock.restore();
+  }
+});
+
+test("an empty solver error message degrades with the HTTP status", async (t) => {
+  resetTpdbChallengeState();
+  const restore2 = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  const warns: string[] = [];
+  const warn = t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map(String).join(" "));
+  });
+  try {
+    const { f, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f, {
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ status: "error", message: "" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    assert.equal(result.status, 403);
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.deepEqual(replayExtras, []);
+    assertWarned(warns, "flaresolverr fallback failed (HTTP 200); mode=direct");
+  } finally {
+    restore2();
+    warn.mock.restore();
+  }
+});

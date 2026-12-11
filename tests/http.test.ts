@@ -994,3 +994,111 @@ test("refusal messages name the remaining wait and the spent budget", () => {
     return true;
   });
 });
+
+// Mutation testing (VELV-356) found these guards unasserted: the date-form
+// anchors, the field-validity conjunction, and the refusal message text.
+// Existing refusal tests check status and code, which cannot see messages.
+test("parseHttpDate rejects dates with surrounding junk", () => {
+  // IMF-fixdate anchors: text around the date must not parse.
+  assert.ok(
+    Number.isNaN(parseHttpDate("Fri, 15 Jan 2027 08:00:30 GMT trailing", WALL)),
+  );
+  assert.ok(
+    Number.isNaN(parseHttpDate(" Fri, 15 Jan 2027 08:00:30 GMT", WALL)),
+  );
+  // RFC 850 anchors, weekday spelled in full.
+  assert.ok(
+    Number.isNaN(
+      parseHttpDate("Friday, 15-Jan-27 08:00:30 GMT trailing", WALL),
+    ),
+  );
+  assert.ok(
+    Number.isNaN(parseHttpDate(" Friday, 15-Jan-27 08:00:30 GMT", WALL)),
+  );
+  // asctime anchor.
+  assert.ok(
+    Number.isNaN(parseHttpDate("Fri Jan 15 08:00:30 2027 trailing", WALL)),
+  );
+});
+
+// A rolled date can still render a self-consistent day and time, so each
+// validity conjunct must fail on its own field. Both texts below agree on
+// day, time, and weekday, so only the wrong field can reject them.
+test("parseHttpDate rejects a valid-shaped date whose fields rolled", () => {
+  // "Foo" gives monthIndex -1, and Date.UTC(2027, -1, 15) rolls back to
+  // 2026-12-15. new Date(Date.UTC(2026, 11, 15)).getUTCDay() is 2 (Tuesday,
+  // Tue = 2), so day, time, and weekday all check out and only the month
+  // and year conjuncts can reject this text.
+  assert.ok(Number.isNaN(parseHttpDate("Tue, 15 Foo 2027 00:00:00 GMT", WALL)));
+  // new Date(Date.UTC(2027, 1, 15)).getUTCDay() is 1 (Monday, Mon = 1): a
+  // valid date except that "Sun" names the wrong weekday, so only the
+  // weekday conjunct can reject this text.
+  assert.ok(Number.isNaN(parseHttpDate("Sun, 15 Feb 2027 00:00:00 GMT", WALL)));
+});
+
+// assert.throws validator: the refusal is an AppError whose operator-facing
+// message is exactly this text.
+function refusesWith(message: string) {
+  return (error: unknown): boolean => {
+    assert.ok(error instanceof AppError);
+    assert.equal(error.message, message);
+    return true;
+  };
+}
+
+// The refusal messages name the provider, the window, and the remaining
+// wait. Pin them exactly, so none of these can drift.
+test("budget refusals name the provider, window, and remaining wait", () => {
+  // 20 takes spend the TPDB short window, and the next take names it.
+  const { clock, take, retryAfter } = limiter(TPDB_BUDGET);
+  takeN(take, 20);
+  clock.now = 5_000;
+  assert.throws(
+    take,
+    refusesWith(
+      "TPDB allows 20 requests per 10 seconds. Velvarr paused new requests. Try again shortly.",
+    ),
+  );
+  // A 30-second Retry-After armed at 5_000 pauses until 35_000. At 7_000 the
+  // message names the remaining wait, ceil(28_000 / 1_000) = 28 seconds.
+  retryAfter("30");
+  clock.now = 7_000;
+  assert.throws(
+    take,
+    refusesWith(
+      "TPDB asked Velvarr to wait 28 more seconds. Velvarr paused new requests.",
+    ),
+  );
+  // The TPDB minute window names its own label. Empty the short window with
+  // 10-second gaps so 60 takes fit inside one minute on a fresh limiter.
+  const { clock: minuteClock, take: minuteTake } = limiter(TPDB_BUDGET);
+  for (const at of [0, 10_000, 20_000]) {
+    minuteClock.now = at;
+    takeN(minuteTake, 20);
+  }
+  minuteClock.now = 25_000;
+  assert.throws(
+    minuteTake,
+    refusesWith(
+      "TPDB allows 60 requests per minute. Velvarr paused new requests. Try again shortly.",
+    ),
+  );
+  // StashDB has one window: 30 takes at 0 and 30 more at 10_000 spend it.
+  const { clock: stashClock, take: stashTake } = limiter(STASHDB_BUDGET);
+  takeN(stashTake, 30);
+  stashClock.now = 10_000;
+  takeN(stashTake, 30);
+  assert.throws(
+    stashTake,
+    refusesWith(
+      "StashDB allows 60 requests per minute. Velvarr paused new requests. Try again shortly.",
+    ),
+  );
+});
+
+test("parseHttpDate rejects Feb 31 even when the rolled weekday matches", () => {
+  // Feb 31 2027 rolls to Wednesday Mar 3 2027: the weekday check passes and
+  // only the month and day comparisons reject the impossible date.
+  assert.ok(Number.isNaN(parseHttpDate("Wed, 31 Feb 2027 00:00:00 GMT", WALL)));
+  assert.equal(parseRetryAfter("Wed, 31 Feb 2027 00:00:00 GMT", WALL), 0);
+});
