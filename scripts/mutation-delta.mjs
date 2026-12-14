@@ -183,7 +183,10 @@ export default deltaConfig;
     TMP: mutationTempBase,
   };
   delete childEnv.VELVARR_DATA_DIR;
-  const run = spawnSync("stryker", ["run", deltaConfigPath], {
+  // --force re-tests every mutant and refreshes the incremental cache:
+  // the differ cannot see fixture, config, dependency or Stryker-version
+  // changes, so a release review never reuses a cached verdict.
+  const run = spawnSync("stryker", ["run", deltaConfigPath, "--force"], {
     env: childEnv,
     stdio: "inherit",
     shell: process.platform === "win32",

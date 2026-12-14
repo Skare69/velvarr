@@ -130,10 +130,20 @@ const config = {
   // Stryker gains a TS7-compatible preprocessor.
   tsconfigFile: "tsconfig.sandbox-unused.json",
   tempDirName: join(mutationRunParent, "sandbox"),
-  // No `incremental` here: a stale cache once replayed statuses from an
-  // older run (one replay reported decisions.ts at 0% that the current
-  // suites kill completely), and a full run keeps scores comparable across
-  // runner changes. Measured on this commit (2026-11-04, Linux worker,
+  // `incremental` reuses the per-mutant verdicts of the last run from
+  // reports/stryker-incremental.json (gitignored, never committed). It
+  // was kept off under the old full-list command runner: a stale cache
+  // once replayed statuses from an older run (one replay reported
+  // decisions.ts at 0% that the current suites kill completely). With the
+  // tap runner's perTest coverage the cache also tracks changed test
+  // suites, not only changed sources, so a changed suite no longer
+  // replays stale verdicts. The differ cannot see fixture, config,
+  // dependency or Stryker-version changes, so the delta gate
+  // (scripts/mutation-delta.mjs) runs Stryker with --force: a release
+  // review never reuses a cached verdict.
+  incremental: true,
+  incrementalFile: "reports/stryker-incremental.json",
+  // Measured on this commit (2026-11-04, Linux worker,
   // concurrency 8): the old full-list command 142.8 min wall, static
   // per-file import-closure selection 49.6 min, the tap runner 15.9 min for
   // the same 3417 mutants (2177 tested; 1962 killed + 5 timeout detected,

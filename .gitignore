@@ -25,6 +25,7 @@ next-env.d.ts
 *.tsbuildinfo
 report.xml
 stryker.log
+/reports/stryker-incremental*.json
 
 # Browser test output.
 /test-results/

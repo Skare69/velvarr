@@ -287,7 +287,7 @@ function runDeltaSecurity(
     if (symlink === "true") fs.symlinkSync(join(base, "sentinel"), legacyPath);
     process.umask(0);
     os.tmpdir = () => base;
-    const observation = { legacyPath, peer, owned: [], called: false };
+    const observation = { legacyPath, peer, owned: [], called: false, args: [] };
     const save = () => writeFileSync(metadata, JSON.stringify(observation));
     save();
     fs.mkdtempSync = (prefix, ...args) => {
@@ -313,6 +313,7 @@ function runDeltaSecurity(
       }
       if (command !== "stryker") throw new Error("Unexpected fixture command: " + command);
       observation.called = true;
+      observation.args = args;
       observation.config = args[1];
       observation.directoryMode = fs.statSync(dirname(args[1])).mode & 0o777;
       observation.fileMode = fs.statSync(args[1]).mode & 0o777;
@@ -353,6 +354,7 @@ function runDeltaSecurity(
     peer: string;
     owned: string[];
     called: boolean;
+    args?: string[];
     config?: string;
     directoryMode?: number;
     fileMode?: number;
@@ -389,6 +391,24 @@ for (const status of [0, 17]) {
     assert.equal(readFileSync(inheritedFile, "utf8"), "inherited data");
   });
 }
+
+test("delta run passes --force to Stryker", (t) => {
+  const { result, observation, inheritedFile, loaded } = runDeltaSecurity(
+    t,
+    {},
+  );
+  assert.equal(result.signal, null, result.stderr);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(observation.called, true);
+  assert.deepEqual(JSON.parse(readFileSync(loaded, "utf8")), {
+    mutate: ["src/lib/discord-settings.ts"],
+    break: null,
+  });
+  assert.deepEqual(observation.args, ["run", observation.config, "--force"]);
+  assert.ok(observation.config);
+  assert.equal(existsSync(dirname(observation.config)), false);
+  assert.equal(readFileSync(inheritedFile, "utf8"), "inherited data");
+});
 
 test(
   "delta config preserves a planted legacy symlink and its sentinel",
