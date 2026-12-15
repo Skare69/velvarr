@@ -249,3 +249,96 @@ test("isProseChatModel agrees with its spec on any value", () => {
     }),
   );
 });
+
+// --- imgSrc / artSrcSet: the artwork proxy decision ---
+
+test("imgSrc keeps only true root-relative paths unwrapped", () => {
+  assert.equal(imgSrc(undefined), undefined);
+  assert.equal(imgSrc("/api/images/x.jpg"), "/api/images/x.jpg");
+  assert.equal(
+    imgSrc("https://images.example/x.jpg"),
+    catalogImageUrl("https://images.example/x.jpg"),
+  );
+  // A leading "//" or "/\" is a scheme-relative URL to a foreign host, not
+  // a path: "https://app.example" prefix-matches
+  // "https://app.example.evil.example" (CodeQL's
+  // incomplete-url-substring-sanitization class). Such URLs take the proxy,
+  // whose host check rejects them there, instead of reaching the DOM raw.
+  assert.equal(
+    imgSrc("//evil.example/x.jpg"),
+    catalogImageUrl("//evil.example/x.jpg"),
+  );
+  assert.equal(
+    imgSrc("/\\evil.example/x.jpg"),
+    catalogImageUrl("/\\evil.example/x.jpg"),
+  );
+});
+
+test("artSrcSet stays undefined for root-relative and scheme-relative art", () => {
+  assert.equal(artSrcSet(undefined), undefined);
+  assert.equal(artSrcSet("/api/images/x.jpg"), undefined);
+  assert.equal(artSrcSet("//evil.example/x.jpg"), undefined);
+  assert.equal(artSrcSet("/\\evil.example/x.jpg"), undefined);
+  assert.equal(
+    artSrcSet("https://images.example/x.jpg"),
+    ARTWORK_WIDTHS.map(
+      (w) => `${catalogImageUrl("https://images.example/x.jpg", w)} ${w}w`,
+    ).join(", "),
+  );
+});
+
+test("imgSrc never returns a raw foreign URL (property)", () => {
+  fc.assert(
+    fc.property(fc.string({ maxLength: 160 }), (url) => {
+      const out = imgSrc(url);
+      if (out === undefined) {
+        assert.equal(
+          url,
+          "",
+          `only empty input maps to undefined: ${JSON.stringify(url)}`,
+        );
+        return;
+      }
+      if (url.startsWith("/") && !/^\/[/\\]/.test(url)) {
+        assert.equal(
+          out,
+          url,
+          `root-relative path must pass through: ${JSON.stringify(url)}`,
+        );
+      } else {
+        assert.ok(
+          out.startsWith("/api/catalog/image?url="),
+          `foreign URL must take the proxy: ${JSON.stringify(url)} -> ${JSON.stringify(out)}`,
+        );
+      }
+    }),
+  );
+});
+
+// --- referrerIsSameOrigin: parsed-origin comparison ---
+
+test("referrerIsSameOrigin accepts only same-origin referrers", () => {
+  assert.equal(referrerIsSameOrigin("", "https://app.example"), false);
+  assert.equal(
+    referrerIsSameOrigin("https://app.example/browse", "https://app.example"),
+    true,
+  );
+  // The lookalike host prefix-matches the origin string; the parsed-origin
+  // comparison refuses it.
+  assert.equal(
+    referrerIsSameOrigin(
+      "https://app.example.evil.example/",
+      "https://app.example",
+    ),
+    false,
+  );
+  assert.equal(
+    referrerIsSameOrigin("https://app.example:8443/", "https://app.example"),
+    false,
+  );
+  assert.equal(
+    referrerIsSameOrigin("http://app.example/", "https://app.example"),
+    false,
+  );
+  assert.equal(referrerIsSameOrigin("not a url", "https://app.example"), false);
+});
