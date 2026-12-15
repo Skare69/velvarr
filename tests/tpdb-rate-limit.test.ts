@@ -42,7 +42,7 @@ function json(status = 200, headers: Record<string, string> = {}): Response {
 // refuses never appears in the list.
 function mockFetch(
   t: TestContext,
-  reply: (url: URL) => Response = () => json(),
+  reply: (url: URL) => Response | Promise<Response> = () => json(),
 ): URL[] {
   const sent: URL[] = [];
   t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
@@ -684,4 +684,100 @@ test("TPDB artwork on the CDN hosts draws the shared 20-per-10-seconds gate", as
   assert.equal(hits(sent, "cdn.theporndb.net"), 20);
   assert.equal(hits(sent, "thumb.theporndb.net"), 0);
   assert.equal(sent.length, 20);
+});
+// VELV-367: the outer timer fires while a FlareSolverr solve is still
+// running, and the failure that surfaces afterwards is the replay's network
+// error. Classification must follow the abort reason of the call that
+// failed: a plain TypeError is never a deadline, even though
+// controller.signal.aborted is true by then.
+test("a replay network error after the outer deadline fired is unavailable, not a timeout", async (t) => {
+  regionClock(t, 24);
+  withFlareSolverr(t);
+  let tpdbCalls = 0;
+  // The deadlines under test are the real timers that requestBounded
+  // (setTimeout) and each replay (AbortSignal.timeout) arm on the platform
+  // clock, so fake timers cannot drive them; the solve resolves late on a
+  // real timer and outlives the caller's 30 ms deadline. The solve budget
+  // (75000 ms in production) is the solve's own deadline, not the caller's,
+  // so the mock ignores the caller's signal entirely.
+  const solved = Promise.withResolvers<Response>();
+  const sent = mockFetch(t, (url) => {
+    if (url.hostname === "flaresolverr.test") return solved.promise;
+    tpdbCalls++;
+    if (tpdbCalls === 1) {
+      return new Response(CHALLENGE_PAGE, {
+        status: 403,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    // The replay fails like a reset connection: a plain TypeError, no abort.
+    throw new TypeError("fetch failed");
+  });
+  setTimeout(() => solved.resolve(flareSolved()), 100);
+  await assert.rejects(
+    requestJsonBytes(TPDB, "/scenes", "test-api-key", {
+      service: "tpdb",
+      timeoutMs: 30,
+    }),
+    (error) => {
+      assert.ok(error instanceof AppError);
+      assert.equal(error.status, 502);
+      assert.equal(error.code, "upstream_unavailable");
+      return true;
+    },
+  );
+  // The deadline fired mid-solve, yet the solve finished and the replay was
+  // attempted; the failure is the replay's, not the direct call's.
+  assert.equal(hits(sent, "api.theporndb.net"), 2);
+  assert.equal(hits(sent, "flaresolverr.test"), 1);
+});
+
+// The flip side (VELV-367): a replay killed by its own fresh timeoutMs is a
+// deadline and reports upstream_timeout, even though the outer timer has
+// fired meanwhile too (a replay starts after the solve, so its fresh timeout
+// always fires after the outer one).
+test("a replay killed by its own fresh timeout still reports upstream_timeout", async (t) => {
+  regionClock(t, 25);
+  withFlareSolverr(t);
+  let tpdbCalls = 0;
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.hostname === "flaresolverr.test") return flareSolved();
+      tpdbCalls++;
+      if (tpdbCalls === 1) {
+        return new Response(CHALLENGE_PAGE, {
+          status: 403,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      // Reject with the replay signal's own reason when its deadline fires,
+      // like undici does.
+      const { promise, reject } = Promise.withResolvers<Response>();
+      init?.signal?.addEventListener("abort", () => {
+        reject(
+          new DOMException(
+            "This operation was aborted due to timeout",
+            "TimeoutError",
+          ),
+        );
+      });
+      return promise;
+    },
+  );
+  await assert.rejects(
+    requestJsonBytes(TPDB, "/scenes", "test-api-key", {
+      service: "tpdb",
+      timeoutMs: 30,
+    }),
+    (error) => {
+      assert.ok(error instanceof AppError);
+      assert.equal(error.status, 504);
+      assert.equal(error.code, "upstream_timeout");
+      return true;
+    },
+  );
+  assert.equal(tpdbCalls, 2);
 });

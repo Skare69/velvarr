@@ -457,11 +457,27 @@ async function requireSuccess(res: Response, service: Service): Promise<void> {
   }
 }
 
-// One deadline for the whole read-through: the timer spans response headers
-// and streaming body reads alike, and an abort releases the reader. Network
-// failures and deadline aborts are mapped to sanitized AppErrors here; the
-// AppErrors thrown on purpose (validation, upstream status, bad body) pass
-// through untouched.
+// A deadline surfaces as the failing call's own abort reason: the timer
+// aborts the direct call with "AbortError", and a replay carries its own
+// AbortSignal.timeout, which rejects with "TimeoutError". Any other failure
+// is a network error even when the timer has fired meanwhile (a solve or
+// replay can outlive it), and maps to upstream_unavailable.
+function isDeadlineAbort(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === "AbortError" || err.name === "TimeoutError")
+  );
+}
+
+// Deadlines. For a plain call the timer is the whole budget: it aborts the
+// fetch and the streaming body reads alike, and an abort releases the
+// reader. The TPDB FlareSolverr path has more: the solve carries its own cap
+// (DEFAULT_SOLVE_TIMEOUT_MS in tpdb-flaresolverr.ts) and each replay a fresh
+// timeoutMs, so a challenge round-trip can outlive the timer once it has
+// fired. Failures are classified by the abort reason of the call that failed
+// (isDeadlineAbort): deadline aborts map to upstream_timeout, every other
+// failure to upstream_unavailable. The AppErrors thrown on purpose
+// (validation, upstream status, bad body) pass through untouched.
 async function requestBounded(
   baseUrl: string,
   path: string,
@@ -542,7 +558,7 @@ async function requestBounded(
     return { bytes, contentType };
   } catch (err) {
     if (err instanceof AppError) throw err;
-    if (controller.signal.aborted) {
+    if (isDeadlineAbort(err)) {
       throw new AppError(
         504,
         "upstream_timeout",
