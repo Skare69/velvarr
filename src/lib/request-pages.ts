@@ -116,11 +116,13 @@ export function createRequestPages(deps: {
     const cursor = list.nextCursor;
     // A continuation applies only to the list whose cursor it used.
     const current = () =>
+      // Stryker disable next-line ConditionalExpression,OptionalChaining -- a cursor change or a null list always arrives with a newer generation
       gen === generation && state.list?.nextCursor === cursor;
     publish({ more: { loading: true, error: null } });
     deps.fetchPage(requestsPath(filters, { cursor })).then(
       (page) => {
         const prev = state.list;
+        // Stryker disable next-line ConditionalExpression -- a current generation implies a non-null list, so prev is never null
         if (!current() || prev === null) return;
         const rows = [...prev.rows];
         appendNew(rows, new Set(rows.map((r) => r.id)), page.requests);

@@ -152,20 +152,20 @@ const config = {
   // stryker.log captures worker failures. The JSON report retains every
   // mutant's location and status, including survivors and uncovered code.
   fileLogLevel: "trace",
-  // break stays at the floor set when the score was measured at 88.23
-  // (2026-10-15, when judgment.ts and discovery.ts joined the mutate set
-  // and the ollama, judgment, related and discovery suites joined this
-  // command). It is deliberately not re-floored to each new measurement:
+  // break sits at 90: both post-triage full-gate runs on 2026-12-15
+  // measured 98.68 (5887 mutants, Linux worker, concurrency 8), so the
+  // floor keeps both runs green with ~8.7 points of drift margin. It is
+  // deliberately not re-floored to each new measurement:
   // the score drifts between runs (one exact-millisecond
   // boundary mutant can flip either way), and a re-floored break would
   // fail clean runs on that drift — which is how the 88.2 gate went red
-  // at v0.38.1. Measured clean-run score 88.92 (1890 killed,
-  // 4 timeout, 236 survived, 2078 tested, 2026-10-18, Linux worker,
-  // concurrency 8; first run with admission.ts's rate-budget section in
-  // the set, +51 mutants, 47 of them killed); a regression below break
-  // fails the run. On 2026-11-04 the measured clean-run scores on this
-  // commit were 90.31 (old full-list command) and 90.35 (tap runner) —
-  // later test commits killed more mutants, so the floor moved up.
+  // at v0.38.1. Earlier clean-run reference points: 88.92 measured
+  // 2026-10-18 (1890 killed, 4 timeout, 236 survived, 2078 tested, first
+  // run with admission.ts's rate-budget section in the set, +51 mutants,
+  // 47 of them killed); 90.31/90.35 measured 2026-11-04 (old full-list
+  // command / tap runner); 85.84 measured 2026-12-14 at this card's
+  // baseline, with the auto-wired src/lib suites in the set untriaged
+  // (693 survived, 176 NoCoverage) — the triage this floor protects.
   // A 0-survivor result — or every mutant reading NoCoverage — means a
   // broken environment, not a perfect one: the accepted survivors below are
   // the floor of a healthy run. A
@@ -180,51 +180,114 @@ const config = {
   // acquisition-line tests pin every status branch, the sorts suite pins
   // the capability table, and tests/browse.test.ts pins the include
   // criteria, the soft-ceiling predicate and the ceiling outcome directly.
-  // Accepted survivors: sorts.ts's defensive `?.`/`?? []` chains, which
-  // no typed provider/kind input can reach, the error-message copy
-  // strings in related.ts, the
-  // REQUESTS_CHANGED event name,
-  // empty-array shape defaults asserted nowhere, the fetch-param conditionals
-  // and sort comparators in browse.ts/contracts.ts/related.ts that the
-  // provider fixtures assert only loosely — vocabulary, shape and ordering,
-  // not dedupe/merge logic — lib/update.ts's four outcome-equivalent mutants
-  // (guard some-vs-every, loop-bound and comparison rewrites that cannot flip
-  // a returned boolean), src/server/update.ts's payload-guard chain (a
-  // non-string tag_name/html_url or an || → && rewrite dies in the same
-  // caught TypeError and the two error-message copy strings never surface),
-  // api-get.ts's failure-path cache drop (the catch-path delete of a
-  // stale snapshot on a failed same-path reload) and its always-true
-  // eviction-guard branch (`oldest !== undefined`: the map is non-empty
-  // on that path),
-  // and in the newest files: judgment.ts's client-cache rebuild
-  // (a same-config rebuild is externally identical), the per-backend
-  // failure-gate cap and its `<=` boundary (the cap needs 2000 distinct
-  // backends; the boundary needs an exact-millisecond hit), the redundant
-  // error-guard re-routes that any caller already funnels (judgmentBackend's
-  // `|| settings.error` after `!configured`, suggestTags's and
-  // rankRelatedTitles's null-backend guards behind their own catches, the
-  // rank answer-shape conjuncts that all converge on the same voided
-  // rerank), the wire-invisible `? "ollama"` key placeholder and local
-  // fetch `init?.headers` (the SDK always passes init), the sameWork catch
-  // re-routes (the faked-fetch suite answers false on this path either way),
-  // the URL/env trims that validateBaseUrl and the WHATWG URL parser
-  // normalize anyway, and discovery.ts's shelf literals that providers.ts
-  // normalizes plus the TTL `<` boundary (exact-equality unreachable),
-  // and in admission.ts's rate-budget section: the two 429 "Too many
-  // requests" message copies (errorShape pins status and code, never the
-  // copy), and two outcome-equivalent `rateBuckets.delete(key)` removals —
-  // the scan guard only evicts a bucket refilled to full, and a kept full
-  // bucket charges exactly like the fresh one eviction would hand over
-  // (the re-insert delete only refreshes FIFO order among full buckets,
-  // which no observable charge can tell apart),
-  // and, from the suites this gate auto-wired (2026-11-13): links.ts's and
-  // performer-merge.ts's linkKey inner-"www." host strips (a "www." label
-  // never occurs mid-host in provider links, so leading-only and anywhere
-  // stripping strip the same hosts) and the uniform linkKey case flips (a
-  // whole-string case fold keeps every pair's equality, so dedupe outcomes
-  // cannot change), and credential-card.ts's pristine-state identity
-  // return in dropDraftResult (the reset branch spreads the same values,
-  // so the branch choice is invisible in the resulting state),
+  // Accepted survivors (the 2026-12-15 full-gate triage: every surviving
+  // or uncovered mutant outside these rows was killed by a new test, and
+  // every row below was justified against the running code, most with a
+  // scratch-replica probe of the exact mutant):
+  // - sorts.ts's defensive `?.`/`?? []` chains (the typed provider/kind
+  //   unions always hit present keys, and Object.values never yields
+  //   undefined arrays),
+  // - api-get.ts's always-true eviction guard (`oldest !== undefined`:
+  //   the map is non-empty on the over-cap path),
+  // - discord-settings.ts's webhook anchors: the stage-1 `$` removal and
+  //   the second check's `^`/`$` removals (trailing junk either
+  //   normalizes into a path the anchored sibling rejects or breaks the
+  //   pathname equality, probed over 60k inputs) and its unreachable
+  //   catch (every stage-1-passing raw parses),
+  // - redact.ts's `<=` loop bounds (the extra iteration reads a NaN
+  //   char code and pushes no span, probed against a brute-force
+  //   oracle),
+  // - request-all.ts's two `typeof ... === "number"` guards in the
+  //   count-label builder (the counts object is constructed internally
+  //   and only ever holds numbers),
+  // - lib/update.ts's `i <= max` loop bound (the extra iteration reads
+  //   `undefined ?? 0` on both sides and exits with the same verdict),
+  // - prose-draft.ts's year integer check's dropped typeof arm
+  //   (Number.isInteger is type-strict and rejects every non-number),
+  // - prose-map.ts's note-order comparator signs (same-field notes emit
+  //   in item order, so a same-field sign cannot reorder them), its
+  //   case-fold toUpperCase (citation matching folds both sides the
+  //   same way), the `?? ""` fallback and the `length >= 1` term of the
+  //   tag-anchor guard (an exact folded match guarantees a non-empty
+  //   trimmed name, and the `tpdbRow !== undefined` conjunct rejects
+  //   the fallback before it can surface), resolveTag's dead
+  //   include/exclude early return (its only caller passes those keys),
+  //   the one-match branch's `> 1` (the length-1 case is taken by the
+  //   plain-selection branch above), the counterpart provider's
+  //   "stashdb" literal (searchCatalog folds every non-tpdb provider
+  //   onto the StashDB path), the type note's out-key array (the note
+  //   is always emitted first and sorts first by sequence), and the
+  //   sort-twin substitution's first operand and both `&&` flips (no
+  //   browse tab co-offers a sort key and its twin: All offers
+  //   recency+duration, tpdb movie recency, stashdb scene date, and
+  //   SORT_TWIN pairs recency with date),
+  // - browse-url.ts's date-range conditionals (`from`/`to` come from
+  //   native date inputs, so the mutant literals are unreachable, equal
+  //   bounds swap into the identical pair, and the whole-condition flip
+  //   is pinned by the ordered-bounds property), the four
+  //   `x !== undefined` ternaries that spread named keys
+  //   (JSON.stringify drops the undefined key, so the wire string is
+  //   identical), and the tag/include re-write whose condition reduces
+  //   to `tag !== undefined` (the include branch already wrote the same
+  //   value, and `param !== ""` holds for every real param),
+  // - contracts.ts's tag-count name comparator `<` → `<=` (equal names
+  //   merge into one map entry upstream, so the tie branch is
+  //   unreachable),
+  // - server/browse.ts's date-sort refusal guard (TPDB refuses the date
+  //   sort before resolveDateBound runs), the date-pair and year-range
+  //   guards' first operands (parseBrowseQuery pairs date with
+  //   date_operation and refuses yearTo without year, both with 400s,
+  //   so the unpaired states are unreachable), the ascending-range stop
+  //   objects' `side: "upper"` literals and emptied stop objects (the
+  //   stop consumer only branches on "lower", and the demand-driven
+  //   merge fills its page before the stop binds on the pinned paths;
+  //   the killable stop mutants on the same lines are pinned by the
+  //   duration-order scan tests), the year/sort include-spread
+  //   conditionals (`{ year: undefined }` and `{ sort: undefined }`
+  //   serialize to the same wire as absent, and sort is always defined
+  //   on these paths), the StashDB exclude guard's `> 0` (an empty
+  //   exclude list serializes to no criterion: cleanTagIds normalizes
+  //   [] to undefined), the merged-recency direction's `?? "desc"`
+  //   fallback (the merge branches only on "asc"), and the
+  //   plan-kind ternary (tpdb's movie and scene capability lists are
+  //   identical, so the kind flip refuses nothing),
+  // - server/related.ts's not_found, invalid_reference and
+  //   performer-tags message copies, the counterpart error guard's
+  //   `some(() => true)` flip (during the counterpart loop `errors`
+  //   only holds entries for the other provider), the shortlist
+  //   comparator's `<=` and inner-ternary mutants (dedupe makes equal
+  //   reference keys unreachable, so the tie branches never evaluate),
+  //   the jev shortlist gate's `> 1` (rankRelatedTitles returns null
+  //   for ≤ 1 candidates before any caller reaches it), the
+  //   credit-name comparator's `<` → `<=` (guarded by a name-differ
+  //   check), and the tag-overview name comparator's `<` → `<=` (the
+  //   counts map keys on normalized tag names, so distinct entries
+  //   never share a name),
+  // - server/judgment.ts's redundant error-guard re-route (`settings.error`
+  //   implies `!configured`), the client-cache rebuild (a same-config
+  //   rebuild constructs an identical client), the ready guard's `||` →
+  //   `&&` flip and dropped typeof arm (answers arrive through
+  //   JSON.parse, so NaN/Infinity and non-number values that
+  //   Number.isFinite accepts cannot co-occur), the per-backend
+  //   failure-gate `<=` boundary (the gate timestamp is always
+  //   failure + 15000 ms, so the flip needs an exact-millisecond hit),
+  //   and its emptied defensive catch (the fall-through still answers
+  //   false via `!backend`),
+  // - server/update.ts's backoff-guard `&&` → `||` flip and its
+  //   `resetEpochS > 0` rewrites (NaN skips both ways, and a finite
+  //   non-positive reset only computes a candidate the final
+  //   `max(hint, 0)` clamp erases),
+  // - and performer-merge.ts's linkKey strips and uniform case folds and
+  //   credential-card.ts's pristine-state identity return, both disabled
+  //   in source next to the lines (a "www." label never occurs mid-host
+  //   in provider links, the whole-string case fold keeps every pair's
+  //   equality, and the reset branch spreads the same values).
+  // Two mutants sit outside the score: prose-repair.ts's stop-word table
+  // build crashes at module load under its mutant (every suite dies on
+  // import, so it can only ever report as a RuntimeError, which the
+  // score excludes), and the gate treats Timeout as detected, which
+  // covers the emptied-while and `i--` loop mutants whose distinguishing
+  // inputs hang the run instead of failing it.
   // and, from the VELV-357 coverage (2026-12-11): provider-gate.ts's
   // validity-chain true-flips (an unknown month composes into the previous
   // year and the hour/minute/second overflows roll the date, so the next
@@ -239,7 +302,7 @@ const config = {
   // predicate's true-flip (a non-object entry has no name property, so the
   // next conjunct rejects it anyway) and the last-resort guard (the
   // JSON.parse try/catch also swallows the null dereference).
-  thresholds: { high: 85, low: 75, break: 88.2 },
+  thresholds: { high: 85, low: 75, break: 90 },
 };
 
 export default config;

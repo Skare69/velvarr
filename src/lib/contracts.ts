@@ -50,6 +50,7 @@ export function normalizeFacetName(value: string): string {
  * empty tokens dropped. Never for identity/pairing/dedupe — those keep
  * normalizeFacetName, where separators vanish so "a b" and "ab" stay one
  * label. */
+// Stryker disable Regex -- single-char split only inserts empty tokens; the filter below drops them
 export function facetTokens(value: string): string[] {
   return value
     .toLowerCase()
@@ -57,6 +58,7 @@ export function facetTokens(value: string): string[] {
     .split(/[^a-z0-9]+/)
     .filter((t) => t !== "");
 }
+// Stryker restore Regex
 
 /** One entry per normalized tag label across the given per-side count lists
  * (e.g. the two provider sides of a performer's page): the first-seen

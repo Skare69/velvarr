@@ -5,7 +5,11 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { canApproveRequest, canMergeDuplicates } from "../src/lib/approvals.ts";
+import {
+  canApproveRequest,
+  canMergeDuplicates,
+  REQUESTS_CHANGED,
+} from "../src/lib/approvals.ts";
 import type { Account, RequestRecord } from "../src/lib/contracts.ts";
 
 const account = (over: Partial<Account>): Account =>
@@ -87,4 +91,11 @@ test("only admins and mergeDuplicates holders may merge duplicates", () => {
     canMergeDuplicates(account({ role: "moderator", mergeDuplicates: false })),
     false,
   );
+});
+
+// The event name is the contract between the views that fire it and the
+// sidebar badge that listens on window: any other string strands the badge
+// until the next navigation.
+test("REQUESTS_CHANGED is the exact window event name", () => {
+  assert.equal(REQUESTS_CHANGED, "velvarr:requests-changed");
 });

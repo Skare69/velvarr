@@ -365,6 +365,18 @@ test("opening an AI editor clears an old save notice without discarding the save
   assert.equal(opened.check, previous.check);
 });
 
+test("begin discards the edited draft and restores the saved settings", () => {
+  const edited = run(
+    { type: "saved", settings: ollama, notice: "Settings saved." },
+    { type: "edit", patch: { model: "tev1" } },
+  );
+  assert.equal(isDirty(edited), true);
+  const reopened = reduceJudgmentEditor(edited, { type: "begin" });
+  assert.deepEqual(reopened.draft, edited.saved);
+  assert.equal(isDirty(reopened), false);
+  assert.equal(reopened.notice, null);
+});
+
 test("a new AI save attempt drops stale success feedback while preserving saved settings and diagnosis", () => {
   const previous = run(
     { type: "saved", settings: ollama },

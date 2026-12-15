@@ -1,0 +1,246 @@
+// Shared contracts helpers: tag label tokens, the performer-page count
+// merge, tag-chip browse jumps, the UUID gate on browseable selections, the
+// shared deliverability reason, and the two model-name allowlists. Both the
+// client and the server call these, so exact outputs are pinned here — sort
+// order, merge pairing, and every refusal.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import fc from "fast-check";
+import "./setup.ts";
+import type { CatalogReference } from "../src/lib/contracts.ts";
+import {
+  UNDELIVERABLE_REASON,
+  facetTokens,
+  isBrowseableTagSelection,
+  isOllamaModel,
+  isProseChatModel,
+  mergeTagCounts,
+  performerTagJump,
+} from "../src/lib/contracts.ts";
+
+const PAGE_TPDB: CatalogReference = {
+  provider: "tpdb",
+  kind: "performer",
+  id: "11111111-1111-4111-8111-111111111111",
+};
+const PAGE_STASHDB: CatalogReference = {
+  provider: "stashdb",
+  kind: "performer",
+  id: "22222222-2222-4222-8222-222222222222",
+};
+const TAG_TPDB_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const TAG_TPDB_ID_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const TAG_STASHDB_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+// --- facetTokens: local-filtration word tokens ---
+
+test("facetTokens splits on separator runs and drops empties", () => {
+  assert.deepEqual(facetTokens("Romance  Tag"), ["romance", "tag"]);
+  assert.deepEqual(facetTokens("--a...b!!"), ["a", "b"]);
+  // NFKD turns the accent into a separator, so the token is the folded stem.
+  assert.deepEqual(facetTokens("Café"), ["cafe"]);
+  assert.deepEqual(facetTokens("!!!"), []);
+});
+
+// --- mergeTagCounts: first-seen spelling, summed counts, provider ids ---
+
+test("mergeTagCounts keeps a tpdb id that only the later side carries", () => {
+  const merged = mergeTagCounts([
+    [{ name: "Romance", count: 2, stashdb: TAG_STASHDB_ID }],
+    [{ name: "romance", count: 1, tpdb: TAG_TPDB_ID }],
+  ]);
+  assert.deepEqual(merged, [
+    {
+      name: "Romance",
+      count: 3,
+      stashdb: TAG_STASHDB_ID,
+      tpdb: TAG_TPDB_ID,
+    },
+  ]);
+});
+
+test("mergeTagCounts keeps the first-seen tpdb id when both sides carry one", () => {
+  const merged = mergeTagCounts([
+    [{ name: "Romance", count: 1, tpdb: TAG_TPDB_ID }],
+    [{ name: "Romance", count: 1, tpdb: TAG_TPDB_ID_B }],
+  ]);
+  assert.deepEqual(merged, [{ name: "Romance", count: 2, tpdb: TAG_TPDB_ID }]);
+});
+
+test("mergeTagCounts breaks count ties by name ascending against insertion order", () => {
+  const merged = mergeTagCounts([
+    [
+      { name: "Alpha", count: 2 },
+      { name: "Zebra", count: 2 },
+    ],
+  ]);
+  assert.deepEqual(merged, [
+    { name: "Alpha", count: 2 },
+    { name: "Zebra", count: 2 },
+  ]);
+});
+
+// --- performerTagJump: no linked counterpart — the four chip shapes ---
+
+test("performerTagJump rides the own side only when the tag carries that side's id", () => {
+  assert.deepEqual(
+    performerTagJump(PAGE_TPDB, undefined, {
+      name: "Romance",
+      tpdb: TAG_TPDB_ID,
+    }),
+    { param: "performerTpdb", provider: "tpdb", id: PAGE_TPDB.id },
+  );
+  assert.deepEqual(
+    performerTagJump(PAGE_STASHDB, undefined, {
+      name: "Romance",
+      stashdb: TAG_STASHDB_ID,
+    }),
+    { param: "performerStashdb", provider: "stashdb", id: PAGE_STASHDB.id },
+  );
+});
+
+test("performerTagJump falls back to the bare include when the own side has no id", () => {
+  assert.deepEqual(
+    performerTagJump(PAGE_TPDB, undefined, {
+      name: "Romance",
+      stashdb: TAG_STASHDB_ID,
+    }),
+    { param: "include", provider: "stashdb" },
+  );
+  assert.deepEqual(
+    performerTagJump(PAGE_STASHDB, undefined, {
+      name: "Romance",
+      tpdb: TAG_TPDB_ID,
+    }),
+    { param: "include", provider: "tpdb" },
+  );
+});
+
+test("performerTagJump ignores a linked record that is not an other-provider performer", () => {
+  const tag = { name: "Romance", tpdb: TAG_TPDB_ID };
+  // A movie link on the other provider is not a performer counterpart.
+  assert.deepEqual(
+    performerTagJump(
+      PAGE_TPDB,
+      { provider: "stashdb", kind: "movie", id: "m-1" },
+      tag,
+    ),
+    { param: "performerTpdb", provider: "tpdb", id: PAGE_TPDB.id },
+  );
+  // A performer link on the same provider is not a counterpart either.
+  assert.deepEqual(performerTagJump(PAGE_TPDB, PAGE_TPDB, tag), {
+    param: "performerTpdb",
+    provider: "tpdb",
+    id: PAGE_TPDB.id,
+  });
+});
+
+// --- isBrowseableTagSelection: every carried id must be a real UUID ---
+
+test("isBrowseableTagSelection accepts UUID ids on either or both sides", () => {
+  assert.equal(isBrowseableTagSelection({ name: "Romance" }), true);
+  assert.equal(
+    isBrowseableTagSelection({ name: "Romance", tpdb: TAG_TPDB_ID }),
+    true,
+  );
+  assert.equal(
+    isBrowseableTagSelection({ name: "Romance", stashdb: TAG_STASHDB_ID }),
+    true,
+  );
+  assert.equal(
+    isBrowseableTagSelection({
+      name: "Romance",
+      tpdb: TAG_TPDB_ID,
+      stashdb: TAG_STASHDB_ID,
+    }),
+    true,
+  );
+});
+
+test("isBrowseableTagSelection rejects numeric-string and non-UUID ids", () => {
+  assert.equal(
+    isBrowseableTagSelection({ name: "Romance", tpdb: "12345" }),
+    false,
+  );
+  assert.equal(
+    isBrowseableTagSelection({
+      name: "Romance",
+      tpdb: TAG_TPDB_ID,
+      stashdb: "12345",
+    }),
+    false,
+  );
+});
+
+test("isBrowseableTagSelection rejects ids with junk around a valid UUID", () => {
+  assert.equal(
+    isBrowseableTagSelection({ name: "Romance", tpdb: `q${TAG_TPDB_ID}` }),
+    false,
+  );
+  assert.equal(
+    isBrowseableTagSelection({ name: "Romance", tpdb: `${TAG_TPDB_ID}q` }),
+    false,
+  );
+});
+
+// --- UNDELIVERABLE_REASON: shared wire copy, named verbatim ---
+
+test("UNDELIVERABLE_REASON names exactly the deliverable sources", () => {
+  assert.equal(
+    UNDELIVERABLE_REASON,
+    "Whisparr can acquire TPDB movies and StashDB scenes only — it has no metadata source for this identity.",
+  );
+});
+
+// --- isOllamaModel: request-URL-safe names, 1..128 chars ---
+
+test("isOllamaModel allows request-safe names and rejects everything else", () => {
+  assert.equal(isOllamaModel("llama3:8b"), true);
+  assert.equal(isOllamaModel("a".repeat(128)), true);
+  assert.equal(isOllamaModel("a".repeat(129)), false);
+  assert.equal(isOllamaModel("bad name"), false);
+  assert.equal(isOllamaModel(""), false);
+  assert.equal(isOllamaModel(42), false);
+  // A non-string with a length and a matching string form must not sneak
+  // past the typeof gate: storage and the admin PATCH carry parsed JSON.
+  assert.equal(isOllamaModel(["llama3:8b"]), false);
+});
+
+test("isOllamaModel agrees with its spec on any value", () => {
+  const spec = (x: unknown): boolean =>
+    typeof x === "string" &&
+    x.length <= 128 &&
+    /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(x);
+  fc.assert(
+    fc.property(fc.anything(), (x) => {
+      assert.equal(isOllamaModel(x), spec(x));
+    }),
+  );
+});
+
+// --- isProseChatModel: JSON-body-safe names, 1..128 trimmed chars ---
+
+test("isProseChatModel allows 1-128 trimmed printable names and rejects the rest", () => {
+  assert.equal(isProseChatModel("a"), true);
+  assert.equal(isProseChatModel("a".repeat(128)), true);
+  assert.equal(isProseChatModel("a".repeat(129)), false);
+  assert.equal(isProseChatModel(""), false);
+  assert.equal(isProseChatModel(" x "), false);
+  assert.equal(isProseChatModel("a\u0000b"), false);
+  assert.equal(isProseChatModel(42), false);
+});
+
+test("isProseChatModel agrees with its spec on any value", () => {
+  const spec = (x: unknown): boolean =>
+    typeof x === "string" &&
+    x.length >= 1 &&
+    x.length <= 128 &&
+    x === x.trim() &&
+    !/[\u0000-\u001f\u007f]/.test(x);
+  fc.assert(
+    fc.property(fc.anything(), (x) => {
+      assert.equal(isProseChatModel(x), spec(x));
+    }),
+  );
+});

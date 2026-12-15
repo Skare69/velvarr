@@ -292,6 +292,7 @@ export function chargeRateBudget(
   }
   bucket.tokens -= 1;
   // Re-insert so the cap scans past recently charged accounts first.
+  // Stryker disable next-line CallExpression -- order-only: the scan picks among interchangeable full slots; the admit/429 sequence is invariant
   rateBuckets.delete(key);
   rateBuckets.set(key, bucket);
 }

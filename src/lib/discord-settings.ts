@@ -26,6 +26,8 @@ export function parseDiscordWebhook(raw: string): URL | null {
   try {
     const url = new URL(raw);
     return /^\/api\/webhooks\/[0-9]+\/[A-Za-z0-9._-]+\/?$/.test(url.pathname) &&
+      // Stryker disable next-line ConditionalExpression -- redundant: every
+      // normalization that breaks equality also fails the second regex
       url.pathname === raw.slice(raw.indexOf("/api/"))
       ? url
       : null;

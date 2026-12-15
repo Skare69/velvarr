@@ -20,13 +20,15 @@ import {
 } from "../src/app/api/[...path]/routes/discover.ts";
 import {
   DISCOVER_CACHE_TTL_MS,
+  cachedFacetShelves,
   cachedFollowed,
   cachedReleases,
   cachedTrending,
+  facetsCacheKey,
   releasesCacheKey,
   trendingCacheKey,
 } from "../src/server/discovery.ts";
-import { normalizeFacetName } from "../src/lib/contracts.ts";
+import { normalizeFacetName, type FacetItem } from "../src/lib/contracts.ts";
 import { AppError } from "../src/server/http.ts";
 import { resetMetaCache } from "../src/server/providers.ts";
 import {
@@ -760,6 +762,329 @@ test("the followed cache key stays fixed-size with 10 000 follows", async () => 
         assert.equal(
           many,
           followedKey("acct-many", fingerprint([], { tpdb: TPDB_TOKEN })),
+        );
+      },
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+// --- VELV-362 triage additions ---
+
+test("a poisoned entry aged one millisecond is still served within the TTL", async () => {
+  // The fresh-entry pin once rode a same-millisecond tie: a 0ms-old row
+  // satisfies even a mutated TTL (5 / 60_000 ≈ 0). Aging the row 1ms makes
+  // the fresh read deterministic: 1 < 300000 serves the poisoned payload;
+  // the mutant's ~0 TTL misses it and rebuilds the null shelf.
+  const key = (await withEnv({ ...NO_PROVIDERS }, () =>
+    followedKey("acct-fresh-hit", fingerprint([], {})),
+  )) as string;
+  putDiscoverCache(
+    key,
+    JSON.stringify({ served: "fresh-hit" }),
+    Date.now() - 1,
+  );
+  await withEnv({ ...NO_PROVIDERS }, async () =>
+    assert.deepEqual(await cachedFollowed("acct-fresh-hit", []), {
+      served: "fresh-hit",
+    }),
+  );
+});
+
+test("the read-through returns the built value through the request path", async () => {
+  // readThrough's try block hands the awaited build back to the caller.
+  // Emptying it makes every cached read answer undefined, so all three
+  // rails must carry their built value in the fulfilled shape.
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    if (String(input).includes("/graphql")) return jsonReply(EMPTY_STASH_PAGE);
+    return jsonReply({ data: [], links: {}, meta: {} });
+  }) as typeof fetch;
+  try {
+    await withEnv(
+      {
+        TPDB_API_TOKEN: TPDB_TOKEN,
+        STASHDB_API_KEY: STASH_TOKEN,
+        TPDB_BASE_URL: DISCARD,
+        STASHDB_BASE_URL: DISCARD,
+      },
+      async () => {
+        resetMetaCache();
+        const today = "2027-02-01";
+        const settled = await cachedReleases([], today);
+        assert.ok(settled.status === "fulfilled");
+        assert.deepEqual(settled.value.items, []);
+        assert.equal(settled.value.page, 1);
+        assert.equal(settled.value.perPage, SHELF_ITEMS + MORE_PREVIEWS);
+        assert.deepEqual(settled.value.errors, []);
+        assert.deepEqual(settled.value.notices, []);
+        assert.deepEqual(await cachedTrending([]), []);
+        assert.deepEqual(await cachedFollowed("acct-passthrough", []), null);
+      },
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("the trending build filters hidden tags before serving", async () => {
+  // searchVisibleCatalog takes the hidden-filtering stream path only for a
+  // scene-kind query with hidden tags; a dropped kind literal skips the
+  // filter and the hidden scene leaks into the trending rail.
+  const realFetch = globalThis.fetch;
+  resetMetaCache();
+  const scene = {
+    id: "00000000-0000-4000-8000-00000000e001",
+    title: "Probe Scene Hidden",
+    tags: [{ id: "00000000-0000-4000-8000-00000000e002", name: "Probe Genre" }],
+  };
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = String((init?.body as string) ?? "");
+    assert.ok(body.includes("queryScenes"), body);
+    return jsonReply({ data: { queryScenes: { count: 1, scenes: [scene] } } });
+  }) as typeof fetch;
+  try {
+    await withEnv(
+      { STASHDB_API_KEY: STASH_TOKEN, STASHDB_BASE_URL: DISCARD },
+      async () => {
+        assert.deepEqual(
+          (await cachedTrending([])).map((d) => d.title),
+          ["Probe Scene Hidden"],
+        );
+        resetMetaCache();
+        assert.deepEqual(await cachedTrending([{ name: "Probe Genre" }]), []);
+      },
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+/** One facet-scenario fetch stub: the TPDB movie listing, the StashDB scene
+ * listing and findStudio detail, the TPDB site detail read and the TPDB tag
+ * walk. The scenario owns its rows, ids and failure knobs, so every test
+ * uses its own data and no stub answer crosses a test boundary. */
+function facetFetchStub(scenario: {
+  movies: unknown[];
+  studioId: string;
+  studioName: string;
+  sceneId: string;
+  sceneTitle: string;
+  tag: { id: string; name: string };
+  stashStudioLinks: { url: string; type: string }[];
+  siteReadsFail: boolean;
+  tagWalkFails: boolean;
+}): typeof fetch {
+  const scene = {
+    id: scenario.sceneId,
+    title: scenario.sceneTitle,
+    date: "2026-12-02",
+    studio: { id: scenario.studioId, name: scenario.studioName },
+    tags: [scenario.tag],
+  };
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const body = String((init?.body as string) ?? "");
+    if (url.includes("/graphql")) {
+      if (body.includes("queryScenes")) {
+        return jsonReply({
+          data: { queryScenes: { count: 1, scenes: [scene] } },
+        });
+      }
+      if (body.includes("findStudio")) {
+        return jsonReply({
+          data: {
+            findStudio: {
+              id: scenario.studioId,
+              name: scenario.studioName,
+              deleted: false,
+              urls: scenario.stashStudioLinks,
+              images: [],
+            },
+          },
+        });
+      }
+      return jsonReply({ data: {} });
+    }
+    if (url.includes("/sites/")) {
+      if (scenario.siteReadsFail) throw new Error("tpdb site read failed");
+      return jsonReply({ data: null });
+    }
+    if (url.includes("/tags")) {
+      if (scenario.tagWalkFails) throw new Error("tpdb tag walk failed");
+      return jsonReply({ data: [], links: {}, meta: {} });
+    }
+    return jsonReply({ data: scenario.movies, links: {}, meta: {} });
+  }) as typeof fetch;
+}
+
+test("a clean facet build writes the documented facets key", async () => {
+  // The cacheable gate must return a true verdict for a clean build: a
+  // dropped arrow body, a false conjunct or a truthy degraded literal
+  // leaves the row unwritten, and an empty template key writes it
+  // somewhere else than the documented facets key.
+  const realFetch = globalThis.fetch;
+  resetMetaCache();
+  globalThis.fetch = facetFetchStub({
+    movies: [],
+    studioId: "00000000-0000-4000-8000-00000000c002",
+    studioName: "Clean Probe Studios",
+    sceneId: "00000000-0000-4000-8000-00000000c001",
+    sceneTitle: "Probe Scene Clean",
+    tag: { id: "00000000-0000-4000-8000-00000000c003", name: "Probe Genre" },
+    stashStudioLinks: [],
+    siteReadsFail: false,
+    tagWalkFails: false,
+  });
+  try {
+    await withEnv(
+      {
+        TPDB_API_TOKEN: TPDB_TOKEN,
+        STASHDB_API_KEY: STASH_TOKEN,
+        TPDB_BASE_URL: DISCARD,
+        STASHDB_BASE_URL: DISCARD,
+      },
+      async () => {
+        const today = "2027-01-01";
+        const shelves = await cachedFacetShelves([], today);
+        assert.deepEqual(
+          shelves.map((s) => s.id),
+          ["studios", "genres"],
+        );
+        assert.deepEqual(
+          shelves.map((s) => s.items!.map((t) => (t as FacetItem).name)),
+          [["Clean Probe Studios"], ["Probe Genre"]],
+        );
+        assert.ok(
+          getDiscoverCache(
+            facetsCacheKey(
+              today,
+              fingerprint([], { tpdb: TPDB_TOKEN, stashdb: STASH_TOKEN }),
+            ),
+          ),
+          "the clean facet build wrote the documented key",
+        );
+      },
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("a degraded facet build still answers but writes no facets row", async () => {
+  // The TPDB site read fails, so the shared build is degraded and must
+  // never reach discover_cache even though both shelves carry no error:
+  // the stash tile survives with its published counterpart and the pairing
+  // drops the unread TPDB tile, so shelfCacheable alone cannot refuse it.
+  const realFetch = globalThis.fetch;
+  resetMetaCache();
+  const tpdbStudio = "00000000-0000-4000-8000-00000000d010";
+  globalThis.fetch = facetFetchStub({
+    movies: [
+      {
+        id: "00000000-0000-4000-8000-00000000d012",
+        title: "Probe Movie Degraded",
+        date: "2026-12-01",
+        site: { uuid: tpdbStudio, name: "Tpdb Probe Site" },
+      },
+    ],
+    studioId: "00000000-0000-4000-8000-00000000d011",
+    studioName: "Stash Probe Studios",
+    sceneId: "00000000-0000-4000-8000-00000000d013",
+    sceneTitle: "Probe Scene Degraded",
+    tag: { id: "00000000-0000-4000-8000-00000000d014", name: "Probe Genre" },
+    stashStudioLinks: [
+      { url: `https://theporndb.net/studios/${tpdbStudio}`, type: "TPDB" },
+    ],
+    siteReadsFail: true,
+    tagWalkFails: false,
+  });
+  try {
+    await withEnv(
+      {
+        TPDB_API_TOKEN: TPDB_TOKEN,
+        STASHDB_API_KEY: STASH_TOKEN,
+        TPDB_BASE_URL: DISCARD,
+        STASHDB_BASE_URL: DISCARD,
+      },
+      async () => {
+        const today = "2027-01-02";
+        const shelves = await cachedFacetShelves([], today);
+        const studios = shelves.find((s) => s.id === "studios")!;
+        const genres = shelves.find((s) => s.id === "genres")!;
+        assert.deepEqual(
+          studios.items!.map((t) => (t as FacetItem).name),
+          ["Stash Probe Studios"],
+        );
+        assert.equal(studios.errors, undefined);
+        assert.equal(genres.errors, undefined);
+        assert.equal(
+          getDiscoverCache(
+            facetsCacheKey(
+              today,
+              fingerprint([], { tpdb: TPDB_TOKEN, stashdb: STASH_TOKEN }),
+            ),
+          ),
+          undefined,
+          "a degraded facet build is returned but never written",
+        );
+      },
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("one cacheable facet shelf beside an errored one writes no facets row", async () => {
+  // The stash studio enriches cleanly while the genre tag walk fails: the
+  // studios shelf stays cacheable and the genres shelf names the outage.
+  // every(shelfCacheable) refuses the row; a some() or a dropped degraded
+  // conjunct would cache the half-answered rail.
+  const realFetch = globalThis.fetch;
+  resetMetaCache();
+  globalThis.fetch = facetFetchStub({
+    movies: [],
+    studioId: "00000000-0000-4000-8000-00000000e011",
+    studioName: "Mixed Probe Studios",
+    sceneId: "00000000-0000-4000-8000-00000000e013",
+    sceneTitle: "Probe Scene Mixed",
+    tag: { id: "00000000-0000-4000-8000-00000000e014", name: "Probe Genre" },
+    stashStudioLinks: [],
+    siteReadsFail: false,
+    tagWalkFails: true,
+  });
+  try {
+    await withEnv(
+      {
+        TPDB_API_TOKEN: TPDB_TOKEN,
+        STASHDB_API_KEY: STASH_TOKEN,
+        TPDB_BASE_URL: DISCARD,
+        STASHDB_BASE_URL: DISCARD,
+      },
+      async () => {
+        const today = "2027-01-03";
+        const shelves = await cachedFacetShelves([], today);
+        const studios = shelves.find((s) => s.id === "studios")!;
+        const genres = shelves.find((s) => s.id === "genres")!;
+        assert.deepEqual(
+          studios.items!.map((t) => (t as FacetItem).name),
+          ["Mixed Probe Studios"],
+        );
+        assert.equal(studios.errors, undefined);
+        assert.deepEqual(
+          genres.errors?.map((e) => e.provider),
+          ["tpdb"],
+        );
+        assert.equal(
+          getDiscoverCache(
+            facetsCacheKey(
+              today,
+              fingerprint([], { tpdb: TPDB_TOKEN, stashdb: STASH_TOKEN }),
+            ),
+          ),
+          undefined,
+          "a half-cacheable facet build is never written",
         );
       },
     );

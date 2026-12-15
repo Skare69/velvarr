@@ -110,6 +110,21 @@ test("a response that lands after clear() is never cached", async () => {
   assert.equal(cache.peek("p"), undefined);
 });
 
+// A failure of the still-current request must drop the cached snapshot:
+// peek()/has() feed the initial render, so a snapshot surviving a failed
+// manual reload would be served again on the next mount.
+test("a failed manual reload drops the cached snapshot", async () => {
+  const cache = new ApiGetCache();
+  await cache.get("p", () => Promise.resolve("stale"), false);
+  assert.equal(cache.peek("p"), "stale");
+  await assert.rejects(
+    cache.get("p", () => Promise.reject(new Error("boom")), true),
+    /boom/,
+  );
+  assert.equal(cache.has("p"), false);
+  assert.equal(cache.peek("p"), undefined);
+});
+
 // VELV-167: a rejected request used to vanish — api() threw, the load-more
 // block rendered a fixed string, and the console said nothing, so a 422
 // whose message names the fix ("narrow the filters") was undiagnosable.

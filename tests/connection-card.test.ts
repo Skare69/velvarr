@@ -14,10 +14,11 @@ import {
   type ConnectionCardAction,
   type ConnectionStatus,
 } from "../src/lib/connection-card.ts";
-import type {
-  ConnectionPatch,
-  ConnectionService,
-  ConnectionsInfo,
+import {
+  connectionDraft,
+  type ConnectionPatch,
+  type ConnectionService,
+  type ConnectionsInfo,
 } from "../src/lib/connection-settings.ts";
 
 const settings = (): ConnectionsInfo => ({
@@ -172,6 +173,125 @@ for (const service of ["jellyfin", "whisparr"] as const) {
     assert.equal(h.state.pending, false);
     assert.deepEqual(h.saves, []);
     assert.equal(h.checks, 0);
+  });
+
+  test(`${name}: initialize rebuilds the draft and leaves diagnosis and feedback alone`, () => {
+    const h = card(service);
+    h.dispatch({ type: "saveFailed", message: "old failure" });
+    h.dispatch({ type: "initialize", service, info: h.info! });
+    assert.equal(h.state.saveError, "old failure");
+    assert.equal(h.state.editing, false);
+    assert.equal(h.state.saved, null);
+    assert.equal(h.state.checking, false);
+    assert.equal(h.state.draftStatus, null);
+    assert.equal(h.state.draftChecking, false);
+    assert.equal(h.state.draftCheckError, null);
+    assert.equal(h.state.draft.url, h.info![service]!.url);
+    assert.equal(h.state.draft.apiKey, "");
+  });
+
+  test(`${name}: draft edits merge into the draft and drop stale draft verdicts`, () => {
+    const h = card(service);
+    h.begin();
+    h.dispatch({ type: "draftCheckFailed", message: "stale draft verdict" });
+    h.draft({ url: "https://edited.example.test" });
+    assert.equal(h.state.draft.url, "https://edited.example.test");
+    assert.equal(h.state.draft.apiKey, "");
+    assert.equal(h.state.draftStatus, null);
+    assert.equal(h.state.draftChecking, false);
+    assert.equal(h.state.draftCheckError, null);
+    assert.equal(h.state.checking, false);
+    assert.equal(h.state.saveError, null);
+    assert.equal(h.state.saved, null);
+  });
+
+  test(`${name}: a started check flags the card busy and keeps the saved diagnosis`, () => {
+    const h = card(service);
+    h.dispatch({ type: "checked", status: verified });
+    h.dispatch({ type: "checking" });
+    assert.equal(h.state.checking, true);
+    assert.equal(h.state.checkError, null);
+    assert.equal(h.state.status, verified);
+    assert.equal(h.state.pending, false);
+    assert.equal(h.state.saved, null);
+  });
+
+  test(`${name}: a saved result adopts the new draft, closes the editor, and drops draft verdicts`, () => {
+    const h = card(service);
+    h.begin();
+    h.dispatch({ type: "draftChecked", status: verified });
+    h.dispatch({
+      type: "saved",
+      draft: { ...h.state.draft, url: "https://after.example.test" },
+      notice: "settings persisted",
+    });
+    assert.equal(h.state.saved, "settings persisted");
+    assert.equal(h.state.draft.url, "https://after.example.test");
+    assert.equal(h.state.editing, false);
+    assert.equal(h.state.draftStatus, null);
+    assert.equal(h.state.draftChecking, false);
+    assert.equal(h.state.draftCheckError, null);
+    assert.equal(h.state.status, null);
+    assert.equal(h.state.pending, false);
+    assert.equal(h.state.checking, false);
+    assert.equal(h.state.saveError, null);
+  });
+
+  test(`${name}: checkConnection dispatches exactly the probe lifecycle`, async () => {
+    const actions: ConnectionCardAction[] = [];
+    let denials = 0;
+    await checkConnection({
+      dispatch: (action) => actions.push(action),
+      failureOf,
+      onForbidden: () => {
+        denials++;
+      },
+      performCheck: async () => verified,
+    });
+    assert.deepEqual(actions, [
+      { type: "checking" },
+      { type: "checked", status: verified },
+      { type: "checkFinished" },
+    ]);
+    assert.equal(denials, 0);
+  });
+
+  test(`${name}: a changed Save dispatches the exact saved result and queues the probe`, async () => {
+    const actions: ConnectionCardAction[] = [];
+    const queued: boolean[] = [];
+    const info = settings();
+    let state = initConnectionCard(service);
+    state = reduceConnectionCard(state, { type: "edit", service, info });
+    state = reduceConnectionCard(state, {
+      type: "draft",
+      changes: { apiKey: "flow-key" },
+    });
+    const result = await applyConnectionSave({
+      service,
+      info,
+      state,
+      saving: false,
+      configurationUnavailable: false,
+      remove: false,
+      dispatch: (action) => actions.push(action),
+      failureOf,
+      onForbidden: () => {},
+      verify: async (wasQueued) => {
+        queued.push(wasQueued);
+      },
+      performSave: async () => settings(),
+    });
+    assert.equal(result.saved, true);
+    assert.deepEqual(
+      actions.map((action) => action.type),
+      ["saveStarted", "saving", "saved", "saveFinished"],
+    );
+    assert.deepEqual(actions[2], {
+      type: "saved",
+      draft: connectionDraft(service, settings()),
+      notice: name + " settings saved.",
+    });
+    assert.deepEqual(queued, [true]);
   });
 
   test(`${name}: invalid Save retains the editor and draft without sending a request`, async () => {

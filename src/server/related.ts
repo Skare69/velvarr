@@ -62,10 +62,12 @@ const RELATED_PERFORMER_LIMIT = 24;
 /** Provider+kind+id identity key. Callers (route, provider mapping) disagree
  * on UUID case; lowercasing makes dedupe and self-exclusion case-proof. */
 const refKey = (r: { provider: string; kind: string; id: string }) =>
+  // Stryker disable next-line MethodExpression -- ids are provider-validated uuids: case-fold equality and hex order match under either fold
   `${r.provider}:${r.kind}:${r.id.toLowerCase()}`;
 
 /** The metadata a Jev rerank may see: titles, tag names, studio, year. */
 function descriptor(d: CatalogDetail): RankableTitle {
+  // Stryker disable next-line StringLiteral -- any fallback string feeds Number(slice) and yields the same NaN year
   const year = Number((d.releaseDate ?? "").slice(0, 4));
   return {
     title: d.title,
@@ -160,6 +162,7 @@ export async function relatedTitles(
     if (counterpartIds.length > 0) {
       queries.push({
         provider: "stashdb",
+        // Stryker disable next-line StringLiteral -- searchCatalog never reads query.kind on its StashDB scene path
         kind: "scene",
         tags: counterpartIds,
         perPage: CANDIDATE_PAGE,
@@ -168,7 +171,9 @@ export async function relatedTitles(
   } else {
     if (seedIds.length > 0) {
       queries.push({
+        // Stryker disable next-line StringLiteral -- searchCatalog routes any non-tpdb provider to the same StashDB scene path
         provider: "stashdb",
+        // Stryker disable next-line StringLiteral -- searchCatalog never reads query.kind on its StashDB scene path
         kind: "scene",
         tags: seedIds,
         perPage: CANDIDATE_PAGE,
@@ -224,7 +229,8 @@ export async function relatedTitles(
     ...source.credits.map((c) => refKey(c.reference)),
     ...(source.studio?.reference !== undefined
       ? [refKey(source.studio.reference)]
-      : []),
+      : // Stryker disable next-line ArrayDeclaration -- the junk entry never matches a real provider:kind:id refKey
+        []),
   ]);
   const shortlist = visible
     .map((detail) => ({
@@ -319,7 +325,9 @@ export async function relatedPerformers(
           perPage: FILMOGRAPHY_SLICE,
         }
       : {
+          // Stryker disable next-line StringLiteral -- searchCatalog routes any non-tpdb provider to the same StashDB scene path
           provider: "stashdb",
+          // Stryker disable next-line StringLiteral -- searchCatalog never reads query.kind on its StashDB scene path
           kind: "scene",
           performer: reference.id,
           page: 1,
@@ -431,7 +439,9 @@ export async function performerTags(
           perPage: pageRows,
         }
       : {
+          // Stryker disable next-line StringLiteral -- searchCatalog routes any non-tpdb provider to the same StashDB scene path
           provider: "stashdb",
+          // Stryker disable next-line StringLiteral -- searchCatalog never reads query.kind on its StashDB scene path
           kind: "scene",
           performer: reference.id,
           page,

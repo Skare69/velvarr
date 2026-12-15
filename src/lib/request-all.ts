@@ -53,6 +53,7 @@ export type RequestAllPlan = {
 function asMedia(ref: CatalogReference): MediaReference | null {
   if (!isDeliverableMedia(ref)) return null;
   const { provider, kind, id } = ref;
+  // Stryker disable next-line ConditionalExpression -- isDeliverableMedia above already guarantees kind is movie or scene
   return kind === "movie" || kind === "scene" ? { provider, kind, id } : null;
 }
 
@@ -102,6 +103,7 @@ export type RequestAllResult = {
 
 function errorCode(e: unknown): string | undefined {
   if (typeof e !== "object" || e === null || !("code" in e)) return undefined;
+  // Stryker disable next-line ConditionalExpression -- a non-string code can never match request_exists or request_limit
   return typeof e.code === "string" ? e.code : undefined;
 }
 

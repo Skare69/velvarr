@@ -65,6 +65,19 @@ const TAG_ALPHA = "12121212-1212-4121-8121-121212121212"; // TPDB numeric 201
 const TAG_ZEBRA = "23232323-2323-4232-8232-232323232323"; // TPDB numeric 202
 const TAG_MANGO = "34343434-3434-4343-8343-343434343434"; // TPDB numeric 203
 
+// Deterministic uuid-shaped ids for generated fixtures: the 12-digit tail
+// sorts lexicographically in numeric order, so ref-key order is predictable.
+const seqUuid = (prefix: string, n: number) =>
+  `${prefix}-${String(n).padStart(12, "0")}`;
+
+// Extra identities for the triage pins below.
+const SRC_PERF = "45454545-4545-4454-8454-454545454545"; // source credit (tie-break)
+const HIGH_ZED = "ee660000-0000-4000-8000-000000000001"; // "Zed": key sorts after LOW_ZED
+const LOW_ZED = "aa660000-0000-4000-8000-000000000002"; // "Zed": key sorts before HIGH_ZED
+const DANA_MANY = "3c3c3c3c-3c3c-4c3c-8c3c-3c3c3c3c3c3c"; // "Dana": two films
+const DANA_ONE = "4d4d4d4d-4d4d-4d4d-8d4d-4d4d4d4d4d4d"; // "Dana": one film
+const PAGING_PERF = "7e7e7e7e-7e7e-4e7e-8e7e-7e7e7e7e7e7e"; // page-indexed filmography fixture
+
 // Performer co-appearance fixtures.
 const PERF_ID = "12341234-1234-4123-8123-123412341234";
 const PA = "a0a0a0a0-a0a0-4a0a-8a0a-a0a0a0a0a0a0"; // Abra: 3 co-appearances
@@ -180,10 +193,21 @@ let scenesReply: unknown = {
 // The StashDB scene a stash-source test reads as its source detail
 // (data.findScene); null until a test sets it.
 let findSceneReply: unknown = { findScene: null };
+// The native exact-term tag search (searchTag) the counterpart pairing
+// falls back to when the listing walk cannot prove absence; the default
+// empty answer pairs nothing and keeps the stash side out of the rail.
+let searchTagReply: unknown = [];
 let filmography: unknown[] = [];
 let filmographyLinks: unknown = {};
 let filmographyCalls = 0;
 let filmographyFailAfter = 0;
+// Page-indexed filmography for the paging-contract fixture (PAGING_PERF);
+// a missing page serves no rows and no continuation link.
+let pagedFilmography: Record<number, unknown[]> = {};
+let pagedHasMore: Record<number, boolean> = {};
+// When true, the TPDB tag listing answers 500 so the counterpart lookup
+// rejects (the StashDB-source counterpart failure case).
+let tagsDown = false;
 
 beforeEach(() => {
   sourceBody = sourceDetail();
@@ -193,10 +217,14 @@ beforeEach(() => {
   };
   scenesReply = { queryScenes: { count: 1, scenes: [stashSceneRow()] } };
   findSceneReply = { findScene: null };
+  searchTagReply = [];
   filmography = [];
   filmographyLinks = {};
   filmographyCalls = 0;
   filmographyFailAfter = 0;
+  pagedFilmography = {};
+  pagedHasMore = {};
+  tagsDown = false;
 });
 
 const handler: FixtureHandler = (req, res, body) => {
@@ -206,6 +234,9 @@ const handler: FixtureHandler = (req, res, body) => {
   }
   if (req.method === "GET" && path === "/movies") {
     return sendJson(res, 200, { data: listing, links: {}, meta: {} });
+  }
+  if (req.method === "GET" && path === "/tags" && tagsDown) {
+    return sendJson(res, 500, { error: "down" });
   }
   if (req.method === "GET" && path === "/tags") {
     return sendJson(res, 200, { data: [ROMANCE, COMEDY], links: {}, meta: {} });
@@ -230,12 +261,40 @@ const handler: FixtureHandler = (req, res, body) => {
   if (req.method === "GET" && path === `/performers/${DOWN_ID}/movies`) {
     return sendJson(res, 500, { error: "down" });
   }
+  if (req.method === "GET" && path === `/performers/${PAGING_PERF}/movies`) {
+    const page = Number(queryOf(req.url ?? "").get("page") ?? "1");
+    return sendJson(res, 200, {
+      data: pagedFilmography[page] ?? [],
+      links:
+        pagedHasMore[page] === true
+          ? { next: `/performers/${PAGING_PERF}/movies?page=${page + 1}` }
+          : {},
+      meta: {},
+    });
+  }
   if (req.method === "POST" && path === "/graphql") {
     const parsed: { query?: string } = JSON.parse(body);
     // The counterpart lookup reads the complete listing (the vocabulary
     // the pairing filters to exact normalized equality).
     if ((parsed.query ?? "").includes("queryTags")) {
       return sendJson(res, 200, { data: queryTagsReply });
+    }
+    // The native exact-term tag search. Two concurrent counterpart lookups
+    // share one aliased batch (s0: searchTag ... s1: searchTag), and the
+    // module reads each alias's value directly; a lone lookup sends the
+    // plain query and reads data.searchTag.
+    if ((parsed.query ?? "").includes("searchTag")) {
+      const aliases = [
+        ...(parsed.query ?? "").matchAll(/\b(s\d+): searchTag/g),
+      ].map((m) => m[1]!);
+      if (aliases.length === 0) {
+        return sendJson(res, 200, { data: { searchTag: searchTagReply } });
+      }
+      return sendJson(res, 200, {
+        data: Object.fromEntries(
+          aliases.map((alias) => [alias, searchTagReply]),
+        ),
+      });
     }
     if ((parsed.query ?? "").includes("findScene")) {
       return sendJson(res, 200, { data: findSceneReply });
@@ -549,6 +608,29 @@ test("a source outage is visible as an upstream error", async () => {
   });
 });
 
+test("a source outage keeps the tags ranking and canRank false", async () => {
+  await withFx(async () => {
+    const result = await relatedTitles(
+      { provider: "tpdb", kind: "movie", id: DOWN_ID },
+      [],
+    );
+    assert.equal(result.ranking, "tags");
+    assert.equal(result.canRank, false);
+  });
+});
+
+test("a missing source keeps the tags ranking and canRank false", async () => {
+  await withFx(async () => {
+    const result = await relatedTitles(
+      { provider: "tpdb", kind: "movie", id: MISSING_ID },
+      [],
+    );
+    assert.equal(result.ranking, "tags");
+    assert.equal(result.canRank, false);
+    assert.equal(result.errors[0]!.code, "not_found");
+  });
+});
+
 test("a failed counterpart source keeps its error next to the surviving candidates", async () => {
   await withFx(async () => {
     scenesReply = { data: null };
@@ -587,6 +669,302 @@ test("a failed counterpart tag listing names the provider and keeps the source-s
     assert.equal(result.errors.length, 1);
     assert.equal(result.errors[0]!.provider, "stashdb");
     assert.equal(result.errors[0]!.code, "upstream_bad_response");
+  });
+});
+
+test("a source without provider tags returns exactly the bare empty shape", async () => {
+  await withFx(async (fx) => {
+    sourceBody = movieRow(SOURCE_ID, "Untagged", [], STUDIO_ID);
+    const result = await relatedTitles(movieRef(SOURCE_ID), []);
+    // The early empty carries no canRefine key: the affordance appears only
+    // when the function reaches its full return shape.
+    assert.deepEqual(result, {
+      items: [],
+      ranking: "tags",
+      canRank: false,
+      errors: [],
+    });
+    assert.ok(fx.log.every((r) => pathOf(r.url) !== "/movies"));
+    assert.ok(fx.log.every((r) => pathOf(r.url) !== "/graphql"));
+  });
+});
+
+test("the seed tags cap at eight: a ninth tag adds no candidates", async () => {
+  await withFx(async () => {
+    const filler = (n: number) =>
+      tpdbTag(400 + n, seqUuid("ff880000-0000-4000-8000", n), `Filler ${n}`);
+    const ninth = tpdbTag(
+      409,
+      seqUuid("ff880000-0000-4000-8000", 9),
+      "Ninth Tag",
+    );
+    // Eight uuid seed tags, then a ninth: only the first eight may seed the
+    // rail, so a candidate carrying only the ninth tag stays out.
+    sourceBody = movieRow(
+      SOURCE_ID,
+      "Source Title",
+      [
+        ROMANCE,
+        filler(1),
+        filler(2),
+        filler(3),
+        filler(4),
+        filler(5),
+        filler(6),
+        filler(7),
+        ninth,
+      ],
+      STUDIO_ID,
+    );
+    listing = [
+      movieRow(SOURCE_ID, "Source Title", [ROMANCE, filler(1)], STUDIO_ID),
+      movieRow(seqUuid("aa990000-0000-4000-8000", 1), "Ninth Only", [ninth]),
+    ];
+    const result = await relatedTitles(movieRef(SOURCE_ID), []);
+    assert.deepEqual(result.errors, []);
+    // Romance pairs with the stash tag, so the scene rides the rail; the
+    // ninth tag is not a seed and its only candidate never ranks.
+    assert.deepEqual(ids(result.items), [SCENE_ID]);
+  });
+});
+
+test("a source whose seed tags carry no uuids runs no unfiltered candidate search", async () => {
+  await withFx(async (fx) => {
+    // TPDB's numeric tag ids map to String(t.id); none of them is a uuid, so
+    // there is no honest same-source tag search — an explicit empty beats an
+    // unfiltered popularity page.
+    sourceBody = movieRow(
+      SOURCE_ID,
+      "Source Title",
+      [numericTag(305, "Legacy")],
+      STUDIO_ID,
+    );
+    const result = await relatedTitles(movieRef(SOURCE_ID), []);
+    assert.deepEqual(result, {
+      items: [],
+      ranking: "tags",
+      canRank: false,
+      canRefine: false,
+      errors: [],
+    });
+    assert.ok(fx.log.every((r) => pathOf(r.url) !== "/movies"));
+    assert.ok(
+      !fx.log.some(
+        (r) => pathOf(r.url) === "/graphql" && r.body.includes("queryScenes"),
+      ),
+    );
+  });
+});
+
+test("a StashDB source whose seed tags carry no uuids runs no unfiltered scene search", async () => {
+  await withFx(async (fx) => {
+    findSceneReply = {
+      findScene: {
+        ...stashSceneRow(),
+        id: STASH_SRC,
+        title: "Source Scene",
+        // A numeric tag id maps to String(id): not a uuid, so the
+        // same-source scene search never runs.
+        tags: [{ id: 42, name: "Spacer" }],
+      },
+    };
+    const result = await relatedTitles(sceneRef(STASH_SRC), []);
+    assert.deepEqual(result, {
+      items: [],
+      ranking: "tags",
+      canRank: false,
+      canRefine: false,
+      errors: [],
+    });
+    assert.ok(
+      !fx.log.some(
+        (r) => pathOf(r.url) === "/graphql" && r.body.includes("queryScenes"),
+      ),
+    );
+    assert.ok(fx.log.every((r) => pathOf(r.url) !== "/movies"));
+  });
+});
+
+test("a StashDB scene source sends its own uuid tags in the same-source scene search", async () => {
+  await withFx(async (fx) => {
+    findSceneReply = {
+      findScene: {
+        ...stashSceneRow(),
+        id: STASH_SRC,
+        title: "Source Scene",
+        tags: [{ id: STASH_TAG_ID, name: "Spacer" }],
+      },
+    };
+    scenesReply = {
+      queryScenes: {
+        count: 2,
+        scenes: [
+          {
+            ...stashSceneRow(),
+            id: STASH_SCENE_A,
+            title: "Spacer One",
+            tags: [{ id: STASH_TAG_ID, name: "Spacer" }],
+          },
+          {
+            ...stashSceneRow(),
+            id: STASH_SCENE_B,
+            title: "Spacer Two",
+            tags: [{ id: STASH_TAG_ID, name: "Spacer" }],
+          },
+        ],
+      },
+    };
+    const result = await relatedTitles(sceneRef(STASH_SRC), []);
+    assert.deepEqual([...ids(result.items)].sort(), [
+      STASH_SCENE_A,
+      STASH_SCENE_B,
+    ]);
+    const stashReq = fx.log.find(
+      (r) => pathOf(r.url) === "/graphql" && r.body.includes("queryScenes"),
+    );
+    assert.ok(stashReq);
+    const payload: {
+      variables: { f: { tags: { value: string[]; modifier: string } } };
+    } = JSON.parse(stashReq.body);
+    assert.deepEqual(payload.variables.f.tags, {
+      value: [STASH_TAG_ID],
+      modifier: "INCLUDES",
+    });
+  });
+});
+
+test("a failed counterpart tag listing from a StashDB source names tpdb", async () => {
+  await withFx(async () => {
+    findSceneReply = {
+      findScene: {
+        ...stashSceneRow(),
+        id: STASH_SRC,
+        title: "Source Scene",
+        tags: [{ id: STASH_TAG_ID, name: "Romance" }],
+      },
+    };
+    tagsDown = true;
+    const result = await relatedTitles(sceneRef(STASH_SRC), []);
+    // The same-source rail still fills; the counterpart outage is named
+    // against the provider it came from.
+    assert.deepEqual(ids(result.items), [SCENE_ID]);
+    assert.equal(result.errors.length, 1);
+    assert.equal(result.errors[0]!.provider, "tpdb");
+    assert.equal(result.errors[0]!.code, "upstream_unavailable");
+  });
+});
+
+test("the rail keeps exactly one entry per reference id", async () => {
+  await withFx(async () => {
+    const result = await relatedTitles(movieRef(SOURCE_ID), []);
+    const railIds = ids(result.items);
+    assert.deepEqual(railIds, TAG_ORDER);
+    assert.equal(new Set(railIds).size, railIds.length);
+  });
+});
+
+test("a shared native performer credit wins the tie over reference order", async () => {
+  await withFx(async () => {
+    sourceBody = movieRow(
+      SOURCE_ID,
+      "Source Title",
+      [ROMANCE, COMEDY],
+      STUDIO_ID,
+      [],
+      [{ id: SRC_PERF, name: "Abra" }],
+    );
+    queryTagsReply = { queryTags: { count: 0, tags: [] } };
+    listing = [
+      movieRow(
+        SOURCE_ID,
+        "Source Title",
+        [ROMANCE, COMEDY],
+        STUDIO_ID,
+        [],
+        [{ id: SRC_PERF, name: "Abra" }],
+      ),
+      movieRow(MOVIE_TWO, "No Credit", [ROMANCE]),
+      movieRow(
+        MOVIE_BOOST,
+        "Credit Shared",
+        [ROMANCE],
+        OTHER_STUDIO,
+        [],
+        [{ id: SRC_PERF, name: "Abra" }],
+      ),
+    ];
+    const result = await relatedTitles(movieRef(SOURCE_ID), []);
+    assert.deepEqual(result.errors, []);
+    // Both candidates share one tag; the credit link lifts MOVIE_BOOST above
+    // the lower reference key of MOVIE_TWO.
+    assert.deepEqual(ids(result.items), [MOVIE_BOOST, MOVIE_TWO]);
+  });
+});
+
+test("a source without a studio still fills the rail by shared tags", async () => {
+  await withFx(async () => {
+    sourceBody = {
+      ...movieRow(SOURCE_ID, "Source Title", [ROMANCE, COMEDY]),
+      site: null,
+    };
+    const result = await relatedTitles(movieRef(SOURCE_ID), []);
+    assert.deepEqual(result.errors, []);
+    // No studio or credit reference exists on the source side, so every
+    // sameCompany flag reads false and the reference key orders the ties.
+    assert.deepEqual(ids(result.items), [
+      MOVIE_TWO,
+      MOVIE_BOOST,
+      MOVIE_HIDDEN,
+      SCENE_ID,
+      MOVIE_ONE,
+    ]);
+  });
+});
+
+test("the related rail caps at twenty-four candidates", async () => {
+  await withFx(async () => {
+    queryTagsReply = { queryTags: { count: 0, tags: [] } };
+    listing = [
+      movieRow(SOURCE_ID, "Source Title", [ROMANCE, COMEDY], STUDIO_ID),
+      ...Array.from({ length: 26 }, (_, i) =>
+        movieRow(
+          seqUuid("aaaa0000-0000-4000-8000", i + 1),
+          `Candidate ${i + 1}`,
+          [ROMANCE],
+        ),
+      ),
+    ];
+    const result = await relatedTitles(movieRef(SOURCE_ID), []);
+    assert.deepEqual(result.errors, []);
+    const railIds = ids(result.items);
+    assert.equal(railIds.length, 24);
+    // All candidates tie on one shared tag, so the reference key keeps the
+    // first twenty-four and drops the two highest keys.
+    assert.deepEqual(
+      railIds,
+      Array.from({ length: 24 }, (_, i) =>
+        seqUuid("aaaa0000-0000-4000-8000", i + 1),
+      ),
+    );
+  });
+});
+
+test("equal-scoring candidates order by reference key, not insertion order", async () => {
+  await withFx(async () => {
+    queryTagsReply = { queryTags: { count: 0, tags: [] } };
+    listing = [
+      movieRow(SOURCE_ID, "Source Title", [ROMANCE, COMEDY], STUDIO_ID),
+      movieRow(seqUuid("dd770000-0000-4000-8000", 1), "High Key", [ROMANCE]),
+      movieRow(seqUuid("aa770000-0000-4000-8000", 2), "Low Key", [ROMANCE]),
+    ];
+    const result = await relatedTitles(movieRef(SOURCE_ID), []);
+    assert.deepEqual(result.errors, []);
+    // The high key enters the listing first; the key tie-break still reads
+    // ascending.
+    assert.deepEqual(ids(result.items), [
+      seqUuid("aa770000-0000-4000-8000", 2),
+      seqUuid("dd770000-0000-4000-8000", 1),
+    ]);
   });
 });
 
@@ -748,6 +1126,79 @@ test("outage, incomplete, and out-of-range jev answers all preserve the determin
       }
     }
     delete process.env.TYPESAFE_API_KEY;
+  });
+});
+
+test("a jev rerank sends exact descriptor values: tag names, studio only when present, year only past 1900", async () => {
+  await withFx(async () => {
+    process.env.TYPESAFE_API_KEY = TS_KEY;
+    queryTagsReply = { queryTags: { count: 0, tags: [] } };
+    listing = [
+      movieRow(SOURCE_ID, "Source Title", [ROMANCE, COMEDY], STUDIO_ID),
+      movieRow(MOVIE_TWO, "Dated Two", [ROMANCE], OTHER_STUDIO),
+      { ...movieRow(MOVIE_ONE, "Studioless", [ROMANCE]), site: null },
+      {
+        ...movieRow(MOVIE_BOOST, "Old Film", [ROMANCE], OTHER_STUDIO),
+        date: "1900-06-01",
+      },
+      {
+        ...movieRow(MOVIE_HIDDEN, "No Date", [ROMANCE], OTHER_STUDIO),
+        date: null,
+      },
+    ];
+    const answers = {
+      c0: scoreAnswer(1),
+      c1: scoreAnswer(1),
+      c2: scoreAnswer(1),
+      c3: scoreAnswer(1),
+    };
+    const calls: unknown[] = [];
+    const restore = stubTypeSafe(
+      () =>
+        new Response(JSON.stringify({ answers }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      calls,
+    );
+    try {
+      const result = await relatedTitles(movieRef(SOURCE_ID), [], {
+        rank: "jev",
+        providers: { typesafeApiKey: TS_KEY },
+      });
+      assert.equal(result.ranking, "jev");
+      assert.equal(result.canRank, true);
+      assert.equal(calls.length, 1);
+      const payload = calls[0] as {
+        state: {
+          source: Record<string, unknown>;
+          candidates: Record<string, unknown>[];
+        };
+      };
+      assert.deepEqual(payload.state.source, {
+        title: "Source Title",
+        tags: ["Romance", "Comedy"],
+        studio: "Studio One",
+        year: 2023,
+      });
+      // Equal one-tag candidates tie, so the reference key orders them.
+      // The studio-less candidate carries no studio key; a 1900 release and
+      // a missing date carry no year key (never null, never 1900).
+      assert.deepEqual(payload.state.candidates, [
+        {
+          title: "Dated Two",
+          tags: ["Romance"],
+          studio: "Other Studio",
+          year: 2023,
+        },
+        { title: "Studioless", tags: ["Romance"], year: 2023 },
+        { title: "Old Film", tags: ["Romance"], studio: "Other Studio" },
+        { title: "No Date", tags: ["Romance"], studio: "Other Studio" },
+      ]);
+    } finally {
+      restore();
+      delete process.env.TYPESAFE_API_KEY;
+    }
   });
 });
 
@@ -947,6 +1398,249 @@ test("related performers refuse non-performer references", async () => {
   });
 });
 
+test("co-appearance counts rank descending regardless of scan order", async () => {
+  await withFx(async () => {
+    const partner = (n: number) => ({
+      id: seqUuid("bb220000-0000-4000-8000", n),
+      name: `Partner ${n}`,
+    });
+    filmography = [
+      movieRow(
+        SOURCE_ID,
+        "Film One",
+        [],
+        OTHER_STUDIO,
+        [],
+        [{ id: PERF_ID, name: "Self" }, partner(1)],
+      ),
+      movieRow(
+        MOVIE_TWO,
+        "Film Two",
+        [],
+        OTHER_STUDIO,
+        [],
+        [{ id: PERF_ID, name: "Self" }, partner(1), partner(2)],
+      ),
+      movieRow(
+        MOVIE_ONE,
+        "Film Three",
+        [],
+        OTHER_STUDIO,
+        [],
+        [{ id: PERF_ID, name: "Self" }, partner(1), partner(2), partner(3)],
+      ),
+    ];
+    const result = await relatedPerformers(performerRef("tpdb", PERF_ID), []);
+    assert.deepEqual(result.errors, []);
+    // Three, two, one co-appearances: the count decides, never the scan.
+    assert.deepEqual(
+      result.items.map((d) => [d.reference.id, d.title]),
+      [
+        [seqUuid("bb220000-0000-4000-8000", 1), "Partner 1"],
+        [seqUuid("bb220000-0000-4000-8000", 2), "Partner 2"],
+        [seqUuid("bb220000-0000-4000-8000", 3), "Partner 3"],
+      ],
+    );
+  });
+});
+
+test("co-appearance counts decide before names, even for identical names", async () => {
+  await withFx(async () => {
+    filmography = [
+      movieRow(
+        SOURCE_ID,
+        "Film One",
+        [],
+        OTHER_STUDIO,
+        [],
+        [
+          { id: PERF_ID, name: "Self" },
+          { id: DANA_MANY, name: "Dana" },
+          { id: DANA_ONE, name: "Dana" },
+        ],
+      ),
+      movieRow(
+        MOVIE_TWO,
+        "Film Two",
+        [],
+        OTHER_STUDIO,
+        [],
+        [
+          { id: PERF_ID, name: "Self" },
+          { id: DANA_MANY, name: "Dana" },
+        ],
+      ),
+    ];
+    const result = await relatedPerformers(performerRef("tpdb", PERF_ID), []);
+    assert.deepEqual(result.errors, []);
+    // Two Danas: the two-film Dana ranks first even though the names are
+    // equal, so the name branch must stay behind the count branch.
+    assert.deepEqual(
+      result.items.map((d) => d.reference.id),
+      [DANA_MANY, DANA_ONE],
+    );
+  });
+});
+
+test("the performers rail caps at twenty-four partners", async () => {
+  await withFx(async () => {
+    filmography = Array.from({ length: 25 }, (_, i) =>
+      movieRow(
+        seqUuid("cc330000-0000-4000-8000", i + 1),
+        `Film ${i + 1}`,
+        [],
+        OTHER_STUDIO,
+        [],
+        [
+          { id: PERF_ID, name: "Self" },
+          {
+            id: seqUuid("dd440000-0000-4000-8000", i + 1),
+            name: `P${String(i + 1).padStart(2, "0")}`,
+          },
+        ],
+      ),
+    );
+    const result = await relatedPerformers(performerRef("tpdb", PERF_ID), []);
+    assert.deepEqual(result.errors, []);
+    const railIds = result.items.map((d) => d.reference.id);
+    assert.equal(railIds.length, 24);
+    // All partners tie at one co-appearance, so the name order keeps
+    // P01..P24 and drops P25.
+    assert.ok(!railIds.includes(seqUuid("dd440000-0000-4000-8000", 25)));
+    assert.deepEqual(
+      railIds,
+      Array.from({ length: 24 }, (_, i) =>
+        seqUuid("dd440000-0000-4000-8000", i + 1),
+      ),
+    );
+  });
+});
+
+test("performers with the same count and name order by reference key", async () => {
+  await withFx(async () => {
+    filmography = [
+      movieRow(
+        SOURCE_ID,
+        "Film One",
+        [],
+        OTHER_STUDIO,
+        [],
+        [
+          { id: PERF_ID, name: "Self" },
+          { id: HIGH_ZED, name: "Zed" },
+        ],
+      ),
+      movieRow(
+        MOVIE_TWO,
+        "Film Two",
+        [],
+        OTHER_STUDIO,
+        [],
+        [
+          { id: PERF_ID, name: "Self" },
+          { id: LOW_ZED, name: "Zed" },
+        ],
+      ),
+    ];
+    const result = await relatedPerformers(performerRef("tpdb", PERF_ID), []);
+    assert.deepEqual(result.errors, []);
+    // Equal count and equal name leave the reference key: the higher key
+    // was inserted first, and the key order still reads ascending.
+    assert.deepEqual(
+      result.items.map((d) => d.reference.id),
+      [LOW_ZED, HIGH_ZED],
+    );
+  });
+});
+
+test("performer rail items carry the bare detail shape without an image", async () => {
+  await withFx(async () => {
+    scenesReply = {
+      queryScenes: {
+        count: 1,
+        scenes: [
+          {
+            ...stashSceneRow(),
+            performers: [
+              {
+                as: null,
+                performer: { id: STASH_PERF, name: "Stash Self", images: [] },
+              },
+              {
+                as: null,
+                performer: { id: STASH_P2, name: "Stash Partner", images: [] },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const result = await relatedPerformers(
+      performerRef("stashdb", STASH_PERF),
+      [],
+    );
+    assert.deepEqual(result.errors, []);
+    // No imageUrl key appears when the credit has no image, and the five
+    // always-empty arrays stay empty.
+    assert.deepEqual(result.items, [
+      {
+        reference: { provider: "stashdb", kind: "performer", id: STASH_P2 },
+        title: "Stash Partner",
+        credits: [],
+        tags: [],
+        related: [],
+        links: [],
+        aliases: [],
+      },
+    ]);
+  });
+});
+
+test("a credited performer image surfaces as the rail item's imageUrl", async () => {
+  await withFx(async () => {
+    scenesReply = {
+      queryScenes: {
+        count: 1,
+        scenes: [
+          {
+            ...stashSceneRow(),
+            performers: [
+              {
+                as: null,
+                performer: { id: STASH_PERF, name: "Stash Self", images: [] },
+              },
+              {
+                as: null,
+                performer: {
+                  id: STASH_P2,
+                  name: "Stash Partner",
+                  images: [
+                    {
+                      url: "https://stashdb.org/images/dd550000-0000-4000-8000-000000000001.jpg",
+                      width: 640,
+                      height: 360,
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const result = await relatedPerformers(
+      performerRef("stashdb", STASH_PERF),
+      [],
+    );
+    assert.deepEqual(result.errors, []);
+    assert.equal(
+      result.items[0]!.imageUrl,
+      "https://stashdb.org/images/dd550000-0000-4000-8000-000000000001.jpg",
+    );
+    assert.deepEqual(result.items[0]!.credits, []);
+  });
+});
+
 // --- performer tags overview ---
 
 test("performer tags count tags across visible filmography only", async () => {
@@ -996,6 +1690,48 @@ test("performer tags break equal counts by name, not scan order", async () => {
       { name: "Mango", count: 1, id: TAG_MANGO },
       { name: "Zebra", count: 1, id: TAG_ZEBRA },
     ]);
+  });
+});
+
+test("the tag overview caps at two hundred tags", async () => {
+  await withFx(async () => {
+    // One page of 24 films with nine distinct tags each: 216 distinct tags
+    // clear the 200-tag display cap in a single scan.
+    filmography = Array.from({ length: 24 }, (_, i) =>
+      movieRow(
+        seqUuid("cc550000-0000-4000-8000", i + 1),
+        `Cap Film ${i + 1}`,
+        Array.from({ length: 9 }, (_, j) =>
+          tpdbTag(
+            i * 9 + j + 1,
+            seqUuid("ff660000-0000-4000-8000", i * 9 + j + 1),
+            `Tag ${i * 9 + j + 1}`,
+          ),
+        ),
+      ),
+    );
+    const result = await performerTags(performerRef("tpdb", PERF_ID), []);
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.scanned, 24);
+    assert.equal(result.capped, false);
+    assert.equal(result.tags.length, 200);
+  });
+});
+
+test("performer tags walk forward page by page and never refetch an earlier page", async () => {
+  await withFx(async () => {
+    const row = movieRow(SOURCE_ID, "Film One", [ROMANCE]);
+    pagedFilmography = { 0: [row], 1: [row], 2: [] };
+    pagedHasMore = { 1: true };
+    const result = await performerTags(performerRef("tpdb", PAGING_PERF), []);
+    assert.deepEqual(result.errors, []);
+    // Page one continues to page two, which is empty and ends the scan.
+    // Page zero is never requested, so the row counts once.
+    assert.deepEqual(result.tags, [
+      { name: "Romance", count: 1, id: TAG_ROMANCE },
+    ]);
+    assert.equal(result.scanned, 1);
+    assert.equal(result.capped, false);
   });
 });
 
@@ -1099,6 +1835,121 @@ test("performer tags refuse non-performer references", async () => {
     await assert.rejects(
       performerTags({ provider: "tpdb", kind: "movie", id: SOURCE_ID }, []),
       appError(400, "invalid_reference"),
+    );
+  });
+});
+
+// --- duplicate rows and long ties ---
+
+// A tag-sharing movie whose listing rows repeat with the uuid's letters
+// flipped to upper case: the provider dedupe keys on the raw row id, so
+// both rows map to details and only the rail's case-folded seen set can
+// collapse them.
+const CASE_DUP_A = "ab222222-2222-4222-8222-222222222222";
+const CASE_DUP_B = "AB222222-2222-4222-8222-222222222222";
+
+test("a listing row repeated in another uuid case still fills the rail once", async () => {
+  await withFx(async () => {
+    queryTagsReply = { queryTags: { count: 0, tags: [] } };
+    listing = [
+      movieRow(SOURCE_ID, "Source Title", [ROMANCE, COMEDY], STUDIO_ID),
+      movieRow(CASE_DUP_A, "Case Dup", [ROMANCE, COMEDY]),
+      movieRow(CASE_DUP_B, "Case Dup", [ROMANCE, COMEDY]),
+    ];
+    const result = await relatedTitles(movieRef(SOURCE_ID), []);
+    assert.deepEqual(result.errors, []);
+    // One reference is one entry: the first listing row wins, the
+    // case-folded twin never joins the rail.
+    assert.deepEqual(ids(result.items), [CASE_DUP_A]);
+  });
+});
+
+// Partners whose filmography rows scan in ascending count order, so the
+// first-seen partner ends with the fewest co-appearances. The uuid tail
+// follows first-seen order, not film count.
+const ONE_FILM = seqUuid("ff660000-0000-4000-8000", 1); // "Lou": one film
+const THREE_FILM = seqUuid("ff660000-0000-4000-8000", 2); // "Mia": three films
+const TWO_FILM = seqUuid("ff660000-0000-4000-8000", 3); // "Hal": two films
+
+test("a first-seen partner with the fewest co-appearances still ranks last", async () => {
+  await withFx(async () => {
+    const self = { id: PERF_ID, name: "Self" };
+    filmography = [
+      movieRow(
+        SOURCE_ID,
+        "Film One",
+        [],
+        OTHER_STUDIO,
+        [],
+        [self, { id: ONE_FILM, name: "Lou" }],
+      ),
+      movieRow(
+        MOVIE_TWO,
+        "Film Two",
+        [],
+        OTHER_STUDIO,
+        [],
+        [self, { id: THREE_FILM, name: "Mia" }],
+      ),
+      movieRow(
+        MOVIE_ONE,
+        "Film Three",
+        [],
+        OTHER_STUDIO,
+        [],
+        [self, { id: THREE_FILM, name: "Mia" }, { id: TWO_FILM, name: "Hal" }],
+      ),
+      movieRow(
+        MOVIE_BOOST,
+        "Film Four",
+        [],
+        OTHER_STUDIO,
+        [],
+        [self, { id: THREE_FILM, name: "Mia" }, { id: TWO_FILM, name: "Hal" }],
+      ),
+    ];
+    const result = await relatedPerformers(performerRef("tpdb", PERF_ID), []);
+    assert.deepEqual(result.errors, []);
+    // The count map fills in first-seen order, and that order runs one,
+    // three, two co-appearances: the rail reads descending by count, so
+    // the earliest-seen one-film partner ranks last.
+    assert.deepEqual(
+      result.items.map((d) => d.reference.id),
+      [THREE_FILM, TWO_FILM, ONE_FILM],
+    );
+  });
+});
+
+test("a rail of thirteen equal count-and-name partners reads ascending by reference key", async () => {
+  await withFx(async () => {
+    const self = { id: PERF_ID, name: "Self" };
+    // Every partner ties on one co-appearance and the name Zed, so the
+    // reference key decides every pair. The rows list the partners in a
+    // fixed shuffle that is neither ascending nor descending by key; the
+    // rail must read ascending by reference key exactly.
+    filmography = Array.from({ length: 13 }, (_, i) =>
+      movieRow(
+        seqUuid("bb990000-0000-4000-8000", i + 1),
+        `Film ${i + 1}`,
+        [],
+        OTHER_STUDIO,
+        [],
+        [
+          self,
+          {
+            id: seqUuid("ee550000-0000-4000-8000", ((i * 5) % 13) + 1),
+            name: "Zed",
+          },
+        ],
+      ),
+    );
+    const result = await relatedPerformers(performerRef("tpdb", PERF_ID), []);
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(
+      result.items.map((d) => d.reference.id),
+      Array.from({ length: 13 }, (_, i) =>
+        seqUuid("ee550000-0000-4000-8000", i + 1),
+      ),
     );
   });
 });

@@ -18414,6 +18414,42 @@ test("rate budget: endless grid scroll pays one token a page, not one per chunk"
   }
 });
 
+test("rate budget: the cap evicts the one refilled slot for a newcomer and deletes it", (t) => {
+  // One slot idles a refill window into a full RATE_BURST (idle-0) while
+  // the other 255 stay live at RATE_BURST - 1, so the newcomer's scan has
+  // exactly one evictable candidate. The newcomer receives exactly a fresh
+  // RATE_BURST, and the eviction must also DELETE the stolen slot:
+  // idle-0's next charge must then be refused (no refilled slot is left to
+  // evict) instead of riding the full bucket the scan failed to remove.
+  t.mock.timers.enable({ apis: ["Date"] });
+  const throwsRateLimited = (error: unknown) =>
+    error instanceof AppError &&
+    error.status === 429 &&
+    error.code === "rate_limited" &&
+    error.message === "Too many requests; slow down and try again shortly.";
+  for (let i = 0; i < RATE_BUCKETS_CAP; i++) chargeRateBudget(`idle-${i}`);
+  t.mock.timers.tick(1_000);
+  for (let i = 1; i < RATE_BUCKETS_CAP; i++) chargeRateBudget(`idle-${i}`);
+  chargeRateBudget("newcomer");
+  for (let i = 1; i < RATE_BURST; i++) chargeRateBudget("newcomer");
+  assert.throws(() => chargeRateBudget("idle-0"), throwsRateLimited);
+});
+
+test("rate budget: the drained-bucket refusal pins its exact message", (t) => {
+  // Frozen clock: one account drains to exactly zero and the next charge
+  // is refused with the same AppError copy the cap refusal carries.
+  t.mock.timers.enable({ apis: ["Date"] });
+  for (let i = 0; i < RATE_BURST; i++) chargeRateBudget("drained-copy");
+  assert.throws(
+    () => chargeRateBudget("drained-copy"),
+    (error: unknown) =>
+      error instanceof AppError &&
+      error.status === 429 &&
+      error.code === "rate_limited" &&
+      error.message === "Too many requests; slow down and try again shortly.",
+  );
+});
+
 test("rate budget: the FIFO cap evicts only refilled buckets, never a drained one", (t) => {
   // Frozen clock: no refill can land mid-flood, so every live bucket holds
   // exactly RATE_BURST - 1 and the drained one holds 0. The map is

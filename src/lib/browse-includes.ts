@@ -111,6 +111,7 @@ export function resolveIncludeCriteria(
   // Every term must expand completely and natively, or the whole group
   // filters locally: an incomplete, capped or empty expansion must never
   // ride a union criterion under claimed-exact totals.
+  // Stryker disable next-line ConditionalExpression,EqualityOperator -- complete empty expansions already returned as provablyEmpty above
   if (!expansions.every((e) => e.complete && !e.dropped && e.ids.length > 0)) {
     return {
       allOf: [...anchoredIds],

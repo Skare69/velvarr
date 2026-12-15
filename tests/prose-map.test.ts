@@ -16,6 +16,7 @@ import {
   type ProseNote,
   type ProseSearchResult,
 } from "../src/lib/prose-map.ts";
+import type { MissedTag } from "../src/lib/prose-repair.ts";
 import { SORT_KEYS } from "../src/lib/sorts.ts";
 import { parseBrowseQuery, planBrowseSides } from "../src/server/browse.ts";
 
@@ -1713,4 +1714,939 @@ test("property: a mapped draft yields only browse keys that Browse accepts, each
       }
     }),
   );
+});
+
+// --- mutation-gate killer tests (VELV-362 triage) ---
+// Each test pins an exact original behavior whose mutant survived the gate.
+
+test("tag ids that only contain a UUID cannot anchor, so both words stay free text", async () => {
+  const result = await run(
+    "blonde redhead",
+    "all",
+    draft({
+      include: [
+        { alternatives: [c("blonde")] },
+        { alternatives: [c("redhead")] },
+      ],
+    }),
+    fakeLookups({
+      tags: {
+        tpdb: [
+          { id: `junk${T(1)}`, name: "Blonde" },
+          { id: `${T(2)}junk`, name: "Redhead" },
+        ],
+        stashdb: [
+          { id: S(1), name: "blonde" },
+          { id: S(2), name: "Redhead" },
+        ],
+      },
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ include: [{ name: "blonde" }, { name: "redhead" }] }),
+  );
+  assert.deepEqual(result.notes, []);
+});
+
+test("uncited scene and all type notes name the tab in words", async () => {
+  const scene = await run(
+    "unrelated prose",
+    "all",
+    draft({ type: { value: "scene", source: "dramas" } }),
+  );
+  assert.deepEqual(scene.notes, [
+    note("not_in_text", "Not applied: scenes (not found in your text)"),
+  ]);
+  const all = await run(
+    "unrelated prose",
+    "scene",
+    draft({ type: { value: "all", source: "dramas" } }),
+  );
+  assert.deepEqual(all.notes, [
+    note(
+      "not_in_text",
+      "Not applied: movies and scenes (not found in your text)",
+    ),
+  ]);
+});
+
+test("before, on-or-before and on dates carry their operation words", async () => {
+  const words = [
+    ["<", "before"],
+    ["<=", "on or before"],
+    ["=", "on"],
+  ] as const;
+  for (const [operation, word] of words) {
+    const result = await run(
+      "2019 until 2020-03-01",
+      "all",
+      draft({
+        year: { from: 2019, to: 2019, source: "2019" },
+        date: { operation, date: "2020-03-01", source: "until 2020-03-01" },
+      }),
+    );
+    assert.deepEqual(result.notes, [
+      note(
+        "cannot_combine",
+        `Not applied: ${word} 2020-03-01 (cannot combine with a year)`,
+      ),
+    ]);
+    assert.deepEqual(decoded(result.params), patch({ year: "2019" }));
+  }
+});
+
+test("citation needs the whitespace between words: a joined source is not in the text", async () => {
+  const result = await run(
+    "office party",
+    "all",
+    draft({ titleWords: c("officeparty") }),
+  );
+  assert.equal(result.params, null);
+  assert.deepEqual(result.notes, [
+    note("not_in_text", "Not applied: officeparty (not found in your text)"),
+  ]);
+});
+
+test("an aggregated link failure over three names lists all three with commas", async () => {
+  const result = await run(
+    "Riley Reid, Mia Malkova and Abby Adams",
+    "scene",
+    draft({
+      performers: {
+        mode: "all",
+        names: [c("Riley Reid"), c("Mia Malkova"), c("Abby Adams")],
+      },
+    }),
+    fakeLookups({
+      names: {
+        "stashdb:performer": [
+          RILEY,
+          MIA,
+          { id: S(13), name: "Abby Adams", aliases: [] },
+        ],
+      },
+      failLinks: ["stashdb"],
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({
+      performers: [
+        { name: "Riley Reid", stashdb: S(11) },
+        { name: "Mia Malkova", stashdb: S(12) },
+        { name: "Abby Adams", stashdb: S(13) },
+      ],
+    }),
+  );
+  assert.deepEqual(result.notes, [
+    note(
+      "lookup_failed",
+      "TPDB link lookup failed for Riley Reid, Mia Malkova and Abby Adams",
+    ),
+  ]);
+});
+
+test("loose date strings are not real calendar dates", async () => {
+  const cases = [
+    { date: "2021-2-1", source: "since 2021-2-1" },
+    { date: " 2021-02-01", source: "on 2021-02-01" },
+    { date: "2021-02-01 ", source: "on 2021-02-01" },
+  ];
+  for (const { date, source } of cases) {
+    const result = await run(
+      source,
+      "all",
+      draft({ date: { operation: "=", date, source } }),
+    );
+    assert.equal(result.params, null);
+    assert.deepEqual(result.notes, [
+      note(
+        "not_available",
+        `Not applied: ${source} (not a real calendar date)`,
+      ),
+    ]);
+  }
+});
+
+test("year 0000 is not a real calendar date", async () => {
+  const result = await run(
+    "since 0000-02-01",
+    "all",
+    draft({
+      date: { operation: "=", date: "0000-02-01", source: "since 0000-02-01" },
+    }),
+  );
+  assert.equal(result.params, null);
+  assert.deepEqual(result.notes, [
+    note(
+      "not_available",
+      "Not applied: since 0000-02-01 (not a real calendar date)",
+    ),
+  ]);
+});
+
+test("the same tag word is searched once per provider and reused from the cache", async () => {
+  const fake = fakeLookups({ tags: TAGS });
+  const result = await run(
+    "blonde",
+    "all",
+    draft({
+      include: [
+        { alternatives: [c("blonde")] },
+        { alternatives: [c("blonde")] },
+      ],
+    }),
+    fake,
+  );
+  assert.deepEqual(decoded(result.params), patch({ include: [BLONDE] }));
+  assert.deepEqual(result.notes, []);
+  assert.deepEqual(fake.calls, ["tags:tpdb:blonde", "tags:stashdb:blonde"]);
+});
+
+test("a stashdb tag row without a UUID cannot anchor either", async () => {
+  const result = await run(
+    "blonde",
+    "all",
+    draft({ include: [{ alternatives: [c("blonde")] }] }),
+    fakeLookups({
+      tags: {
+        tpdb: [{ id: T(1), name: "Blonde" }],
+        stashdb: [{ id: "junk", name: "blonde" }],
+      },
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ include: [{ name: "Blonde", tpdb: T(1), stashdb: "junk" }] }),
+  );
+  assert.deepEqual(result.notes, []);
+});
+
+test("a tag value of exactly 120 chars anchors on both providers", async () => {
+  const x120 = "x".repeat(120);
+  const result = await run(
+    x120,
+    "all",
+    draft({ include: [{ alternatives: [c(x120)] }] }),
+    fakeLookups({
+      tags: {
+        tpdb: [{ id: T(1), name: x120 }],
+        stashdb: [{ id: S(1), name: x120 }],
+      },
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ include: [{ name: x120, tpdb: T(1), stashdb: S(1) }] }),
+  );
+  assert.deepEqual(result.notes, []);
+});
+
+test("a one-letter tag anchors on both providers", async () => {
+  const result = await run(
+    "a scene",
+    "all",
+    draft({ include: [{ alternatives: [c("a")] }] }),
+    fakeLookups({
+      tags: {
+        tpdb: [{ id: T(1), name: "a" }],
+        stashdb: [{ id: S(1), name: "a" }],
+      },
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ include: [{ name: "a", tpdb: T(1), stashdb: S(1) }] }),
+  );
+  assert.deepEqual(result.notes, []);
+});
+
+test("a tag whose trimmed TPDB name exceeds 120 chars stays free text", async () => {
+  const padded = `a${" ".repeat(121)}b`;
+  const result = await run(
+    "ab",
+    "all",
+    draft({ include: [{ alternatives: [c("ab")] }] }),
+    fakeLookups({
+      tags: {
+        tpdb: [{ id: T(1), name: padded }],
+        stashdb: [{ id: S(1), name: "ab" }],
+      },
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ include: [{ name: "ab" }] }),
+  );
+  assert.deepEqual(result.notes, []);
+});
+
+test("a padded TPDB tag name trims when both providers anchor it", async () => {
+  const result = await run(
+    "blonde",
+    "all",
+    draft({ include: [{ alternatives: [c("blonde")] }] }),
+    fakeLookups({
+      tags: {
+        tpdb: [{ id: T(1), name: " Blonde " }],
+        stashdb: [{ id: S(1), name: "blonde" }],
+      },
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ include: [{ name: "Blonde", tpdb: T(1), stashdb: S(1) }] }),
+  );
+  assert.deepEqual(result.notes, []);
+});
+
+test("repair picks trim the provider tag name they anchor on", async () => {
+  const tpdbSide = await mapProseDraft(
+    {
+      prose: "blonde",
+      tab: "all",
+      draft: draft({ include: [{ alternatives: [c("blonde")] }] }),
+    },
+    fakeLookups({
+      tags: {
+        tpdb: [{ id: T(1), name: " Blonde " }],
+        stashdb: [{ id: S(1), name: "Blondie" }],
+      },
+    }).lookups,
+    [],
+    new Set(["blonde"]),
+  );
+  assert.deepEqual(
+    decoded(tpdbSide.params),
+    patch({ include: [{ name: "Blonde", tpdb: T(1) }] }),
+  );
+  const stashdbSide = await mapProseDraft(
+    {
+      prose: "blonde",
+      tab: "all",
+      draft: draft({ include: [{ alternatives: [c("blonde")] }] }),
+    },
+    fakeLookups({
+      tags: {
+        tpdb: [{ id: T(1), name: "Blondie" }],
+        stashdb: [{ id: S(1), name: " blonde " }],
+      },
+    }).lookups,
+    [],
+    new Set(["blonde"]),
+  );
+  assert.deepEqual(
+    decoded(stashdbSide.params),
+    patch({ include: [{ name: "blonde", stashdb: S(1) }] }),
+  );
+});
+
+test("a repair pick with no exact row on either provider falls back to free text", async () => {
+  const missed: MissedTag[] = [];
+  const result = await mapProseDraft(
+    {
+      prose: "blonde",
+      tab: "all",
+      draft: draft({ include: [{ alternatives: [c("blonde")] }] }),
+    },
+    fakeLookups({
+      tags: { tpdb: [{ id: T(1), name: "Blondes" }], stashdb: [] },
+    }).lookups,
+    missed,
+    new Set(["blonde"]),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ include: [{ name: "blonde" }] }),
+  );
+  assert.deepEqual(missed, [
+    {
+      field: "include",
+      term: 0,
+      alt: 0,
+      value: "blonde",
+      source: "blonde",
+      kind: "free_text",
+    },
+  ]);
+});
+
+test("missed no-match tags record their field, indexes and kind", async () => {
+  const missed: MissedTag[] = [];
+  const result = await mapProseDraft(
+    {
+      prose: "zebra and yak",
+      tab: "all",
+      draft: draft({
+        include: [{ alternatives: [c("zebra")] }],
+        exclude: [c("yak")],
+      }),
+    },
+    fakeLookups({ tags: TAGS }).lookups,
+    missed,
+  );
+  assert.equal(result.params, null);
+  assert.deepEqual(result.notes, [
+    note("no_matching_tag", "Not applied: zebra (no matching tag)"),
+    note("no_matching_tag", "Not applied: yak (no matching tag)"),
+  ]);
+  assert.deepEqual(missed, [
+    {
+      field: "include",
+      term: 0,
+      alt: 0,
+      value: "zebra",
+      source: "zebra",
+      kind: "no_match",
+    },
+    {
+      field: "exclude",
+      term: 0,
+      alt: 0,
+      value: "yak",
+      source: "yak",
+      kind: "no_match",
+    },
+  ]);
+});
+
+test("free-text tag names are trimmed", async () => {
+  const result = await run(
+    "blonde",
+    "all",
+    draft({ include: [{ alternatives: [c(" blonde ")] }] }),
+    fakeLookups({
+      tags: { tpdb: [{ id: T(1), name: "Blonde" }], stashdb: [] },
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ include: [{ name: "blonde" }] }),
+  );
+  assert.deepEqual(result.notes, []);
+});
+
+test("include stops at 25 tags even as the applied counter moves", async () => {
+  const words = Array.from(
+    { length: 26 },
+    (_, i) => `w${String(i + 1).padStart(2, "0")}`,
+  );
+  const fake = fakeLookups({
+    tags: {
+      tpdb: words.map((name, i) => ({ id: T(200 + i), name })),
+      stashdb: words.map((name, i) => ({ id: S(200 + i), name })),
+    },
+  });
+  const result = await run(
+    words.join(" "),
+    "all",
+    draft({ include: words.map((w) => ({ alternatives: [c(w)] })) }),
+    fake,
+  );
+  const params = decoded(result.params);
+  assert.ok(params);
+  const include = params.include as { name: string }[];
+  assert.equal(include.length, 25);
+  assert.equal(include[24]!.name, "w25");
+  assert.deepEqual(result.notes, [
+    note("cap_reached", "Not applied: w26 (Browse filters at most 25 tags)"),
+  ]);
+  assert.ok(!fake.calls.some((call) => call.endsWith(":w26")));
+});
+
+test("exclude words that fold to one label apply once", async () => {
+  const result = await run(
+    "blonde Blonde",
+    "all",
+    draft({ exclude: [c("blonde"), c("Blonde")] }),
+    fakeLookups({ tags: TAGS }),
+  );
+  assert.deepEqual(decoded(result.params), patch({ exclude: [BLONDE] }));
+  assert.deepEqual(result.notes, []);
+});
+
+test("a name whose folded label is empty gets no lookup and no exact match", async () => {
+  const fake = fakeLookups(PEOPLE);
+  const result = await run(
+    "bang scene",
+    "scene",
+    draft({ performers: { mode: "all", names: [c("!!!", "bang")] } }),
+    fake,
+  );
+  assert.equal(result.params, null);
+  assert.deepEqual(result.notes, [
+    note("no_exact_match", "Not applied: !!! (no exact match)"),
+  ]);
+  assert.deepEqual(fake.calls, []);
+});
+
+test("a name searched twice hits the name cache once", async () => {
+  const fake = fakeLookups(PEOPLE);
+  const result = await run(
+    "Riley Reid Riley Reid",
+    "scene",
+    draft({
+      performers: { mode: "all", names: [c("Riley Reid"), c("Riley Reid")] },
+    }),
+    fake,
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({
+      performers: [{ name: "Riley Reid", stashdb: S(11), tpdb: T(11) }],
+    }),
+  );
+  assert.deepEqual(result.notes, []);
+  assert.deepEqual(fake.calls, [
+    "names:stashdb:performer:Riley Reid",
+    `link:performer:stashdb:${S(11)}`,
+  ]);
+});
+
+test("a TPDB studio without a configured StashDB keeps only its TPDB id", async () => {
+  const result = await run(
+    "Vixen",
+    "movie",
+    draft({ studios: { names: [c("Vixen")], withChildren: null } }),
+    fakeLookups({ ...PEOPLE, configured: ["tpdb"] }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ studios: [{ name: "Vixen", tpdb: T(21) }] }),
+  );
+  assert.deepEqual(result.notes, [
+    note(
+      "provider_not_configured",
+      "StashDB is not configured, so it was not searched",
+    ),
+  ]);
+});
+
+test("a movie studio takes its StashDB counterpart id beside the TPDB id", async () => {
+  const result = await run(
+    "Vixen",
+    "movie",
+    draft({ studios: { names: [c("Vixen")], withChildren: null } }),
+    fakeLookups(PEOPLE),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ studios: [{ name: "Vixen", tpdb: T(21), stashdb: S(21) }] }),
+  );
+  assert.deepEqual(result.notes, []);
+});
+
+test("a provider row name is trimmed into the entry", async () => {
+  const result = await run(
+    "Riley Reid",
+    "scene",
+    draft({ performers: { mode: "all", names: [c("Riley Reid")] } }),
+    fakeLookups({
+      names: {
+        "stashdb:performer": [
+          { id: S(11), name: "  Riley Reid  ", aliases: [] },
+        ],
+      },
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ performers: [{ name: "Riley Reid", stashdb: S(11) }] }),
+  );
+  assert.deepEqual(result.notes, []);
+});
+
+test("performer names at the label limits apply, and one over them drops the name", async () => {
+  const a1 = "a";
+  const x120 = "x".repeat(120);
+  const y121 = "y".repeat(121);
+  const result = await run(
+    `${y121} ${x120} ${a1}`,
+    "scene",
+    draft({ performers: { mode: "all", names: [c(a1), c(x120), c(y121)] } }),
+    fakeLookups({
+      names: {
+        "stashdb:performer": [
+          { id: S(31), name: a1, aliases: [] },
+          { id: S(32), name: x120, aliases: [] },
+          { id: S(33), name: y121, aliases: [] },
+        ],
+      },
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({
+      performers: [
+        { name: "a", stashdb: S(31) },
+        { name: x120, stashdb: S(32) },
+        { stashdb: S(33) },
+      ],
+    }),
+  );
+  assert.deepEqual(result.notes, []);
+});
+
+test("a link failure after an alias read names the drafted performer", async () => {
+  const result = await run(
+    "Riley Reid",
+    "scene",
+    draft({ performers: { mode: "all", names: [c("Riley Reid")] } }),
+    fakeLookups({
+      names: {
+        "stashdb:performer": [
+          { id: S(11), name: "  ", aliases: ["Riley Reid"] },
+        ],
+      },
+      failLinks: ["stashdb"],
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ performers: [{ stashdb: S(11) }] }),
+  );
+  assert.deepEqual(result.notes, [
+    note("read_as", "Read 'Riley Reid' as "),
+    note("lookup_failed", "TPDB link lookup failed for Riley Reid"),
+  ]);
+});
+
+test("an uncited studio under the movie filmography is not in text", async () => {
+  const result = await run(
+    "Riley Reid",
+    "movie",
+    draft({
+      performers: { mode: "all", names: [c("Riley Reid")] },
+      studios: { names: [c("Vixen")], withChildren: null },
+    }),
+    fakeLookups(PEOPLE),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({
+      performers: [{ name: "Riley Reid", tpdb: T(11), stashdb: S(11) }],
+    }),
+  );
+  assert.deepEqual(result.notes, [
+    note("not_in_text", "Not applied: Vixen (not found in your text)"),
+  ]);
+});
+
+test("child studios that are not in the text say so", async () => {
+  const result = await run(
+    "Vixen",
+    "scene",
+    draft({
+      studios: { names: [c("Vixen")], withChildren: { source: "sub-studios" } },
+    }),
+    fakeLookups(PEOPLE),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ studios: [{ name: "Vixen", tpdb: T(21), stashdb: S(21) }] }),
+  );
+  assert.deepEqual(result.notes, [
+    note("not_in_text", "Not applied: sub-studios (not found in your text)"),
+  ]);
+});
+
+test("the left-out notes sort by field: performers before studios", async () => {
+  const result = await run(
+    "Riley Reid from 2019, Vixen and its sub-studios",
+    "all",
+    draft({
+      performers: { mode: "all", names: [c("Riley Reid")] },
+      year: { from: 2019, to: 2019, source: "2019" },
+      studios: { names: [c("Vixen")], withChildren: { source: "sub-studios" } },
+    }),
+    fakeLookups(PEOPLE),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({
+      performers: [{ name: "Riley Reid", stashdb: S(11) }],
+      studios: [{ name: "Vixen", stashdb: S(21) }],
+      studioMode: "withChildren",
+      year: "2019",
+    }),
+  );
+  assert.deepEqual(result.notes, [
+    note(
+      "left_out",
+      "Left out the TPDB ids of Riley Reid: the TPDB performer filter cannot combine with a year",
+    ),
+    note(
+      "left_out",
+      "Left out the TPDB ids of Vixen: child studios apply to StashDB scenes only",
+    ),
+  ]);
+});
+
+test("child studios list only the studios that carried a TPDB id", async () => {
+  const result = await run(
+    "Vixen, Blacked and their sub-studios",
+    "all",
+    draft({
+      studios: {
+        names: [c("Vixen"), c("Blacked")],
+        withChildren: { source: "sub-studios" },
+      },
+    }),
+    fakeLookups({
+      names: {
+        "stashdb:studio": [
+          { id: S(21), name: "Vixen", aliases: [] },
+          { id: S(22), name: "Blacked", aliases: [] },
+        ],
+      },
+      links: { [`studio:stashdb:${S(21)}`]: T(21) },
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({
+      studios: [
+        { name: "Vixen", stashdb: S(21) },
+        { name: "Blacked", stashdb: S(22) },
+      ],
+      studioMode: "withChildren",
+    }),
+  );
+  assert.deepEqual(result.notes, [
+    note(
+      "left_out",
+      "Left out the TPDB ids of Vixen: child studios apply to StashDB scenes only",
+    ),
+  ]);
+});
+
+test("child studios without TPDB ids stay silent on All", async () => {
+  const result = await run(
+    "Vixen and its sub-studios",
+    "all",
+    draft({
+      studios: { names: [c("Vixen")], withChildren: { source: "sub-studios" } },
+    }),
+    fakeLookups({
+      names: { "stashdb:studio": [{ id: S(21), name: "Vixen", aliases: [] }] },
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({
+      studios: [{ name: "Vixen", stashdb: S(21) }],
+      studioMode: "withChildren",
+    }),
+  );
+  assert.deepEqual(result.notes, []);
+});
+
+test("an uncited year is not in text", async () => {
+  const result = await run(
+    "unrelated prose",
+    "all",
+    draft({ year: { from: 2019, to: 2019, source: "2019" } }),
+  );
+  assert.equal(result.params, null);
+  assert.deepEqual(result.notes, [
+    note("not_in_text", "Not applied: 2019 (not found in your text)"),
+  ]);
+});
+
+test("the year bounds themselves are allowed", async () => {
+  const first = await run(
+    "1900",
+    "all",
+    draft({ year: { from: 1900, to: 1900, source: "1900" } }),
+  );
+  assert.deepEqual(decoded(first.params), patch({ year: "1900" }));
+  assert.deepEqual(first.notes, []);
+  const last = await run(
+    "2100",
+    "all",
+    draft({ year: { from: 2100, to: 2100, source: "2100" } }),
+  );
+  assert.deepEqual(decoded(last.params), patch({ year: "2100" }));
+  assert.deepEqual(last.notes, []);
+});
+
+test("a range whose source names one bound still reads as the range", async () => {
+  const result = await run(
+    "2010 onwards",
+    "all",
+    draft({ year: { from: 2010, to: 2019, source: "2010 onwards" } }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ year: "2010", yearTo: "2019" }),
+  );
+  assert.deepEqual(result.notes, [
+    note("read_as", "Read '2010 onwards' as 2010–2019"),
+  ]);
+});
+
+test("an uncited date is not in text under its display words", async () => {
+  const result = await run(
+    "unrelated prose",
+    "all",
+    draft({
+      date: {
+        operation: ">=",
+        date: "2025-03-01",
+        source: "since last March",
+      },
+    }),
+  );
+  assert.equal(result.params, null);
+  assert.deepEqual(result.notes, [
+    note(
+      "not_in_text",
+      "Not applied: on or after 2025-03-01 (not found in your text)",
+    ),
+  ]);
+});
+
+test("cited blank title words apply nothing", async () => {
+  const result = await run(
+    "blank page",
+    "all",
+    draft({ titleWords: c("   ", "blank") }),
+  );
+  assert.equal(result.params, null);
+  assert.deepEqual(result.notes, []);
+});
+
+test("recency stays recency on All", async () => {
+  const result = await run(
+    "newest first",
+    "all",
+    draft({
+      sort: { key: "recency", direction: "desc", source: "newest first" },
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({ sort: "recency", direction: "desc" }),
+  );
+  assert.deepEqual(result.notes, []);
+});
+
+test("an uncited sort note sorts after the left-out performers note", async () => {
+  const result = await run(
+    "Riley Reid from 2019",
+    "all",
+    draft({
+      performers: { mode: "all", names: [c("Riley Reid")] },
+      year: { from: 2019, to: 2019, source: "2019" },
+      sort: { key: "title", direction: "asc", source: "by title" },
+    }),
+    fakeLookups(PEOPLE),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({
+      performers: [{ name: "Riley Reid", stashdb: S(11) }],
+      year: "2019",
+    }),
+  );
+  assert.deepEqual(result.notes, [
+    note(
+      "left_out",
+      "Left out the TPDB ids of Riley Reid: the TPDB performer filter cannot combine with a year",
+    ),
+    note("not_in_text", "Not applied: Title (not found in your text)"),
+  ]);
+});
+
+test("the left-out message lists every refused filter by name", async () => {
+  const result = await run(
+    "Riley Reid titled office from Vixen after 2020-03-01",
+    "all",
+    draft({
+      performers: { mode: "all", names: [c("Riley Reid")] },
+      titleWords: c("office"),
+      date: { operation: ">", date: "2020-03-01", source: "after 2020-03-01" },
+      studios: { names: [c("Vixen")], withChildren: null },
+    }),
+    fakeLookups(PEOPLE),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({
+      performers: [{ name: "Riley Reid", stashdb: S(11) }],
+      q: "office",
+      date: "2020-03-01",
+      date_operation: ">",
+      studios: [{ name: "Vixen", tpdb: T(21), stashdb: S(21) }],
+    }),
+  );
+  assert.deepEqual(result.notes, [
+    note(
+      "left_out",
+      "Left out the TPDB ids of Riley Reid: the TPDB performer filter cannot combine with a date, title words and a TPDB studio",
+    ),
+  ]);
+});
+
+test("studios without a TPDB id add no studio clause to the left-out message", async () => {
+  const result = await run(
+    "Riley Reid from 2019, Blacked",
+    "all",
+    draft({
+      performers: { mode: "all", names: [c("Riley Reid")] },
+      year: { from: 2019, to: 2019, source: "2019" },
+      studios: { names: [c("Blacked")], withChildren: null },
+    }),
+    fakeLookups({
+      names: {
+        "stashdb:performer": [RILEY],
+        "stashdb:studio": [{ id: S(22), name: "Blacked", aliases: [] }],
+      },
+      links: { [`performer:stashdb:${S(11)}`]: T(11) },
+    }),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({
+      performers: [{ name: "Riley Reid", stashdb: S(11) }],
+      studios: [{ name: "Blacked", stashdb: S(22) }],
+      year: "2019",
+    }),
+  );
+  assert.deepEqual(result.notes, [
+    note(
+      "left_out",
+      "Left out the TPDB ids of Riley Reid: the TPDB performer filter cannot combine with a year",
+    ),
+  ]);
+});
+
+test("any-mode performers leave out only the TPDB ids they have", async () => {
+  const result = await run(
+    "Riley Reid or Mia Malkova in 2019",
+    "all",
+    draft({
+      performers: { mode: "any", names: [c("Riley Reid"), c("Mia Malkova")] },
+      year: { from: 2019, to: 2019, source: "2019" },
+    }),
+    fakeLookups(PEOPLE),
+  );
+  assert.deepEqual(
+    decoded(result.params),
+    patch({
+      performers: [
+        { name: "Riley Reid", stashdb: S(11) },
+        { name: "Mia Malkova", stashdb: S(12) },
+      ],
+      performerMode: "any",
+      year: "2019",
+    }),
+  );
+  assert.deepEqual(result.notes, [
+    note(
+      "left_out",
+      "Left out the TPDB ids of Riley Reid: the TPDB performer filter cannot combine with a year",
+    ),
+  ]);
 });

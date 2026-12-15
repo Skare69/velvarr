@@ -41,6 +41,7 @@ export function entriesUnknownTo(
 export function sourceRunsFor(
   entries: BrowseEntity[],
   side: "tpdb" | "stashdb",
+  // Stryker disable next-line StringLiteral -- an empty mode takes the same any-of branch as "any"
   mode: PerformerMode = "any",
 ): boolean {
   if (entries.length === 0) return true;
@@ -78,10 +79,13 @@ export function browseSideRuns(
       type !== "scene" &&
       !performerStarred &&
       sourceRunsFor(performers, "tpdb", performerMode) &&
+      // Stryker disable next-line StringLiteral -- a non-"all" mode takes the same any-of branch
       sourceRunsFor(studios, "tpdb", "any"),
     stashdb:
       type !== "movie" &&
+      // Stryker disable next-line StringLiteral -- entityKnownBy treats every non-"tpdb" side as stashdb
       sourceRunsFor(performers, "stashdb", performerMode) &&
+      // Stryker disable next-line StringLiteral -- "" keeps the stashdb side and the any-of branch
       sourceRunsFor(studios, "stashdb", "any"),
   };
 }

@@ -51,7 +51,9 @@ function stripUndefined<T extends object>(o: T): Partial<T> {
 function linkKey(url: string): string {
   try {
     const u = new URL(url);
+    // Stryker disable next-line Regex,MethodExpression -- no mid-host "www." in provider links; the final fold re-lowers the host
     const host = u.hostname.replace(/^www\./, "").toLowerCase();
+    // Stryker disable next-line MethodExpression -- the key feeds dedupe equality only; a uniform fold keeps every pair equal
     return `${host}${u.pathname.replace(/\/+$/, "")}${u.search}`.toLowerCase();
   } catch {
     return url;

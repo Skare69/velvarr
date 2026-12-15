@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import "./setup.ts";
 import {
   connectionDraft,
   connectionFieldErrors,
@@ -264,4 +265,102 @@ test("connection field errors share the save validator and identify each invalid
   w.qualityProfileId = "7";
   w.rootFolderPath = "/data/media";
   assert.deepEqual(connectionFieldErrors("whisparr", w, info), {});
+});
+
+test("whitespace-padded values still compare equal to the saved draft", () => {
+  const info = settings();
+  const jellyfin = connectionDraft("jellyfin", info);
+  assert.equal(
+    connectionDraftChanged(
+      "jellyfin",
+      { ...jellyfin, externalUrl: ` ${jellyfin.externalUrl} ` },
+      info,
+    ),
+    false,
+  );
+  const whisparr = connectionDraft("whisparr", info);
+  assert.equal(
+    connectionDraftChanged(
+      "whisparr",
+      {
+        ...whisparr,
+        url: ` ${whisparr.url} `,
+        rootFolderPath: ` ${whisparr.rootFolderPath} `,
+        pathMappings: [
+          {
+            whisparrPrefix: ` ${whisparr.pathMappings[0]!.whisparrPrefix} `,
+            jellyfinPrefix: ` ${whisparr.pathMappings[0]!.jellyfinPrefix} `,
+          },
+        ],
+      },
+      info,
+    ),
+    false,
+  );
+});
+
+test("saving trims padded url and root folder values", () => {
+  const info = settings();
+  const draft = {
+    ...connectionDraft("whisparr", info),
+    url: ` ${info.whisparr!.url} `,
+    rootFolderPath: ` ${info.whisparr!.delivery!.rootFolderPath} `,
+  };
+  assert.deepEqual(connectionPatch("whisparr", draft, info), {
+    whisparrUrl: info.whisparr!.url,
+    delivery: { ...info.whisparr!.delivery, rootFolderPath: "/data/media" },
+    pathMappings: info.whisparr!.pathMappings,
+  });
+});
+
+test("a whitespace-only Whisparr URL still reports the url error", () => {
+  const info = settings();
+  const draft = { ...connectionDraft("whisparr", info), url: "   " };
+  assert.deepEqual(connectionFieldErrors("whisparr", draft, info), {
+    url: "Enter a Whisparr URL, or use Remove connection to remove it.",
+  });
+});
+
+test("saved or newly enabled delivery still requires a valid profile, and profile 1 is valid", () => {
+  const info = settings();
+  const disabled = {
+    ...connectionDraft("whisparr", info),
+    deliveryEnabled: false,
+    qualityProfileId: "",
+  };
+  assert.deepEqual(connectionFieldErrors("whisparr", disabled, info), {
+    qualityProfileId: "Choose a quality profile (a positive whole number).",
+  });
+  const unsaved = { ...info, whisparr: { ...info.whisparr!, delivery: null } };
+  const enabled = {
+    ...connectionDraft("whisparr", unsaved),
+    deliveryEnabled: true,
+    rootFolderPath: "/data/unsaved",
+  };
+  assert.deepEqual(connectionFieldErrors("whisparr", enabled, unsaved), {
+    qualityProfileId: "Choose a quality profile (a positive whole number).",
+  });
+  assert.deepEqual(
+    connectionFieldErrors(
+      "whisparr",
+      { ...connectionDraft("whisparr", info), qualityProfileId: "1" },
+      info,
+    ),
+    {},
+  );
+});
+
+test("one incomplete mapping fails persistence even beside complete ones", () => {
+  const info = settings();
+  const draft = {
+    ...connectionDraft("whisparr", info),
+    pathMappings: [
+      { whisparrPrefix: "/downloads", jellyfinPrefix: "" },
+      { whisparrPrefix: "/tv", jellyfinPrefix: "/media/tv" },
+    ],
+  };
+  assert.throws(
+    () => connectionPatch("whisparr", draft, info),
+    /both a Whisparr prefix and a Jellyfin prefix/,
+  );
 });

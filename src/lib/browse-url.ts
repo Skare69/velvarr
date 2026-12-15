@@ -59,6 +59,7 @@ export const BROWSE_KEYS = [
 ] as const;
 
 export function clearBrowseKeys(
+  // Stryker disable next-line ArrayDeclaration -- default keep is only probed by includes against BROWSE_KEYS; the string never matches
   keep: readonly string[] = [],
 ): Record<string, null> {
   const patch: Record<string, null> = {};
@@ -108,6 +109,7 @@ export function typePatch(
     const stashdbOnly = studios
       .filter((e) => e.stashdb !== undefined)
       .map((e) => ({
+        // Stryker disable next-line ConditionalExpression -- JSON.stringify drops an undefined name key; wire output identical
         ...(e.name !== undefined ? { name: e.name } : {}),
         stashdb: e.stashdb!,
       }));

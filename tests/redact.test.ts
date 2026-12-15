@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import fc from "fast-check";
 import { REDACTED, SECRET_PIECE_MIN, redactSecret } from "../src/lib/redact.ts";
+import { secretSpans } from "../src/lib/redact.ts";
 
 // A key in the shape hosted chat servers issue: a public prefix, then
 // random characters. FAKE: no real key looks like this.
@@ -101,4 +102,12 @@ test("property: redaction agrees with a brute-force search of every substring", 
       },
     ),
   );
+});
+
+test("an empty secret spans nothing", () => {
+  // min is 0, so no piece of it can be long enough to help guess anything.
+  assert.deepEqual(secretSpans("abc", ""), []);
+  assert.deepEqual(secretSpans("", ""), []);
+  assert.deepEqual(secretSpans("", "abc"), []);
+  assert.deepEqual(secretSpans("abc", "abc"), [[0, 3]]);
 });

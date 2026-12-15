@@ -117,3 +117,26 @@ test("a label is generic only when it is exactly Studio profile", () => {
   assert.equal(linkLabel(prefix, [prefix], "TPDB"), "My studio profile");
   assert.equal(linkLabel(suffix, [suffix], "TPDB"), "Studio profile extra");
 });
+
+// The host strip anchors to the host start: a mid-host "www." is part of
+// the site's name, and the chip shows the site, so an unanchored strip
+// would rewrite a host the provider published.
+test("a mid-host www. is not stripped from the shown site", () => {
+  const pair = [
+    { label: "OnlyFans", url: "https://foo.www.com/hnd" },
+    { label: "OnlyFans", url: "https://foo.www.com/hnd2" },
+  ];
+  assert.equal(linkLabel(pair[0]!, pair, "TPDB"), "foo.www.com/hnd");
+  assert.equal(linkLabel(pair[1]!, pair, "TPDB"), "foo.www.com/hnd2");
+});
+
+// A URL with no path segment shows the bare host: the no-segment branch
+// must return, or the fallback below would render the segment "undefined".
+test("a url with no path segment shows the bare host", () => {
+  const pair = [
+    { label: "OnlyFans", url: "https://example.com" },
+    { label: "OnlyFans", url: "https://example.com/other" },
+  ];
+  assert.equal(linkLabel(pair[0]!, pair, "TPDB"), "example.com");
+  assert.equal(linkLabel(pair[1]!, pair, "TPDB"), "example.com/other");
+});

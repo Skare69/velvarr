@@ -3,10 +3,12 @@ import test from "node:test";
 import { candidatesMayMatch } from "../src/server/jellyfin.ts";
 import {
   checkJudgmentConnection,
+  judgmentConfiguration,
   rankRelatedTitles,
   resetSameWorkBreaker,
   sameWork,
   suggestTags,
+  tagSuggestionsAllowed,
 } from "../src/server/judgment.ts";
 import { wireJson } from "./fixture.ts";
 
@@ -708,5 +710,125 @@ test("suggestTags without a key or with an empty list offers nothing", async () 
     assert.equal(calls, 0, "neither the no-key nor the empty-list path calls");
   } finally {
     globalThis.fetch = realFetch;
+  }
+});
+
+test("a whitespace-only OLLAMA_BASE_URL degrades to the default local URL", () => {
+  // validateBaseUrl trims its input, but a value that trims to "" must hit
+  // the default-URL branch instead of failing validation.
+  const saved = {
+    provider: process.env.VELVARR_JUDGMENT_PROVIDER,
+    url: process.env.OLLAMA_BASE_URL,
+    model: process.env.OLLAMA_MODEL,
+  };
+  delete process.env.VELVARR_JUDGMENT_PROVIDER;
+  delete process.env.OLLAMA_MODEL;
+  process.env.OLLAMA_BASE_URL = "   ";
+  try {
+    const settings = judgmentConfiguration();
+    assert.equal(settings.error, undefined);
+    assert.equal(settings.url, "http://localhost:11434");
+  } finally {
+    if (saved.provider === undefined) {
+      delete process.env.VELVARR_JUDGMENT_PROVIDER;
+    } else {
+      process.env.VELVARR_JUDGMENT_PROVIDER = saved.provider;
+    }
+    if (saved.url === undefined) {
+      delete process.env.OLLAMA_BASE_URL;
+    } else {
+      process.env.OLLAMA_BASE_URL = saved.url;
+    }
+    if (saved.model === undefined) {
+      delete process.env.OLLAMA_MODEL;
+    } else {
+      process.env.OLLAMA_MODEL = saved.model;
+    }
+  }
+});
+
+test("tagSuggestionsAllowed keeps the optional key chain optional at both links", () => {
+  const saved = {
+    key: process.env.TYPESAFE_API_KEY,
+    provider: process.env.VELVARR_JUDGMENT_PROVIDER,
+  };
+  delete process.env.VELVARR_JUDGMENT_PROVIDER;
+  try {
+    // Environment-only settings configure the backend but never open the
+    // suggestion gate: with no options object at all the chain stays false.
+    process.env.TYPESAFE_API_KEY = "env-key";
+    assert.equal(tagSuggestionsAllowed(), false);
+    // An options object without a stored key is not a key either.
+    assert.equal(tagSuggestionsAllowed({}), false);
+    // A stored key opens the gate for the typesafe backend.
+    delete process.env.TYPESAFE_API_KEY;
+    assert.equal(tagSuggestionsAllowed({ typesafeApiKey: "stored-key" }), true);
+  } finally {
+    if (saved.key === undefined) {
+      delete process.env.TYPESAFE_API_KEY;
+    } else {
+      process.env.TYPESAFE_API_KEY = saved.key;
+    }
+    if (saved.provider === undefined) {
+      delete process.env.VELVARR_JUDGMENT_PROVIDER;
+    } else {
+      process.env.VELVARR_JUDGMENT_PROVIDER = saved.provider;
+    }
+  }
+});
+
+test("tagSuggestionsAllowed does not open the gate for a whitespace-only stored key", () => {
+  const saved = {
+    key: process.env.TYPESAFE_API_KEY,
+    provider: process.env.VELVARR_JUDGMENT_PROVIDER,
+  };
+  delete process.env.VELVARR_JUDGMENT_PROVIDER;
+  try {
+    // The backend stays configured through the environment key, but the
+    // suggestion gate reads the stored key alone: a whitespace-only stored
+    // key trims to nothing and must not open the gate.
+    process.env.TYPESAFE_API_KEY = "env-key";
+    assert.equal(tagSuggestionsAllowed({ typesafeApiKey: "   " }), false);
+  } finally {
+    if (saved.key === undefined) {
+      delete process.env.TYPESAFE_API_KEY;
+    } else {
+      process.env.TYPESAFE_API_KEY = saved.key;
+    }
+    if (saved.provider === undefined) {
+      delete process.env.VELVARR_JUDGMENT_PROVIDER;
+    } else {
+      process.env.VELVARR_JUDGMENT_PROVIDER = saved.provider;
+    }
+  }
+});
+
+test("checkJudgmentConnection reports a non-numeric decision as not connected", async () => {
+  const savedProvider = process.env.VELVARR_JUDGMENT_PROVIDER;
+  delete process.env.VELVARR_JUDGMENT_PROVIDER;
+  process.env.TYPESAFE_API_KEY = "test-key";
+  const realFetch = globalThis.fetch;
+  // An answer object that carries a noul field of the wrong type: the
+  // well-formedness guard must void the probe instead of trusting it.
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({ answers: { ready: { type: "noul", noul: "yes" } } }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  try {
+    assert.deepEqual(await checkJudgmentConnection(), {
+      provider: "typesafe",
+      connected: false,
+      error:
+        "TypeSafe did not return a well-formed decision. Check its API key and connection.",
+    });
+  } finally {
+    globalThis.fetch = realFetch;
+    delete process.env.TYPESAFE_API_KEY;
+    if (savedProvider === undefined) {
+      delete process.env.VELVARR_JUDGMENT_PROVIDER;
+    } else {
+      process.env.VELVARR_JUDGMENT_PROVIDER = savedProvider;
+    }
   }
 });

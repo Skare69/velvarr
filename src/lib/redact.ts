@@ -30,6 +30,7 @@ export function secretSpans(text: string, secret: string): [number, number][] {
     for (let j = 0; j < secret.length; j++) {
       const run = c === secret.charCodeAt(j) ? prev[j]! + 1 : 0;
       row[j + 1] = run;
+      // Stryker disable next-line EqualityOperator -- run equal to longest makes the assignment a no-op
       if (run > longest) longest = run;
     }
     if (longest >= min) {

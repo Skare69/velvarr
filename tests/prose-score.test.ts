@@ -8,17 +8,24 @@ import { test } from "node:test";
 import {
   allSourcesInText,
   categoryValues,
+  DRAFT_BARS,
   exactFields,
   f1Of,
+  gradeDraft,
+  gradeRepair,
   includeGroupingMatch,
   microF1,
   normalizeValue,
   percentile,
+  REPAIR_BARS,
+  redactKey,
   repairReplySchemaOk,
   skippedMatch,
   sourceInText,
   titleWordsMatch,
+  type DraftResult,
   type ExactField,
+  type RepairResult,
 } from "../src/lib/prose-score.ts";
 import type { RepairItem } from "../src/lib/prose-repair.ts";
 
@@ -676,4 +683,578 @@ test("repairReplySchemaOk: more than the pick cap per phrase is not ok", () => {
     split.ok ? "" : split.reason,
     /names 5 distinct picks, at most 3/,
   );
+});
+
+// --- VELV-362 triage: exact pins for the mutants that survived the gate ---
+
+test("exactFields: a null expectation fails when only the actual decides", () => {
+  assert.equal(
+    exactFields(draft(), draft({ type: { value: "movie", source: "movies" } }))
+      .type,
+    false,
+  );
+  assert.equal(
+    exactFields(draft(), draft({ sort: sortBy("recency", null) })).sort,
+    false,
+  );
+  assert.equal(
+    exactFields(draft(), draft({ year: yearOf(1990, 1999) })).year,
+    false,
+  );
+  assert.equal(
+    exactFields(draft(), draft({ date: dateOf("<", "2020-03-01") })).date,
+    false,
+  );
+  assert.equal(
+    exactFields(
+      draft(),
+      draft({ studios: { names: [], withChildren: { source: "with kids" } } }),
+    ).studiosWithChildren,
+    false,
+  );
+  assert.equal(
+    exactFields(draft(), draft({ followedPerformers: { source: "followed" } }))
+      .followedPerformers,
+    false,
+  );
+});
+
+test("titleWordsMatch: a null expectation against real words fails", () => {
+  assert.equal(
+    titleWordsMatch(draft(), draft({ titleWords: cited("night") })),
+    false,
+  );
+});
+
+test("allSourcesInText: each field's citation must occur in the text", () => {
+  // One field at a time: a citation the text does not hold fails the check,
+  // so a dropped push cannot pass silently.
+  assert.equal(
+    allSourcesInText(
+      CITED_TEXT,
+      citedDraft({ titleWords: cited("night", "midnight") }),
+    ),
+    false,
+  );
+  assert.equal(
+    allSourcesInText(
+      CITED_TEXT,
+      citedDraft({
+        studios: {
+          names: [cited("Velvet Line Studios", "Magenta Studios")],
+          withChildren: { source: "with child studios" },
+        },
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    allSourcesInText(
+      CITED_TEXT,
+      citedDraft({
+        studios: {
+          names: [cited("Velvet Line Studios")],
+          withChildren: { source: "with kid studios" },
+        },
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    allSourcesInText(
+      CITED_TEXT,
+      citedDraft({ followedPerformers: { source: "people they follow" } }),
+    ),
+    false,
+  );
+  assert.equal(
+    allSourcesInText(
+      CITED_TEXT,
+      citedDraft({ year: yearOf(1990, 1999, "from 1990 to 2000") }),
+    ),
+    false,
+  );
+  assert.equal(
+    allSourcesInText(
+      CITED_TEXT,
+      citedDraft({ date: dateOf("<", "2020-03-01", "after 2020-03-01") }),
+    ),
+    false,
+  );
+  assert.equal(
+    allSourcesInText(
+      CITED_TEXT,
+      citedDraft({ sort: sortBy("duration", "desc", "shortest first") }),
+    ),
+    false,
+  );
+});
+
+test("repairReplySchemaOk: fold, null guards, key order and exact reasons", () => {
+  const reasonOf = (
+    answer: unknown,
+    items: RepairItem[] = repairItems,
+  ): string => {
+    const result = repairReplySchemaOk(answer, items);
+    assert.equal(result.ok, false);
+    return result.ok ? "" : result.reason;
+  };
+  // A null reply and a null picks entry name the guard, not a TypeError.
+  assert.match(reasonOf(null), /not a JSON object/);
+  assert.match(reasonOf({ picks: [null] }), /entry 0 is not an object/);
+  // The key lists in the reasons are sorted, not insertion order.
+  assert.equal(
+    reasonOf({ picks: [], note: "also this" }),
+    "the reply holds keys note,picks, want picks",
+  );
+  assert.equal(
+    reasonOf({ picks: [{ phrase: "old men", tags: [], extra: 1 }] }),
+    "picks entry 0 has keys extra,phrase,tags, want phrase and tags",
+  );
+  // Entry keys compare sorted: a reversed key order is still the schema.
+  assert.deepEqual(
+    repairReplySchemaOk(
+      { picks: [{ tags: ["Older Man"], phrase: "old men" }] },
+      repairItems,
+    ),
+    { ok: true },
+  );
+  // The fold lowercases: "ß" is not the request's "ss".
+  const sharp: RepairItem[] = [
+    { phrase: "ss", candidates: [{ name: "Ess", catalogs: ["tpdb"] }] },
+  ];
+  assert.match(
+    reasonOf({ picks: [{ phrase: "\u00df", tags: [] }] }, sharp),
+    /"\u00df" is not one of the request's phrases/,
+  );
+  // The fold collapses whitespace runs, it does not delete them.
+  assert.match(
+    reasonOf({ picks: [{ phrase: "oldmen", tags: [] }] }),
+    /"oldmen" is not one of the request's phrases/,
+  );
+});
+
+test("redactKey: every occurrence, identity without a key", () => {
+  assert.equal(redactKey("a blue sky", "blue"), "a [redacted] sky");
+  assert.equal(redactKey("blue blue", "blue"), "[redacted] [redacted]");
+  // No key at all: the identity, not a replacement of the word "undefined".
+  assert.equal(
+    redactKey("an undefined value", undefined),
+    "an undefined value",
+  );
+  // An empty key is also the identity, not a replacement at every boundary.
+  assert.equal(redactKey("abc", ""), "abc");
+});
+
+test("DRAFT_BARS and REPAIR_BARS are the card table", () => {
+  assert.deepEqual(DRAFT_BARS, [
+    { name: "schema_valid", rule: "zero", card: "schema-valid 100%" },
+    { name: "refusals", rule: "zero", card: "no refusals" },
+    { name: "transport_errors", rule: "zero", card: "every case answers" },
+    {
+      name: "source_occurrence",
+      rule: "min",
+      min: 1,
+      card: "every source occurs in the text",
+    },
+    { name: "exact_type", rule: "min", min: 0.9, card: "exact fields >= 90%" },
+    { name: "exact_sort", rule: "min", min: 0.9, card: "exact fields >= 90%" },
+    { name: "exact_year", rule: "min", min: 0.9, card: "exact fields >= 90%" },
+    { name: "exact_date", rule: "min", min: 0.9, card: "exact fields >= 90%" },
+    {
+      name: "exact_performersMode",
+      rule: "min",
+      min: 0.9,
+      card: "exact fields >= 90%",
+    },
+    {
+      name: "exact_studiosWithChildren",
+      rule: "min",
+      min: 0.9,
+      card: "exact fields >= 90%",
+    },
+    {
+      name: "exact_followedPerformers",
+      rule: "min",
+      min: 0.9,
+      card: "exact fields >= 90%",
+    },
+    { name: "f1_include", rule: "min", min: 0.85, card: "category F1 >= 0.85" },
+    { name: "f1_exclude", rule: "min", min: 0.85, card: "category F1 >= 0.85" },
+    {
+      name: "f1_performers",
+      rule: "min",
+      min: 0.85,
+      card: "category F1 >= 0.85",
+    },
+    { name: "f1_studios", rule: "min", min: 0.85, card: "category F1 >= 0.85" },
+    {
+      name: "match_title_words",
+      rule: "min",
+      min: 0.9,
+      card: "title words, grouping, skipped >= 90%",
+    },
+    {
+      name: "match_include_grouping",
+      rule: "min",
+      min: 0.9,
+      card: "title words, grouping, skipped >= 90%",
+    },
+    {
+      name: "match_skipped",
+      rule: "min",
+      min: 0.9,
+      card: "title words, grouping, skipped >= 90%",
+    },
+  ]);
+  assert.deepEqual(REPAIR_BARS, [
+    { name: "schema_valid", rule: "zero", card: "schema-valid 100%" },
+    { name: "refusals", rule: "zero", card: "no refusals" },
+    { name: "transport_errors", rule: "zero", card: "every case answers" },
+    {
+      name: "f1_picks",
+      rule: "min",
+      min: 0.85,
+      card: "repair picks F1 >= 0.85",
+    },
+  ]);
+});
+
+test("gradeDraft: an empty suite reads zero and every min bar fails", () => {
+  assert.deepEqual(gradeDraft([]), {
+    cases: 0,
+    counts: { ok: 0, refused: 0, invalid: 0, error: 0 },
+    latencyMs: { p50: 0, p95: 0 },
+    sourceOccurrence: { withAllSources: 0, ok: 0, rate: 0 },
+    f1: { include: 1, exclude: 1, performers: 1, studios: 1 },
+    exactRate: {
+      type: 0,
+      sort: 0,
+      year: 0,
+      date: 0,
+      performersMode: 0,
+      studiosWithChildren: 0,
+      followedPerformers: 0,
+    },
+    matchRate: { titleWords: 0, includeGrouping: 0, skipped: 0 },
+    bars: [
+      { name: "schema_valid", value: "0", threshold: "= 0", pass: true },
+      { name: "refusals", value: "0", threshold: "= 0", pass: true },
+      { name: "transport_errors", value: "0", threshold: "= 0", pass: true },
+      {
+        name: "source_occurrence",
+        value: "0.0%",
+        threshold: ">= 100.0%",
+        pass: false,
+      },
+      { name: "exact_type", value: "0.0%", threshold: ">= 90.0%", pass: false },
+      { name: "exact_sort", value: "0.0%", threshold: ">= 90.0%", pass: false },
+      { name: "exact_year", value: "0.0%", threshold: ">= 90.0%", pass: false },
+      { name: "exact_date", value: "0.0%", threshold: ">= 90.0%", pass: false },
+      {
+        name: "exact_performersMode",
+        value: "0.0%",
+        threshold: ">= 90.0%",
+        pass: false,
+      },
+      {
+        name: "exact_studiosWithChildren",
+        value: "0.0%",
+        threshold: ">= 90.0%",
+        pass: false,
+      },
+      {
+        name: "exact_followedPerformers",
+        value: "0.0%",
+        threshold: ">= 90.0%",
+        pass: false,
+      },
+      {
+        name: "f1_include",
+        value: "100.0%",
+        threshold: ">= 85.0%",
+        pass: true,
+      },
+      {
+        name: "f1_exclude",
+        value: "100.0%",
+        threshold: ">= 85.0%",
+        pass: true,
+      },
+      {
+        name: "f1_performers",
+        value: "100.0%",
+        threshold: ">= 85.0%",
+        pass: true,
+      },
+      {
+        name: "f1_studios",
+        value: "100.0%",
+        threshold: ">= 85.0%",
+        pass: true,
+      },
+      {
+        name: "match_title_words",
+        value: "0.0%",
+        threshold: ">= 90.0%",
+        pass: false,
+      },
+      {
+        name: "match_include_grouping",
+        value: "0.0%",
+        threshold: ">= 90.0%",
+        pass: false,
+      },
+      {
+        name: "match_skipped",
+        value: "0.0%",
+        threshold: ">= 90.0%",
+        pass: false,
+      },
+    ],
+  });
+});
+
+test("gradeDraft: two cases pin counts, rates, F1 and latencies", () => {
+  const results: DraftResult[] = [
+    {
+      text: CITED_TEXT,
+      expected: citedDraft(),
+      outcome: {
+        kind: "ok",
+        ms: 12,
+        draft: citedDraft({
+          include: [
+            { alternatives: [cited("anal"), cited("oral")] },
+            { alternatives: [cited("finger", "hmm whatever")] },
+          ],
+        }),
+      },
+    },
+    {
+      text: CITED_TEXT,
+      expected: draft({
+        include: [term("vintage")],
+        titleWords: cited("night"),
+      }),
+      outcome: { kind: "refused", ms: 12 },
+    },
+  ];
+  const graded = gradeDraft(results);
+  assert.equal(graded.cases, 2);
+  assert.deepEqual(graded.counts, { ok: 1, refused: 1, invalid: 0, error: 0 });
+  assert.deepEqual(graded.latencyMs, { p50: 12, p95: 12 });
+  assert.deepEqual(graded.sourceOccurrence, {
+    withAllSources: 1,
+    ok: 1,
+    rate: 1,
+  });
+  assert.equal(graded.f1.include, 2 / 3);
+  assert.equal(graded.f1.exclude, 1);
+  assert.equal(graded.f1.performers, 1);
+  assert.equal(graded.f1.studios, 1);
+  assert.equal(graded.exactRate.type, 0.5);
+  assert.equal(graded.exactRate.year, 0.5);
+  assert.deepEqual(graded.matchRate, {
+    titleWords: 0.5,
+    includeGrouping: 0,
+    skipped: 0.5,
+  });
+  const barOf = (name: string) => {
+    const found = graded.bars.find((b) => b.name === name);
+    assert.ok(found, `bar ${name}`);
+    return found;
+  };
+  assert.deepEqual(barOf("source_occurrence"), {
+    name: "source_occurrence",
+    value: "100.0%",
+    threshold: ">= 100.0%",
+    pass: true,
+  });
+  assert.deepEqual(barOf("f1_include"), {
+    name: "f1_include",
+    value: "66.7%",
+    threshold: ">= 85.0%",
+    pass: false,
+  });
+  assert.deepEqual(barOf("exact_type"), {
+    name: "exact_type",
+    value: "50.0%",
+    threshold: ">= 90.0%",
+    pass: false,
+  });
+  assert.deepEqual(barOf("refusals"), {
+    name: "refusals",
+    value: "1",
+    threshold: "= 0",
+    pass: false,
+  });
+  assert.deepEqual(barOf("schema_valid"), {
+    name: "schema_valid",
+    value: "0",
+    threshold: "= 0",
+    pass: true,
+  });
+});
+
+test("gradeDraft: an ok outcome without a draft throws", () => {
+  assert.throws(
+    () =>
+      gradeDraft([
+        { text: "x", expected: draft(), outcome: { kind: "ok", ms: 1 } },
+      ]),
+    /an ok outcome has no draft/,
+  );
+});
+
+test("gradeRepair: schema failures, invented phrases and picks F1 are pinned", () => {
+  const results: RepairResult[] = [
+    {
+      no: 1,
+      items: repairItems,
+      expected: [{ phrase: "old men", tags: ["Older Man"] }],
+      outcome: {
+        kind: "ok",
+        ms: 7,
+        answer: {
+          picks: [
+            { phrase: "old men", tags: ["Older Man"] },
+            { phrase: "poolside", tags: ["Pool"] },
+          ],
+        },
+        picks: new Map<string, string[]>([
+          ["old men", ["Older Man"]],
+          ["poolside", ["Pool"]],
+        ]),
+      },
+    },
+    {
+      no: 2,
+      items: repairItems,
+      expected: [{ phrase: "old men", tags: ["Older Man"] }],
+      outcome: {
+        kind: "ok",
+        ms: 9,
+        answer: {
+          picks: [
+            { phrase: "old men", tags: ["Older Man"] },
+            { phrase: "poolside", tags: [] },
+          ],
+        },
+        picks: new Map<string, string[]>([
+          ["old men", ["Older Man"]],
+          ["poolside", []],
+        ]),
+      },
+    },
+    {
+      no: 3,
+      items: repairItems,
+      expected: [],
+      outcome: { kind: "refused", ms: 11 },
+    },
+    {
+      no: 4,
+      items: repairItems,
+      expected: [{ phrase: "old men", tags: ["Older Man"] }],
+      outcome: { kind: "ok", ms: 13, answer: "nope" },
+    },
+  ];
+  const graded = gradeRepair(results);
+  assert.equal(graded.cases, 4);
+  assert.deepEqual(graded.counts, { ok: 2, refused: 1, invalid: 1, error: 0 });
+  assert.deepEqual(graded.schemaFailures, [
+    { no: 4, reason: "the reply is not a JSON object" },
+  ]);
+  assert.deepEqual(graded.latencyMs, { p50: 9, p95: 13 });
+  assert.equal(graded.f1Picks, 2 / 3);
+  const barOf = (name: string) => {
+    const found = graded.bars.find((b) => b.name === name);
+    assert.ok(found, `bar ${name}`);
+    return found;
+  };
+  assert.deepEqual(barOf("schema_valid"), {
+    name: "schema_valid",
+    value: "1",
+    threshold: "= 0",
+    pass: false,
+  });
+  assert.deepEqual(barOf("f1_picks"), {
+    name: "f1_picks",
+    value: "66.7%",
+    threshold: ">= 85.0%",
+    pass: false,
+  });
+});
+
+test("gradeRepair: one case pins latencies and a clean schemaFailure list", () => {
+  const graded = gradeRepair([
+    {
+      no: 1,
+      items: repairItems,
+      expected: [{ phrase: "old men", tags: ["Older Man"] }],
+      outcome: {
+        kind: "ok",
+        ms: 12,
+        answer: { picks: [{ phrase: "old men", tags: ["Older Man"] }] },
+        picks: new Map<string, string[]>([["old men", ["Older Man"]]]),
+      },
+    },
+  ]);
+  assert.deepEqual(graded.latencyMs, { p50: 12, p95: 12 });
+  assert.deepEqual(graded.schemaFailures, []);
+  assert.equal(graded.f1Picks, 1);
+  assert.deepEqual(graded.counts, { ok: 1, refused: 0, invalid: 0, error: 0 });
+});
+
+// The pick accounting itself: surplus tags on an expected phrase and tags on
+// an invented phrase both feed pick.fp, and f1Picks pins the exact sums.
+test("gradeRepair: a surplus tag on an expected phrase lands in pick.fp", () => {
+  const graded = gradeRepair([
+    {
+      no: 1,
+      items: repairItems,
+      expected: [{ phrase: "old men", tags: ["Older Man"] }],
+      outcome: {
+        kind: "ok",
+        ms: 7,
+        answer: {
+          picks: [{ phrase: "old men", tags: ["Older Man", "Old & Young"] }],
+        },
+        picks: new Map<string, string[]>([
+          ["old men", ["Older Man", "Old & Young"]],
+        ]),
+      },
+    },
+  ]);
+  assert.deepEqual(graded.counts, { ok: 1, refused: 0, invalid: 0, error: 0 });
+  assert.deepEqual(graded.schemaFailures, []);
+  // tp 1 (Older Man), fp 1 (the Old & Young surplus), fn 0: 2 / (2 + 1 + 0).
+  assert.equal(graded.f1Picks, 2 / 3);
+});
+
+test("gradeRepair: tags on an invented phrase land in pick.fp", () => {
+  const items: RepairItem[] = [
+    {
+      phrase: "new face",
+      candidates: [{ name: "Stryker was here", catalogs: ["tpdb"] }],
+    },
+  ];
+  const graded = gradeRepair([
+    {
+      no: 1,
+      items,
+      expected: [],
+      outcome: {
+        kind: "ok",
+        ms: 9,
+        answer: { picks: [{ phrase: "new face", tags: ["Stryker was here"] }] },
+        picks: new Map<string, string[]>([["new face", ["Stryker was here"]]]),
+      },
+    },
+  ]);
+  assert.deepEqual(graded.counts, { ok: 1, refused: 0, invalid: 0, error: 0 });
+  assert.deepEqual(graded.schemaFailures, []);
+  // tp 0, fp 1 (the invented phrase's tag), fn 0: 0 / 1.
+  assert.equal(graded.f1Picks, 0);
 });

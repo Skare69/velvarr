@@ -175,8 +175,11 @@ function noteCollector(): Notes {
         .sort(
           (a, b) =>
             a.key[0] - b.key[0] ||
+            // Stryker disable next-line ArithmeticOperator -- same-field notes already emit in item order; the sign cannot reorder them
             a.key[1] - b.key[1] ||
+            // Stryker disable next-line ArithmeticOperator -- one item's notes already emit in sub-index order; the sign cannot reorder them
             a.key[2] - b.key[2] ||
+            // Stryker disable next-line ArithmeticOperator -- notes sharing a key emit in sequence order; the sign cannot reorder them
             a.seq - b.seq,
         )
         .map((p) => p.note);
@@ -217,6 +220,7 @@ function cited(ctx: MapContext, source: string): boolean {
 }
 
 function humanList(items: readonly string[]): string {
+  // Stryker disable next-line StringLiteral -- the early return runs on at most one item, so a separator never appears
   if (items.length <= 1) return items.join("");
   return `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
 }
@@ -238,7 +242,9 @@ function isCalendarDate(s: string): boolean {
   const utc = new Date(Date.UTC(y, m - 1, d));
   return (
     utc.getUTCFullYear() === y &&
+    // Stryker disable next-line ConditionalExpression -- a matching day implies no day roll, so the month matches too
     utc.getUTCMonth() === m - 1 &&
+    // Stryker disable next-line ConditionalExpression -- a matching month implies no day roll, so the day matches too
     utc.getUTCDate() === d
   );
 }
@@ -333,6 +339,7 @@ async function resolveTag(
   const stashdbRow = exact("stashdb");
   const tpdbName = tpdbRow?.name.trim() ?? "";
   if (
+    // Stryker disable next-line ConditionalExpression -- the tpdbName length guard below already rejects a missing TPDB row
     tpdbRow !== undefined &&
     stashdbRow !== undefined &&
     tpdbName.length >= 1 &&
@@ -446,6 +453,7 @@ async function resolveInclude(
       matched.push(selection);
     }
     const [first] = matched;
+    // Stryker disable next-line ConditionalExpression -- matched.length === 1 already implies first is defined
     if (matched.length === 1 && first !== undefined) {
       const label = nf(first.name);
       if (plainLabels.has(label)) continue;
@@ -519,6 +527,7 @@ async function exactNameRow(
       ctx.nameRows.set(cacheKey, rows);
     }
     for (const row of rows) {
+      // Stryker disable next-line MethodExpression -- the byId key case-folds either way and never leaves this function
       const id = row.id.toLowerCase();
       if (
         !byId.has(id) &&
@@ -568,6 +577,7 @@ async function linkedId(
     const failure: { note: ProseNote; names: string[] } = ctx.linkFailures.get(
       other,
     ) ?? {
+      // Stryker disable next-line StringLiteral -- the placeholder message is overwritten before the note is returned
       note: ctx.notes.add(key, "lookup_failed", ""),
       names: [],
     };
@@ -619,6 +629,7 @@ async function resolveNames(
       ctx.notes.readAs(key, n.source, name);
     }
     const linked = await linkedId(ctx, kind, provider, row.id, label, key);
+    // Stryker disable next-line ConditionalExpression -- an undefined link only assigns a JSON-invisible undefined id
     if (linked !== undefined && !otherIds.has(linked)) {
       otherIds.add(linked);
       setId(entry, other, linked);
@@ -643,6 +654,7 @@ function jsonOrNull(list: readonly unknown[]): string | null {
 export async function mapProseDraft(
   input: { prose: string; tab: BrowseTab; draft: ProseDraft },
   lookups: ProseLookups,
+  // Stryker disable next-line ArrayDeclaration -- the default array is an out-param only the caller can observe
   missed: MissedTag[] = [],
   picked: ReadonlySet<string> = new Set(),
 ): Promise<ProseSearchResult> {
@@ -712,6 +724,7 @@ export async function mapProseDraft(
     );
   }
 
+  // Stryker disable next-line StringLiteral -- every consumer treats any non-withChildren mode as exact
   let studioMode: "exact" | "withChildren" = "exact";
   const children = draft.studios.withChildren;
   if (children !== null) {
@@ -826,6 +839,7 @@ export async function mapProseDraft(
 
   let sort: SortKey | undefined;
   const sortKey: NoteKey = [FIELD.sort, 0, 0];
+  // Stryker disable next-line StringLiteral -- the fallback label is read only when draft.sort is non-null
   const sortLabel = draft.sort !== null ? SORT_LABELS[draft.sort.key] : "";
   const sortUnavailable = () =>
     notes.add(
@@ -838,6 +852,7 @@ export async function mapProseDraft(
     const twin = SORT_TWIN[draft.sort.key];
     const key =
       !offered.includes(draft.sort.key) &&
+      // Stryker disable next-line ConditionalExpression -- offered.includes(undefined) is false, so the twin guard is redundant
       twin !== undefined &&
       offered.includes(twin)
         ? twin
@@ -854,6 +869,7 @@ export async function mapProseDraft(
   if (
     resultTab === "all" &&
     tpdbFilmographyRuns(
+      // Stryker disable next-line StringLiteral -- tpdbFilmographyRuns only rejects the scene tab
       "all",
       performers.map((p) => p.entry),
       performerMode,
@@ -881,6 +897,7 @@ export async function mapProseDraft(
   const performerEntries = performers.map((p) => p.entry);
   const studioEntries = studios.map((s) => s.entry);
   if (
+    // Stryker disable next-line ConditionalExpression -- mergedSourceRestricted returns false for an undefined sort
     sort !== undefined &&
     mergedSourceRestricted(
       planStreams(
@@ -898,8 +915,11 @@ export async function mapProseDraft(
     sort = undefined;
   }
   const direction =
+    // Stryker disable next-line ConditionalExpression,LogicalOperator -- an undefined sort reaches the directional check, which answers false
     sort !== undefined &&
+    // Stryker disable next-line ConditionalExpression -- sort is set only from draft.sort, so null cannot reach here
     draft.sort !== null &&
+    // Stryker disable next-line ConditionalExpression -- reading direction directly yields null in exactly the guarded cases
     draft.sort.direction !== null &&
     browseSortIsDirectional(resultTab, sort)
       ? draft.sort.direction
@@ -908,6 +928,7 @@ export async function mapProseDraft(
   for (const [i, s] of draft.skipped.entries()) {
     if (!cited(ctx, s.text)) continue;
     notes.add(
+      // Stryker disable next-line ArrayDeclaration -- skipped notes emit last and sort last by sequence either way
       [FIELD.skipped, i, 0],
       s.reason,
       s.reason === "not_a_filter"
@@ -924,6 +945,7 @@ export async function mapProseDraft(
     performers.length > 0 ||
     studios.length > 0 ||
     performerStarred ||
+    // Stryker disable next-line ConditionalExpression,StringLiteral -- withChildren implies studios.length > 0 earlier in the same expression
     studioMode === "withChildren" ||
     year !== undefined ||
     date !== undefined ||

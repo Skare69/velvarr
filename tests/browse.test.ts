@@ -191,6 +191,11 @@ function scriptedUpstream(options: {
   tagRows: TagRow[];
   moviePages: TpdbPage[];
   scenes: { count: number; rows: unknown[] };
+  /** Paged StashDB queryScenes: entry i answers request i+1; past the last
+   * entry the last repeats (an upstream that genuinely continues). When
+   * present it replaces the constant `scenes` shape, which answers every
+   * read with the same rows. */
+  scenePages?: { count: number; rows: unknown[] }[];
   tpdbMoviesStatus?: number;
   stashStatus?: number;
   /** HTTP status for the TPDB /tags listing (the counterpart tag lookup). */
@@ -227,6 +232,7 @@ function scriptedUpstream(options: {
   onScenesRequest?: (input: Record<string, unknown>) => void;
 }): FixtureHandler {
   let movieRequest = 0;
+  let sceneRequest = 0;
   return (req, res, body) => {
     const path = pathOf(req.url ?? "");
     if (path === "/tags") {
@@ -271,13 +277,8 @@ function scriptedUpstream(options: {
     }
     // Filmography reads the same listing shape under /performers/<id>/movies.
     if (path === "/movies" || path.endsWith("/movies")) {
-      if (
-        options.tpdbMoviesStatus !== undefined &&
-        options.tpdbMoviesStatus !== 200
-      ) {
-        sendJson(res, options.tpdbMoviesStatus, { message: "upstream down" });
-        return;
-      }
+      // Every /movies read counts — including the reads an outage answers —
+      // so the callback fires before the error status is chosen.
       const scripted = options.moviePages[movieRequest];
       movieRequest += 1;
       options.onMovieRequest?.(
@@ -285,6 +286,13 @@ function scriptedUpstream(options: {
         queryOf(req.url ?? ""),
         req.url ?? "",
       );
+      if (
+        options.tpdbMoviesStatus !== undefined &&
+        options.tpdbMoviesStatus !== 200
+      ) {
+        sendJson(res, options.tpdbMoviesStatus, { message: "upstream down" });
+        return;
+      }
       // Once the script runs out: a page that ended with a next link keeps
       // serving that same page (an upstream that genuinely continues), and
       // one that ended without a link stays exhausted. Never rows-less
@@ -313,11 +321,15 @@ function scriptedUpstream(options: {
       };
       if (gql.query.includes("queryScenes")) {
         options.onScenesRequest?.(gql.variables.f ?? {});
+        const scenePage = options.scenePages
+          ? (options.scenePages[sceneRequest] ?? options.scenePages.at(-1)!)
+          : options.scenes;
+        sceneRequest += 1;
         sendJson(res, 200, {
           data: {
             queryScenes: {
-              count: options.scenes.count,
-              scenes: options.scenes.rows,
+              count: scenePage.count,
+              scenes: scenePage.rows,
             },
           },
         });
@@ -7965,6 +7977,1160 @@ test("a sparse Requested filter that hits the scan ceiling is a named partial, n
         page.errors.map((e) => [e.provider, e.code]),
         [["tpdb", "scan_ceiling"]],
       );
+    },
+  );
+});
+
+// --- VELV-362 mutation-gate killers: merge, totals, and refusals ---
+
+test("a page_too_deep refusal carries its documented message", async () => {
+  const TAG = { id: 206, uuid: uuid(206), name: "Buried Tag" };
+  let moviesCalled = 0;
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [TAG],
+      moviePages: [
+        {
+          rows: [tpdbRow(uuid(1), "Always hidden", "2024-01-01", [TAG])],
+          next: "x",
+          total: 10000,
+        },
+      ],
+      scenes: { count: 0, rows: [] },
+      onMovieRequest: () => {
+        moviesCalled += 1;
+      },
+    }),
+    async () => {
+      // One live stream buffers 40 pages of at most 2 rows each: page 81
+      // (start 80) sits exactly past that depth and is refused unread.
+      try {
+        await browseTitles(deepQuery("movie", 81), [
+          { name: TAG.name, tpdb: TAG.uuid },
+        ]);
+        assert.fail("page 81 must be refused");
+      } catch (err) {
+        assert.ok(err instanceof AppError, "the refusal throws AppError");
+        assert.equal(err.code, "page_too_deep");
+        assert.equal(
+          err.message,
+          "This page lies past the deepest page browse can scan for this query (page 80).",
+        );
+      }
+      assert.equal(moviesCalled, 0);
+    },
+  );
+});
+
+test("an all-failed unresolved browse answers the 502 at any page depth", async () => {
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [{ rows: [], next: null, total: 0 }],
+      scenes: { count: 0, rows: [] },
+      // Both counterpart lookups fail: each side's include resolution dies
+      // before any query, so both streams enter the merge already failed.
+      tpdbTagsStatus: 500,
+      stashQueryTagsStatus: 503,
+    }),
+    async () => {
+      // No live stream: the depth refusal never fires — the caller's own
+      // outcome (the all-failed 502) stands even past the deepest page.
+      await assert.rejects(
+        browseTitles(
+          {
+            ...deepQuery("all", 161),
+            include: [
+              { name: "Alpha", stashdb: uuid(1) },
+              { name: "Beta", tpdb: uuid(2) },
+            ],
+          },
+          [],
+        ),
+        appError(502, "provider_unavailable"),
+      );
+    },
+  );
+});
+
+test("the merge refill reads one page per stream when the head is resident", async () => {
+  let moviesCalled = 0;
+  let scenesCalled = 0;
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      // Page one continues, page two ends: the refill must stop at the
+      // first page once a candidate is resident, never prefetch while the
+      // stream still lives.
+      moviePages: [
+        {
+          rows: [
+            tpdbRow(uuid(1), "Movie newer", "2024-02-01"),
+            tpdbRow(uuid(2), "Movie older", "2024-01-01"),
+          ],
+          next: "x",
+          total: 4,
+        },
+        {
+          rows: [
+            tpdbRow(uuid(3), "Movie page two", "2023-02-01"),
+            tpdbRow(uuid(4), "Movie page two b", "2023-01-01"),
+          ],
+          next: null,
+          total: 4,
+        },
+      ],
+      scenes: {
+        count: 2,
+        rows: [
+          stashRow(uuid(5), "Scene newer", "2024-06-01"),
+          stashRow(uuid(6), "Scene older", "2024-05-01"),
+        ],
+      },
+      onMovieRequest: () => {
+        moviesCalled += 1;
+      },
+      onScenesRequest: () => {
+        scenesCalled += 1;
+      },
+    }),
+    async () => {
+      const page = await browseTitles(
+        planQuery({ type: "all", page: 1, perPage: 1 }),
+        [],
+      );
+      assert.equal(page.items.length, 1);
+      // Exactly one upstream page per provider: the refill fetched once and
+      // the merge consumed the resident head.
+      assert.deepEqual([moviesCalled, scenesCalled], [1, 1]);
+    },
+  );
+});
+
+test("a scan ceiling beside an outage keeps the named partial when nothing matched", async () => {
+  let moviesCalled = 0;
+  let scenesCalled = 0;
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [{ rows: [], next: null, total: 0 }],
+      scenes: {
+        count: 10000,
+        rows: [stashRow(uuid(3), "Never requested", "2024-06-01")],
+      },
+      tpdbMoviesStatus: 500,
+      onMovieRequest: () => {
+        moviesCalled += 1;
+      },
+      onScenesRequest: () => {
+        scenesCalled += 1;
+      },
+    }),
+    async () => {
+      // The Requested filter is sparse: its ceiling hit degrades softly, so
+      // the ceiling beside the real outage stays a named partial page, not
+      // a 502.
+      const page = await browseTitles(
+        planQuery({ type: "all", requested: true, page: 1, perPage: 1 }),
+        [],
+        [],
+        stateLookup([], []),
+      );
+      assert.deepEqual(page.items, []);
+      assert.equal(page.hasMore, false);
+      assert.equal(page.totalCountKnown, false);
+      assert.deepEqual(
+        page.errors.map((e) => [e.provider, e.code]),
+        [
+          ["tpdb", "upstream_unavailable"],
+          ["stashdb", "scan_ceiling"],
+        ],
+      );
+      assert.equal(moviesCalled, 1);
+      assert.equal(scenesCalled, 40);
+    },
+  );
+});
+
+test("hasMore stays true while a live stream still continues", async () => {
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [
+        {
+          rows: [
+            tpdbRow(uuid(1), "Movie one", "2024-02-01"),
+            tpdbRow(uuid(2), "Movie two", "2024-01-01"),
+          ],
+          next: null,
+          total: 2,
+        },
+      ],
+      scenes: { count: 10000, rows: [] },
+      // The scene stream pages: page 1 carries the two scenes, page 2 one
+      // older row. The count still attests 10000, so the stream stays live
+      // after both buffers drained into the page.
+      scenePages: [
+        {
+          count: 10000,
+          rows: [
+            stashRow(uuid(3), "Scene one", "2024-06-01"),
+            stashRow(uuid(4), "Scene two", "2024-05-01"),
+          ],
+        },
+        {
+          count: 10000,
+          rows: [stashRow(uuid(5), "Scene three", "2023-06-01")],
+        },
+      ],
+    }),
+    async () => {
+      // Both buffers drained into the page, but the scene stream still
+      // carries a provider continuation: the browse has more to serve.
+      const page = await browseTitles(
+        planQuery({ type: "all", page: 1, perPage: 4 }),
+        [],
+      );
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Scene one", "Scene two", "Movie one", "Movie two"],
+      );
+      assert.equal(page.hasMore, true);
+    },
+  );
+});
+
+test("hasMore stays true while an exhausted stream still holds buffered rows", async () => {
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [
+        {
+          rows: [
+            tpdbRow(uuid(1), "Movie one", "2024-02-01"),
+            tpdbRow(uuid(2), "Movie two", "2024-01-01"),
+          ],
+          next: null,
+          total: 2,
+        },
+      ],
+      // One scene row, attested count 2: the stream ends with its row
+      // consumed and nothing buffered.
+      scenes: {
+        count: 2,
+        rows: [stashRow(uuid(3), "Scene one", "2024-06-01")],
+      },
+    }),
+    async () => {
+      const page = await browseTitles(
+        planQuery({ type: "all", page: 1, perPage: 2 }),
+        [],
+      );
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Scene one", "Movie one"],
+      );
+      // Every stream ended, but the movie stream still holds a buffered row:
+      // the surplus is pageable, so the browse has more to serve.
+      assert.equal(page.hasMore, true);
+    },
+  );
+});
+
+test("an unknown provider total degrades the merged total to the exhaustion count", async () => {
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      // TPDB's fake-cap total (10000) is unproven: totalCountKnown false.
+      moviePages: [
+        {
+          rows: [
+            tpdbRow(uuid(1), "Movie one", "2024-02-01"),
+            tpdbRow(uuid(2), "Movie two", "2024-01-01"),
+          ],
+          next: null,
+          total: 10000,
+        },
+      ],
+      scenes: {
+        count: 1,
+        rows: [stashRow(uuid(3), "Scene one", "2024-06-01")],
+      },
+    }),
+    async () => {
+      const page = await browseTitles(
+        planQuery({ type: "all", page: 1, perPage: 100 }),
+        [],
+      );
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Scene one", "Movie one", "Movie two"],
+      );
+      // Both streams truly exhausted with empty buffers: the consumed count
+      // is the exact total — never the native sums beside an unknown total.
+      assert.equal(page.total, 3);
+      assert.equal(page.totalCountKnown, true);
+    },
+  );
+});
+
+test("the default release-recency order merges newest first", async () => {
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [
+        {
+          rows: [tpdbRow(uuid(1), "Movie", "2024-01-01")],
+          next: null,
+          total: 1,
+        },
+      ],
+      scenes: { count: 1, rows: [stashRow(uuid(2), "Scene", "2024-06-01")] },
+    }),
+    async () => {
+      const page = await browseTitles(
+        planQuery({ type: "all", page: 1, perPage: 2 }),
+        [],
+      );
+      // Descending release recency across both sources: the June scene
+      // precedes the January movie.
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Scene", "Movie"],
+      );
+    },
+  );
+});
+
+// --- VELV-362 mutation-gate killers: native wire shapes ---
+
+test("a plain movie browse sends no release-date criterion and the default order", async () => {
+  const queries: URLSearchParams[] = [];
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [
+        {
+          rows: [tpdbRow(uuid(1), "Movie one", "2024-01-01")],
+          next: null,
+          total: 1,
+        },
+      ],
+      scenes: { count: 0, rows: [] },
+      onMovieRequest: (_page, qs) => {
+        queries.push(qs);
+      },
+    }),
+    async () => {
+      const page = await browseTitles(
+        planQuery({ type: "movie", page: 1, perPage: 10 }),
+        [],
+      );
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Movie one"],
+      );
+      const qs = queries[0]!;
+      // A query without year or date rides no releaseDate criterion, and
+      // the default release-recency order travels natively.
+      assert.equal(qs.get("date"), null);
+      assert.equal(qs.get("date_operation"), null);
+      assert.equal(qs.get("year"), null);
+      assert.equal(qs.get("orderBy"), "recently_released");
+      assert.equal(
+        [...qs.keys()].filter((k) => k.startsWith("tags")).length,
+        0,
+      );
+    },
+  );
+});
+
+test("a plain scene browse sends no release-date criterion and StashDB's DATE order", async () => {
+  const inputs: Record<string, unknown>[] = [];
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [],
+      scenes: {
+        count: 1,
+        rows: [stashRow(uuid(1), "Scene one", "2024-01-01")],
+      },
+      onScenesRequest: (input) => {
+        inputs.push(input);
+      },
+    }),
+    async () => {
+      const page = await browseTitles(
+        planQuery({ type: "scene", page: 1, perPage: 10 }),
+        [],
+      );
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Scene one"],
+      );
+      const input = inputs[0]!;
+      // No year or date: no native date criterion; the default recency
+      // order maps to StashDB's own DATE key, descending.
+      assert.equal(input.date, undefined);
+      assert.equal(input.sort, "DATE");
+      assert.equal(input.direction, "DESC");
+    },
+  );
+});
+
+test("a lone date without an operation stays off the native wire", async () => {
+  const queries: URLSearchParams[] = [];
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [
+        {
+          rows: [tpdbRow(uuid(1), "Movie one", "2020-06-01")],
+          next: null,
+          total: 1,
+        },
+      ],
+      scenes: { count: 0, rows: [] },
+      onMovieRequest: (_page, qs) => {
+        queries.push(qs);
+      },
+    }),
+    async () => {
+      // parseBrowseQuery always pairs date with date_operation; a query
+      // object that carries only the date rides no native criterion.
+      const page = await browseTitles(
+        planQuery({ type: "movie", date: "2020-01-01", page: 1, perPage: 10 }),
+        [],
+      );
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Movie one"],
+      );
+      const qs = queries[0]!;
+      assert.equal(qs.get("date"), null);
+      assert.equal(qs.get("date_operation"), null);
+    },
+  );
+});
+
+test("a single-sided date>= pair rides its own cutoff without a stop bound", async () => {
+  const queries: URLSearchParams[] = [];
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [
+        {
+          rows: [tpdbRow(uuid(1), "Movie one", "2020-06-01")],
+          next: null,
+          total: 1,
+        },
+      ],
+      scenes: { count: 0, rows: [] },
+      onMovieRequest: (_page, qs) => {
+        queries.push(qs);
+      },
+    }),
+    async () => {
+      const page = await browseTitles(
+        planQuery({
+          type: "movie",
+          date: "2020-01-01",
+          dateOperation: ">=",
+          page: 1,
+          perPage: 10,
+        }),
+        [],
+      );
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Movie one"],
+      );
+      // Without dateTo the pair keeps the single-sided wire: the date
+      // itself rides with its own operation, no native upper bound.
+      const qs = queries[0]!;
+      assert.equal(qs.get("date"), "2020-01-01");
+      assert.equal(qs.get("date_operation"), ">=");
+    },
+  );
+});
+
+test("a date pair with a non-range operation keeps the single-sided wire", async () => {
+  const queries: URLSearchParams[] = [];
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [
+        {
+          rows: [tpdbRow(uuid(1), "Movie one", "2020-06-01")],
+          next: null,
+          total: 1,
+        },
+      ],
+      scenes: { count: 0, rows: [] },
+      onMovieRequest: (_page, qs) => {
+        queries.push(qs);
+      },
+    }),
+    async () => {
+      // dateTo composes a range only with >=; a "<" pair rides its own
+      // cutoff byte-for-byte, never the range's upper bound.
+      const page = await browseTitles(
+        planQuery({
+          type: "movie",
+          date: "2020-01-01",
+          dateOperation: "<",
+          dateTo: "2021-12-31",
+          page: 1,
+          perPage: 10,
+        }),
+        [],
+      );
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Movie one"],
+      );
+      const qs = queries[0]!;
+      assert.equal(qs.get("date"), "2020-01-01");
+      assert.equal(qs.get("date_operation"), "<");
+    },
+  );
+});
+
+test("an ascending date range rides the range's lower bound natively", async () => {
+  const queries: URLSearchParams[] = [];
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [
+        {
+          rows: [
+            tpdbRow(uuid(1), "Movie one", "2020-06-01"),
+            tpdbRow(uuid(2), "Movie two", "2021-06-01"),
+          ],
+          next: null,
+          total: 2,
+        },
+      ],
+      scenes: { count: 0, rows: [] },
+      onMovieRequest: (_page, qs) => {
+        queries.push(qs);
+      },
+    }),
+    async () => {
+      const page = await browseTitles(
+        planQuery({
+          type: "movie",
+          date: "2020-01-01",
+          dateOperation: ">=",
+          dateTo: "2021-12-31",
+          sort: "recency",
+          direction: "asc",
+          page: 1,
+          perPage: 10,
+        }),
+        [],
+      );
+      // Ascending scans send the lower bound and stop past the upper one
+      // locally (the descending sibling is pinned above).
+      const qs = queries[0]!;
+      assert.equal(qs.get("date"), "2020-01-01");
+      assert.equal(qs.get("date_operation"), ">=");
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Movie one", "Movie two"],
+      );
+    },
+  );
+});
+
+test("a year range under duration order rides the year's first day natively", async () => {
+  const queries: URLSearchParams[] = [];
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [
+        {
+          rows: [
+            tpdbRow(uuid(1), "Movie one", "2001-06-01"),
+            tpdbRow(uuid(2), "Movie two", "2003-06-01"),
+          ],
+          next: null,
+          total: 2,
+        },
+      ],
+      scenes: { count: 0, rows: [] },
+      onMovieRequest: (_page, qs) => {
+        queries.push(qs);
+      },
+    }),
+    async () => {
+      // Duration is no date order: the range cannot stop natively, so the
+      // year's first day rides the releaseDate slot with >= and no stop.
+      await browseTitles(
+        planQuery({
+          type: "movie",
+          year: 2001,
+          yearTo: 2005,
+          sort: "duration",
+          page: 1,
+          perPage: 10,
+        }),
+        [],
+      );
+      const qs = queries[0]!;
+      assert.equal(qs.get("date"), "2001-01-01");
+      assert.equal(qs.get("date_operation"), ">=");
+      assert.equal(qs.get("year"), null);
+    },
+  );
+});
+
+test("an ascending year range rides the first day and stops past the last", async () => {
+  const inputs: Record<string, unknown>[] = [];
+  const catalog = [
+    { id: uuid(1), date: "2001-01-01" },
+    { id: uuid(2), date: "2002-01-01" },
+    { id: uuid(3), date: "2003-01-01" },
+    { id: uuid(4), date: "2004-01-01" },
+    { id: uuid(5), date: "2005-12-31" },
+    ...Array.from({ length: 200 }, (_, i) => ({
+      id: uuid(100 + i),
+      date: "2006-01-01",
+    })),
+  ];
+  await runBrowse(rangeScanUpstream(catalog, inputs), async () => {
+    const page = await browseTitles(
+      planQuery({
+        type: "movie",
+        year: 2001,
+        yearTo: 2005,
+        sort: "recency",
+        direction: "asc",
+        page: 1,
+        perPage: 2,
+      }),
+      [],
+    );
+    // The far side rides natively as the first day. The ordered scan reads
+    // past a filled page only when the merge demands a row, so page 1
+    // fills from the first read and the 2006 tail is never walked at all.
+    const qs = new URLSearchParams(inputs[0] as Record<string, string>);
+    assert.equal(qs.get("date"), "2001-01-01");
+    assert.equal(qs.get("date_operation"), ">=");
+    assert.deepEqual(
+      page.items.map((d) => d.reference.id),
+      [uuid(1), uuid(2)],
+    );
+    // The stream stays live (the first page's last row sits inside the
+    // range, so no stop fired), so the page has more to serve and totals
+    // stay unknown until true exhaustion.
+    assert.equal(page.totalCountKnown, false);
+    assert.equal(page.hasMore, true);
+    assert.deepEqual(page.errors, []);
+    assert.equal(inputs.length, 1);
+  });
+});
+
+test("a scene year under duration order sends no native date criterion", async () => {
+  const inputs: Record<string, unknown>[] = [];
+  const catalog = [
+    { id: uuid(1), date: "2001-06-01" },
+    { id: uuid(2), date: "2001-07-01" },
+  ];
+  await runBrowse(rangeScanUpstream(catalog, inputs), async () => {
+    const page = await browseTitles(
+      planQuery({
+        type: "scene",
+        year: 2001,
+        sort: "duration",
+        page: 1,
+        perPage: 10,
+      }),
+      [],
+    );
+    // StashDB has no native year filter and duration is no date order:
+    // nothing rides the releaseDate slot; the year stays a local predicate.
+    const input = inputs[0]!;
+    assert.equal(input.date, undefined);
+    assert.equal(input.sort, "DURATION");
+    assert.deepEqual(
+      page.items.map((d) => d.reference.id),
+      [uuid(1), uuid(2)],
+    );
+  });
+});
+
+test("an ascending scene year range rides the first day and stops past the last", async () => {
+  const inputs: Record<string, unknown>[] = [];
+  const catalog = [
+    { id: uuid(1), date: "2001-01-01" },
+    { id: uuid(2), date: "2002-01-01" },
+    { id: uuid(3), date: "2003-01-01" },
+    { id: uuid(4), date: "2004-01-01" },
+    { id: uuid(5), date: "2005-12-31" },
+    ...Array.from({ length: 200 }, (_, i) => ({
+      id: uuid(100 + i),
+      date: "2006-01-01",
+    })),
+  ];
+  await runBrowse(rangeScanUpstream(catalog, inputs), async () => {
+    const page = await browseTitles(
+      planQuery({
+        type: "scene",
+        year: 2001,
+        yearTo: 2005,
+        sort: "recency",
+        direction: "asc",
+        page: 1,
+        perPage: 2,
+      }),
+      [],
+    );
+    // The inclusive >= bound shifts back one day on StashDB's modifier set.
+    // The ordered scan reads on demand, so page 1 fills from the first
+    // read and the 2006 tail is never walked at all.
+    assert.deepEqual(inputs[0]!.date, {
+      value: "2000-12-31",
+      modifier: "GREATER_THAN",
+    });
+    assert.deepEqual(
+      page.items.map((d) => d.reference.id),
+      [uuid(1), uuid(2)],
+    );
+    // The stream stays live (the first page's last row sits inside the
+    // range, so no stop fired), so the page has more to serve and totals
+    // stay unknown until true exhaustion.
+    assert.equal(page.totalCountKnown, false);
+    assert.equal(page.hasMore, true);
+    assert.equal(inputs.length, 1);
+  });
+});
+
+test("a year range never sends the exact-year param beside its native ride", async () => {
+  const queries: URLSearchParams[] = [];
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [
+        {
+          rows: [
+            tpdbRow(uuid(1), "Movie one", "2001-06-01"),
+            tpdbRow(uuid(2), "Movie two", "2004-06-01"),
+          ],
+          next: null,
+          total: 2,
+        },
+      ],
+      scenes: { count: 0, rows: [] },
+      onMovieRequest: (_page, qs) => {
+        queries.push(qs);
+      },
+    }),
+    async () => {
+      // A range rides the releaseDate slot (descending default: the far,
+      // upper side), so the exact-year param must stay off the wire.
+      const page = await browseTitles(
+        planQuery({
+          type: "movie",
+          year: 2001,
+          yearTo: 2005,
+          page: 1,
+          perPage: 10,
+        }),
+        [],
+      );
+      const qs = queries[0]!;
+      assert.equal(qs.get("year"), null);
+      assert.equal(qs.get("date"), "2005-12-31");
+      assert.equal(qs.get("date_operation"), "<=");
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Movie one", "Movie two"],
+      );
+    },
+  );
+});
+
+test("a scene any-of include expansion travels as the native tags criterion", async () => {
+  const inputs: Record<string, unknown>[] = [];
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [],
+      scenes: {
+        count: 1,
+        rows: [stashRow(uuid(1), "Tagged scene", "2024-01-01")],
+      },
+      // The complete listing: three tags contain the term, one does not.
+      stashQueryTagRows: [
+        { id: uuid(11), name: "XYZ Alpha" },
+        { id: uuid(12), name: "XYZ Beta" },
+        { id: uuid(13), name: "xyz gamma" },
+        { id: uuid(14), name: "Unrelated" },
+      ],
+      onScenesRequest: (input) => {
+        inputs.push(input);
+      },
+    }),
+    async () => {
+      const page = await browseTitles(
+        planQuery({
+          type: "scene",
+          include: [{ name: "xyz" }],
+          page: 1,
+          perPage: 10,
+        }),
+        [],
+      );
+      // No anchored id and no singleton: the smallest complete expansion
+      // rides alone as the any-of criterion, in expansion order.
+      assert.deepEqual(inputs[0]!.tags, {
+        value: [uuid(11), uuid(12), uuid(13)],
+        modifier: "INCLUDES",
+      });
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Tagged scene"],
+      );
+    },
+  );
+});
+
+test("a scene anchored exclude travels as the native EXCLUDES criterion", async () => {
+  const inputs: Record<string, unknown>[] = [];
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      moviePages: [],
+      scenes: {
+        count: 1,
+        rows: [stashRow(uuid(1), "Clean scene", "2024-01-01")],
+      },
+      onScenesRequest: (input) => {
+        inputs.push(input);
+      },
+    }),
+    async () => {
+      const page = await browseTitles(
+        planQuery({
+          type: "scene",
+          exclude: [{ name: "Rough", stashdb: uuid(9) }],
+          page: 1,
+          perPage: 10,
+        }),
+        [],
+      );
+      // With no native include the anchored exclusion rides upstream.
+      assert.deepEqual(inputs[0]!.tags, {
+        value: [uuid(9)],
+        modifier: "EXCLUDES",
+      });
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Clean scene"],
+      );
+    },
+  );
+});
+
+// --- VELV-362 mutation-gate killers: plan and stream-seed decisions ---
+
+test("withChildren refuses when any studio entry carries a TPDB id", () => {
+  assert.throws(
+    () =>
+      planBrowseSides(
+        planQuery({
+          studioMode: "withChildren",
+          studios: [{ stashdb: uuid(1) }, { tpdb: uuid(2) }],
+        }),
+      ),
+    (err: unknown) =>
+      appError(400, "invalid_search")(err) &&
+      (err as AppError).message ===
+        "studioMode withChildren is StashDB-only; TPDB studios have no parent criterion.",
+  );
+});
+
+test("a filmography refuses a yearTo that arrives without its year", () => {
+  assert.throws(
+    () =>
+      planBrowseSides(
+        planQuery({
+          type: "movie",
+          performers: [{ tpdb: uuid(4) }],
+          yearTo: 2005,
+        }),
+      ),
+    (err: unknown) =>
+      appError(400, "invalid_search")(err) &&
+      (err as AppError).message ===
+        "A TPDB performer filmography cannot be combined with a year filter.",
+  );
+});
+
+test("an unsupported scene order names StashDB scenes in its refusal", () => {
+  assert.throws(
+    () => planBrowseSides(planQuery({ type: "scene", sort: "relevance" })),
+    (err: unknown) =>
+      appError(400, "invalid_search")(err) &&
+      (err as AppError).message ===
+        '"relevance" order is not available on StashDB scenes.',
+  );
+});
+
+test("planStreams builds no TPDB seeds for a side the plan refuses", () => {
+  // Starred refuses the TPDB side even beside performer entries; the stash
+  // side knows no stashdb id, so no stream qualifies at all.
+  const plan = planStreams(
+    "all",
+    [{ tpdb: uuid(1) }],
+    [],
+    "any",
+    "exact",
+    true,
+  );
+  assert.deepEqual(plan.seeds, []);
+  assert.equal(plan.tpdb, false);
+  assert.equal(plan.stashdb, false);
+});
+
+test("planStreams keeps stashdb-only performers out of the TPDB filmography list", () => {
+  const plan = planStreams(
+    "all",
+    [{ tpdb: uuid(1) }, { stashdb: uuid(2) }],
+    [],
+    "any",
+    "exact",
+    false,
+  );
+  // Only the TPDB-known entry rides a filmography route; the stashdb-only
+  // entry never becomes a route seed with an undefined performer.
+  assert.deepEqual(plan.seeds, [
+    { provider: "tpdb", kind: "movie", filmographyPerformer: uuid(1) },
+    {
+      provider: "stashdb",
+      kind: "scene",
+      performerIds: [uuid(2)],
+      performerAll: false,
+    },
+  ]);
+});
+
+test("a single-performer filmography carries no dedupe key", () => {
+  const plan = planStreams(
+    "movie",
+    [{ tpdb: uuid(1) }],
+    [],
+    "any",
+    "exact",
+    false,
+  );
+  assert.deepEqual(plan.seeds, [
+    { provider: "tpdb", kind: "movie", filmographyPerformer: uuid(1) },
+  ]);
+});
+
+test("planStreams keeps stashdb-only studios out of the TPDB studio seeds", () => {
+  const plan = planStreams(
+    "all",
+    [],
+    [{ tpdb: uuid(1) }, { stashdb: uuid(2) }],
+    "any",
+    "exact",
+    false,
+  );
+  assert.deepEqual(plan.seeds, [
+    { provider: "tpdb", kind: "movie", tpdbStudio: uuid(1) },
+    { provider: "stashdb", kind: "scene", studioIds: [uuid(2)] },
+  ]);
+});
+
+test("planStreams keeps tpdb-only performers out of the stash performer criterion", () => {
+  const plan = planStreams(
+    "scene",
+    [{ tpdb: uuid(1) }, { stashdb: uuid(2) }],
+    [],
+    "any",
+    "exact",
+    false,
+  );
+  assert.deepEqual(plan.seeds, [
+    {
+      provider: "stashdb",
+      kind: "scene",
+      performerIds: [uuid(2)],
+      performerAll: false,
+    },
+  ]);
+});
+
+test("mergedSourceRestricted ignores plain filmography stream counts", () => {
+  const plan = planStreams(
+    "movie",
+    [{ tpdb: uuid(1) }, { tpdb: uuid(2) }],
+    [],
+    "any",
+    "exact",
+    false,
+  );
+  // Two filmography streams are not two merged upstream LISTS of one
+  // studio-family source: a non-mixed order stays legal.
+  assert.equal(mergedSourceRestricted(plan, "title"), false);
+});
+
+test("a single parent-studio stream is not merged-source restricted", () => {
+  const plan = planStreams(
+    "scene",
+    [],
+    [{ stashdb: uuid(3) }],
+    "any",
+    "withChildren",
+    false,
+  );
+  assert.equal(mergedSourceRestricted(plan, "title"), false);
+});
+
+// --- VELV-362 mutation-gate killers: include-criteria decisions ---
+
+test("resolveIncludeCriteria fans out a group at the fan-out cap beside anchored ids", () => {
+  const ids = [uuid(11), uuid(12), uuid(13), uuid(14), uuid(15)];
+  const criteria = resolveIncludeCriteria(
+    ["anchor"],
+    [{ complete: true, dropped: false, ids }],
+  );
+  // Five ids is the whole fan-out cap: the group still qualifies.
+  assert.deepEqual(criteria.fanoutIds, ids);
+  assert.deepEqual(criteria.localTermIndexes, []);
+  assert.equal(criteria.freeTextNative, true);
+});
+
+test("resolveIncludeCriteria fans out a group that exactly fits the native id cap", () => {
+  const anchored = Array.from({ length: 20 }, (_, i) => uuid(20 + i));
+  const ids = [uuid(41), uuid(42), uuid(43), uuid(44), uuid(45)];
+  const criteria = resolveIncludeCriteria(anchored, [
+    { complete: true, dropped: false, ids },
+  ]);
+  // 20 anchored + 5 group ids = 25 = the native cap: still fits.
+  assert.deepEqual(criteria.fanoutIds, ids);
+  assert.deepEqual(criteria.localTermIndexes, []);
+});
+
+test("resolveIncludeCriteria never fans out a singleton group beside itself", () => {
+  const criteria = resolveIncludeCriteria(
+    [],
+    [{ complete: true, dropped: false, ids: [uuid(11)] }],
+  );
+  // The singleton already joins the all-of criterion; fanning it out would
+  // open a stream identical to the main one.
+  assert.deepEqual(criteria.fanoutIds, []);
+  assert.deepEqual(criteria.allOf, [uuid(11)]);
+  assert.equal(criteria.freeTextNative, true);
+});
+
+test("resolveIncludeCriteria fans out the smallest qualifying group", () => {
+  const four = [uuid(11), uuid(12), uuid(13), uuid(14)];
+  const two = [uuid(21), uuid(22)];
+  const criteria = resolveIncludeCriteria(
+    ["anchor"],
+    [
+      { complete: true, dropped: false, ids: four },
+      { complete: true, dropped: false, ids: two },
+    ],
+  );
+  assert.deepEqual(criteria.fanoutIds, two);
+  assert.deepEqual(criteria.localTermIndexes, [0]);
+  assert.equal(criteria.freeTextNative, true);
+});
+
+test("resolveIncludeCriteria keeps freeTextNative beside a singleton expansion", () => {
+  const criteria = resolveIncludeCriteria(
+    ["anchor"],
+    [{ complete: true, dropped: false, ids: [uuid(11)] }],
+  );
+  // A singleton rides the native all-of criterion: its ceiling degrades
+  // softly even though no group fans out.
+  assert.deepEqual(criteria.allOf, ["anchor", uuid(11)]);
+  assert.deepEqual(criteria.fanoutIds, []);
+  assert.equal(criteria.freeTextNative, true);
+});
+
+test("resolveIncludeCriteria keeps a group one past the fan-out cap local beside anchored ids", () => {
+  // Six ids sits one past FANOUT_GROUP_CAP (5) while the combined
+  // criterion still fits the native id cap (1 anchored + 6 <= 25): only
+  // the fan-out cap disqualifies the group, so it must re-check locally
+  // with freeTextNative false. The 26-id union pin cannot see this clause
+  // — its group also busts the native cap, so the fan-out cap is not the
+  // deciding guard there.
+  const ids = [uuid(51), uuid(52), uuid(53), uuid(54), uuid(55), uuid(56)];
+  assert.deepEqual(
+    resolveIncludeCriteria(
+      [uuid(50)],
+      [{ complete: true, dropped: false, ids }],
+    ),
+    {
+      allOf: [uuid(50)],
+      anyOf: [],
+      fanoutIds: [],
+      localTermIndexes: [0],
+      freeTextNative: false,
+      provablyEmpty: false,
+    },
+  );
+});
+
+// --- VELV-362 mutation-gate killers: merge exhaustion aggregation ---
+
+test("a live stream drained beside an exhausted one keeps hasMore and hides the total", async () => {
+  await runBrowse(
+    scriptedUpstream({
+      tagRows: [],
+      // TPDB's fake-cap total (10000) is unproven, so the native sums can
+      // never become the merged total: the exhaustion branch is the only
+      // total source, and it must stay hidden while a live stream still
+      // continues.
+      moviePages: [
+        {
+          rows: [tpdbRow(uuid(1), "Movie one", "2024-04-01")],
+          next: null,
+          total: 10000,
+        },
+      ],
+      // Unused while scenePages is present; the fixture types require it.
+      scenes: { count: 10000, rows: [] },
+      scenePages: [
+        {
+          count: 10000,
+          rows: [
+            stashRow(uuid(2), "Scene one", "2024-06-01"),
+            stashRow(uuid(3), "Scene two", "2024-05-01"),
+            stashRow(uuid(4), "Scene three", "2024-03-01"),
+          ],
+        },
+        {
+          count: 10000,
+          rows: [stashRow(uuid(5), "Scene four", "2024-02-01")],
+        },
+      ],
+    }),
+    async () => {
+      // The page drains both streams: the movie stream ends on its own
+      // (no next link) with its row consumed, and the scene stream's
+      // page-2 row is this page's last item, so its buffer empties too —
+      // yet its count attests 10000, so the scene stream is not
+      // exhausted. One stream may read exhausted here while another is
+      // still live: the browse continues, and the exhaustion count stays
+      // unproven instead of pinning the rows served so far.
+      const page = await browseTitles(
+        planQuery({ type: "all", page: 1, perPage: 5 }),
+        [],
+      );
+      assert.deepEqual(
+        page.items.map((d) => d.title),
+        ["Scene one", "Scene two", "Movie one", "Scene three", "Scene four"],
+      );
+      assert.equal(page.hasMore, true);
+      assert.equal(page.totalCountKnown, false);
+      assert.equal(page.total, undefined);
     },
   );
 });

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   filterName,
+  hasName,
   seedDetail,
   seedFacetTile,
   seedName,
@@ -97,4 +98,12 @@ test("seedFacetTile seeds the tile and its cross-provider counterpart", () => {
     name: "Lone Facet",
   });
   assert.equal(filterName("tpdb", "tag", "f3"), "Lone Facet");
+});
+
+test("hasName reports only seeded ids, so chips can skip the id fallback", () => {
+  seedName({ provider: "tpdb", kind: "scene", id: "h1" }, "Scene One");
+  assert.equal(hasName("tpdb", "scene", "h1"), true);
+  assert.equal(hasName("tpdb", "scene", "h2"), false);
+  assert.equal(hasName("tpdb", "movie", "h1"), false);
+  assert.equal(hasName("stashdb", "scene", "h1"), false);
 });

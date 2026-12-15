@@ -222,3 +222,95 @@ test("the bulk count line names auto-approvals only when the grant policy made s
   // A capacity stop body carries no counters: nothing is invented.
   assert.deepEqual(bulkRequestCounts({}), []);
 });
+
+test("bulkRequestCounts omits zero and missing counters", () => {
+  // Zero counts and counts the response never carried must not render,
+  // not even as 0: only the fields the server sent appear.
+  assert.deepEqual(bulkRequestCounts({ requested: 4, failed: [] }), [
+    "4 requested",
+    "0 failed",
+  ]);
+  assert.deepEqual(bulkRequestCounts({ requested: 1 }), ["1 requested"]);
+  assert.deepEqual(bulkRequestCounts({ requested: 2, autoApproved: 1 }), [
+    "2 requested",
+    "1 auto-approved",
+  ]);
+});
+
+test("a rejection that is not even an object is one failure, never a crash", async () => {
+  // errorCode answers undefined for null and for primitives, so the runner
+  // counts the post as failed and resolves instead of throwing.
+  for (const junk of [null, "boom"]) {
+    const result = await runRequestAll(
+      [movie("junk")],
+      () => Promise.reject(junk),
+      1,
+    );
+    assert.equal(result.requested, 0);
+    assert.equal(result.failed, 1);
+    assert.equal(result.notSent, 0);
+    assert.equal(result.stopped, null);
+    assert.deepEqual(result.settled, []);
+  }
+});
+
+test("an exhausted batch ends the runner without a post past its end", async () => {
+  const posted: string[] = [];
+  const result = await runRequestAll(
+    [movie("m0"), movie("m1")],
+    async (ref: MediaReference | undefined) => {
+      await Promise.resolve();
+      // The runner must stop at the batch end; a call past it would trip
+      // this guard and fail the tallies below.
+      if (!ref) throw new CodedError("request_limit", "posted past the batch");
+      posted.push(ref.id);
+      return {};
+    },
+    1,
+  );
+  assert.deepEqual(posted, ["m0", "m1"]);
+  assert.equal(result.requested, 2);
+  assert.equal(result.autoApproved, 0);
+  assert.equal(result.existing, 0);
+  assert.equal(result.failed, 0);
+  assert.equal(result.notSent, 0);
+  assert.equal(result.stopped, null);
+  assert.deepEqual(result.settled, ["tpdb:movie:m0", "tpdb:movie:m1"]);
+});
+
+test("auto-approved counts only the posts the grant policy approved", async () => {
+  const result = await runRequestAll(
+    [movie("plain1"), movie("plain2"), movie("granted")],
+    async (ref) => {
+      await Promise.resolve();
+      return ref.id === "granted" ? { autoApproved: true } : {};
+    },
+    3,
+  );
+  assert.equal(result.requested, 3);
+  assert.equal(result.autoApproved, 1);
+  assert.deepEqual(result.settled, [
+    "tpdb:movie:plain1",
+    "tpdb:movie:plain2",
+    "tpdb:movie:granted",
+  ]);
+});
+
+test("the first request_limit stop wins when several posts hit the cap at once", async () => {
+  const result = await runRequestAll(
+    [movie("a"), movie("b"), movie("c")],
+    async (ref) => {
+      await Promise.resolve();
+      throw new CodedError("request_limit", `cap hit on ${ref.id}`);
+    },
+    3,
+  );
+  // The stop reports the first refusal, not the last one to land.
+  assert.deepEqual(result.stopped, {
+    code: "request_limit",
+    message: "cap hit on a",
+  });
+  assert.equal(result.failed, 3);
+  assert.equal(result.notSent, 0);
+  assert.deepEqual(result.settled, []);
+});

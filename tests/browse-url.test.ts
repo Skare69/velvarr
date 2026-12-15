@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   BROWSE_KEYS,
+  browseFilterHref,
+  browseFilterPatch,
   clearBrowseKeys,
   countActiveFilters,
   performerModePatch,
@@ -1081,5 +1083,330 @@ test("property: canonical query round trips through parseBrowseQuery unchanged",
       );
     }),
     { seed: 42, numRuns: 150 },
+  );
+});
+
+// --- detail-page entry points (VELV-362 triage): browseFilterHref and
+// browseFilterPatch had no suite coverage; these pin the wire shape. ---
+
+// The fresh-browse skeleton browseFilterPatch emits for every entry point:
+// every browse key cleared, the jump's own view keys set.
+const freshBrowse: Record<string, string | null> = {
+  type: null,
+  q: null,
+  include: null,
+  exclude: null,
+  studios: null,
+  studioTpdb: null,
+  studioStashdb: null,
+  performers: null,
+  performerMode: null,
+  performerTpdb: null,
+  performerStashdb: null,
+  performerStarred: null,
+  requested: null,
+  received: null,
+  studioMode: null,
+  year: null,
+  yearTo: null,
+  date: null,
+  date_operation: null,
+  dateTo: null,
+  sort: null,
+  direction: null,
+  perPage: null,
+  view: "titles",
+  name: null,
+  provider: null,
+  moviePage: null,
+  scenePage: null,
+  kind: null,
+  id: null,
+};
+
+// Callers carry count-style extras on their tag objects; only the
+// selection fields may reach the wire.
+const countedTag = {
+  name: "Horror",
+  tpdb: "t1",
+  stashdb: "s1",
+  count: 3,
+  href: "#",
+};
+
+test("browseFilterPatch lands a detail entry point on the titles view with only the filter's own keys", () => {
+  // A TPDB performer rides the movies tab; a StashDB performer rides the
+  // scenes tab and keeps the display label it was picked with.
+  assert.deepEqual(
+    browseFilterPatch({ param: "performerTpdb", provider: "tpdb", id: "p1" }),
+    { ...freshBrowse, type: "movie", performers: '[{"tpdb":"p1"}]' },
+  );
+  assert.deepEqual(
+    browseFilterPatch({
+      param: "performerStashdb",
+      provider: "stashdb",
+      id: "s1",
+      name: "Bob",
+    }),
+    {
+      ...freshBrowse,
+      type: "scene",
+      name: "Bob",
+      performers: '[{"name":"Bob","stashdb":"s1"}]',
+    },
+  );
+  // Studios ride the same tab rules; a StashDB studio with children
+  // carries the studioMode carrier on top.
+  assert.deepEqual(
+    browseFilterPatch({
+      param: "studioTpdb",
+      provider: "tpdb",
+      id: "st1",
+      name: "ACME",
+    }),
+    {
+      ...freshBrowse,
+      type: "movie",
+      name: "ACME",
+      studios: '[{"name":"ACME","tpdb":"st1"}]',
+    },
+  );
+  assert.deepEqual(
+    browseFilterPatch({
+      param: "studioStashdb",
+      provider: "stashdb",
+      id: "st2",
+      studioMode: "withChildren",
+    }),
+    {
+      ...freshBrowse,
+      type: "scene",
+      studios: '[{"stashdb":"st2"}]',
+      studioMode: "withChildren",
+    },
+  );
+  // A year entry point rides the movies tab on either provider and lands
+  // on the year key itself.
+  assert.deepEqual(
+    browseFilterPatch({ param: "year", provider: "tpdb", id: "1990" }),
+    { ...freshBrowse, type: "movie", year: "1990" },
+  );
+  assert.deepEqual(
+    browseFilterPatch({ param: "year", provider: "stashdb", id: "1990" }),
+    { ...freshBrowse, type: "movie", year: "1990" },
+  );
+});
+
+test("browseFilterPatch merges the counterpart id into one performers entry and drops the type", () => {
+  // One entry carries every known id so browse runs both sides at once;
+  // no single tab can host the pair, so the type drops to All.
+  assert.deepEqual(
+    browseFilterPatch({
+      param: "performerTpdb",
+      provider: "tpdb",
+      id: "p1",
+      name: "Alice",
+      counterpart: { param: "performerStashdb", id: "s9" },
+    }),
+    {
+      ...freshBrowse,
+      name: "Alice",
+      performers: '[{"name":"Alice","tpdb":"p1","stashdb":"s9"}]',
+    },
+  );
+  assert.deepEqual(
+    browseFilterPatch({
+      param: "performerStashdb",
+      provider: "stashdb",
+      id: "s1",
+      counterpart: { param: "performerTpdb", id: "p2" },
+    }),
+    { ...freshBrowse, performers: '[{"stashdb":"s1","tpdb":"p2"}]' },
+  );
+});
+
+test("browseFilterPatch rides the tag selection fields and drops count-style extras", () => {
+  // An include entry point lands on the scenes tab on StashDB and carries
+  // the tag's selection fields only — count and href never reach the wire.
+  assert.deepEqual(
+    browseFilterPatch({
+      param: "include",
+      provider: "stashdb",
+      id: "horror",
+      tag: countedTag,
+    }),
+    {
+      ...freshBrowse,
+      type: "scene",
+      include: '[{"name":"Horror","tpdb":"t1","stashdb":"s1"}]',
+    },
+  );
+  // A performer entry point carries its tag beside the constraint so the
+  // grid filters both at once.
+  assert.deepEqual(
+    browseFilterPatch({
+      param: "performerStashdb",
+      provider: "stashdb",
+      id: "s1",
+      tag: { name: "Drama", stashdb: "t2" },
+    }),
+    {
+      ...freshBrowse,
+      type: "scene",
+      include: '[{"name":"Drama","stashdb":"t2"}]',
+      performers: '[{"stashdb":"s1"}]',
+    },
+  );
+  // An include entry point without a tag falls back to its provider id.
+  assert.deepEqual(
+    browseFilterPatch({ param: "include", provider: "stashdb", id: "horror" }),
+    { ...freshBrowse, type: "scene", include: "horror" },
+  );
+});
+
+test("browseFilterHref builds the real /? href from the patch's set keys only", () => {
+  // Middle-click opens the same browse a plain click opens in place: null
+  // keys never appear on the wire, and the query is percent-encoded
+  // exactly as a browser address bar carries it.
+  assert.equal(
+    browseFilterHref({ param: "performerTpdb", provider: "tpdb", id: "p1" }),
+    "/?type=movie&performers=%5B%7B%22tpdb%22%3A%22p1%22%7D%5D&view=titles",
+  );
+  assert.equal(
+    browseFilterHref({
+      param: "performerTpdb",
+      provider: "tpdb",
+      id: "p1",
+      name: "Alice",
+      counterpart: { param: "performerStashdb", id: "s9" },
+      tag: { name: "Horror", tpdb: "t1" },
+    }),
+    "/?include=%5B%7B%22name%22%3A%22Horror%22%2C%22tpdb%22%3A%22t1%22%7D%5D&performers=%5B%7B%22name%22%3A%22Alice%22%2C%22tpdb%22%3A%22p1%22%2C%22stashdb%22%3A%22s9%22%7D%5D&view=titles&name=Alice",
+  );
+  assert.equal(
+    browseFilterHref({
+      param: "studioStashdb",
+      provider: "stashdb",
+      id: "st2",
+      studioMode: "withChildren",
+    }),
+    "/?type=scene&studios=%5B%7B%22stashdb%22%3A%22st2%22%7D%5D&studioMode=withChildren&view=titles",
+  );
+  assert.equal(
+    browseFilterHref({ param: "year", provider: "tpdb", id: "1990" }),
+    "/?type=movie&year=1990&view=titles",
+  );
+});
+
+test("studiosPatch writes the JSON list and deletes the key for an empty list", () => {
+  // An empty list clears the constraint; a list rides as its JSON.
+  assert.deepEqual(studiosPatch([], state()), { studios: null });
+  assert.deepEqual(studiosPatch([{ name: "ACME", tpdb: "st1" }], state()), {
+    studios: '[{"name":"ACME","tpdb":"st1"}]',
+  });
+});
+
+test("dateRangePatch swaps out-of-order bounds and keeps a repeated bound as a point", () => {
+  // Wrong order swaps: the wire always carries the earlier date as the
+  // `>=` bound and the later one as the inclusive dateTo.
+  assert.deepEqual(dateRangePatch("2021-12-31", "2019-01-01"), {
+    year: null,
+    yearTo: null,
+    date: "2019-01-01",
+    date_operation: ">=",
+    dateTo: "2021-12-31",
+  });
+  // In order, the range stays as given (the swap never fires).
+  assert.deepEqual(dateRangePatch("2019-01-01", "2021-12-31"), {
+    year: null,
+    yearTo: null,
+    date: "2019-01-01",
+    date_operation: ">=",
+    dateTo: "2021-12-31",
+  });
+  // A repeated bound is a single-day window in the `>=` form.
+  assert.deepEqual(dateRangePatch("2019-01-01", "2019-01-01"), {
+    year: null,
+    yearTo: null,
+    date: "2019-01-01",
+    date_operation: ">=",
+    dateTo: "2019-01-01",
+  });
+});
+
+test("isCompleteDateEntry rejects strings that are not a complete date value", () => {
+  // The regex anchors both ends: junk before or after a valid date body
+  // is not a value a date input can commit, and one-digit segments are
+  // not complete either.
+  assert.deepEqual(
+    [
+      "",
+      "2020-01-01",
+      "0001-01-01",
+      "2020-1-01",
+      "2020-01-1",
+      "x2020-01-01",
+      "2020-01-01x",
+      "2020-01-011",
+    ].map(isCompleteDateEntry),
+    [true, true, false, false, false, false, false, false],
+  );
+});
+
+test("countActiveFilters never counts the dateTo range bound", () => {
+  assert.equal(countActiveFilters({ dateTo: "2020-12-31" }), 0);
+  // It still counts the constraints beside it.
+  assert.equal(
+    countActiveFilters({ date: "2020-01-01", dateTo: "2020-12-31" }),
+    1,
+  );
+});
+
+test("property: dateRangePatch always reports the ordered bounds on the date keys", () => {
+  // Oracle: the bounds sort themselves — the earlier date is the `>=`
+  // bound, the later one the inclusive dateTo; a missing lower bound
+  // degrades to the plain `<=` form.
+  const oracle = (from: string, to: string): Record<string, string | null> => {
+    const none = { year: null, yearTo: null };
+    if (from !== "" && to !== "") {
+      const [lo, hi] = to < from ? [to, from] : [from, to];
+      return { ...none, date: lo, date_operation: ">=", dateTo: hi };
+    }
+    if (to !== "") {
+      return { ...none, date: to, date_operation: "<=", dateTo: null };
+    }
+    if (from !== "") {
+      return { ...none, date: from, date_operation: ">=", dateTo: null };
+    }
+    return { ...none, date: null, date_operation: null, dateTo: null };
+  };
+  fc.assert(
+    fc.property(
+      fc.string({ maxLength: 20 }),
+      fc.string({ maxLength: 20 }),
+      (from, to) => {
+        assert.deepEqual(dateRangePatch(from, to), oracle(from, to));
+      },
+    ),
+    { seed: 42, numRuns: 200 },
+  );
+});
+
+test("property: isCompleteDateEntry judges a date-shaped value by its unpadded year", () => {
+  // A native date input only reports "" or YYYY-MM-DD; within that shape
+  // the zero-padded years Chrome types hold the entry back, every other
+  // complete date commits.
+  const digit = fc.nat(9).map(String);
+  const dateShape = fc
+    .tuple(digit, digit, digit, digit, digit, digit, digit, digit)
+    .map(
+      ([a, b, c, d, m1, m2, d1, d2]) =>
+        `${a}${b}${c}${d}-${m1}${m2}-${d1}${d2}`,
+    );
+  fc.assert(
+    fc.property(dateShape, (v) => {
+      assert.equal(isCompleteDateEntry(v), v[0] !== "0");
+    }),
+    { seed: 42, numRuns: 100 },
   );
 });

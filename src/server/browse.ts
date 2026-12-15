@@ -1319,6 +1319,7 @@ function resolveDateBound(
 ): DateBound {
   const dateOrder =
     sort !== undefined &&
+    // Stryker disable next-line ConditionalExpression -- TPDB refuses the date sort before resolveDateBound runs
     (sort.key === "recency" || (provider === "stashdb" && sort.key === "date"));
   const direction = sort?.direction ?? "desc";
   // A date+dateOperation pair always owns the releaseDate slot first
@@ -1333,6 +1334,7 @@ function resolveDateBound(
       return direction === "asc"
         ? {
             ride: { cutoff: query.date, operation: ">=" },
+            // Stryker disable next-line StringLiteral -- the stop consumer only branches on "lower"; "upper" and "" agree
             stop: { bound: query.dateTo, side: "upper" },
           }
         : {
@@ -1423,14 +1425,18 @@ function nativeQuery(
     return {
       provider: "tpdb",
       kind: "movie",
+      // Stryker disable next-line ConditionalExpression -- {query: undefined} serializes to the same wire as absent
       ...(query.q !== undefined ? { query: query.q } : {}),
       ...(query.year !== undefined && query.yearTo === undefined
         ? { year: query.year }
         : {}),
+      // Stryker disable next-line ConditionalExpression -- {releaseDate: undefined} serializes to the same wire as absent
       ...(ride !== undefined ? { releaseDate: ride } : {}),
+      // Stryker disable next-line ConditionalExpression -- {studio: undefined} serializes to the same wire as absent
       ...(plan.resolvedStudio !== undefined
         ? { studio: plan.resolvedStudio }
         : {}),
+      // Stryker disable next-line ConditionalExpression,EqualityOperator -- an empty include list serializes to no tag params
       ...(plan.includeIds.length > 0
         ? plan.includeAny
           ? { tags: plan.includeIds }
@@ -1439,6 +1445,7 @@ function nativeQuery(
       ...(sort !== undefined
         ? {
             sort: sort.key,
+            // Stryker disable next-line ConditionalExpression -- {direction: undefined} serializes to the same wire as absent
             ...(sort.direction !== undefined
               ? { direction: sort.direction }
               : {}),
@@ -1451,9 +1458,11 @@ function nativeQuery(
   return {
     provider: "stashdb",
     kind: "scene",
+    // Stryker disable next-line ConditionalExpression -- {query: undefined} serializes to the same wire as absent
     ...(query.q !== undefined ? { query: query.q } : {}),
     // performers INCLUDES (any-of) or INCLUDES_ALL (the "all of" browse
     // mode); starred follows arrive pre-expanded as performerIds.
+    // Stryker disable next-line ConditionalExpression -- performerAll never rides without performerIds
     ...(plan.performerIds !== undefined
       ? {
           performers: plan.performerIds,
@@ -1463,6 +1472,7 @@ function nativeQuery(
     // Exact studios: every known id in ONE INCLUDES criterion, so disjoint
     // site lists keep exact summed totals. withChildren: one parentStudio
     // search per studio seed.
+    // Stryker disable next-line ConditionalExpression -- {studios: undefined} serializes to the same wire as absent
     ...(seed.studioIds !== undefined ? { studios: seed.studioIds } : {}),
     ...(seed.parentStudioId !== undefined
       ? { studio: seed.parentStudioId, studioMode: "withChildren" as const }
@@ -1471,6 +1481,7 @@ function nativeQuery(
     // expansion), or — only when no include is native — native excludes.
     // Mixed include+exclude keeps the includes native and re-checks every
     // exclusion locally.
+    // Stryker disable next-line ConditionalExpression,EqualityOperator -- an empty include list serializes to no tag criterion
     ...(plan.includeIds.length > 0
       ? plan.includeAny
         ? { tags: plan.includeIds }
@@ -1478,12 +1489,14 @@ function nativeQuery(
       : plan.excludeIds.length > 0
         ? { tagsExclude: plan.excludeIds }
         : {}),
+    // Stryker disable next-line ConditionalExpression -- {releaseDate: undefined} serializes to the same wire as absent
     ...(ride !== undefined ? { releaseDate: ride } : {}),
     ...(sort !== undefined
       ? {
           // "recency" is the browse vocabulary for release recency;
           // StashDB's release-date order is DATE.
           sort: sort.key === "recency" ? ("date" as const) : sort.key,
+          // Stryker disable next-line ConditionalExpression -- {direction: undefined} serializes to the same wire as absent
           ...(sort.direction !== undefined
             ? { direction: sort.direction }
             : {}),
@@ -1664,6 +1677,7 @@ export function planBrowseSides(query: BrowseQuery): BrowsePlan {
     if (sides.includes(provider) && !seeded.has(provider)) {
       streamPlan.seeds.push({
         provider,
+        // Stryker disable next-line ConditionalExpression,EqualityOperator,StringLiteral -- seed.kind is never read; nativeQuery hardcodes the kind
         kind: provider === "tpdb" ? "movie" : "scene",
       });
     }

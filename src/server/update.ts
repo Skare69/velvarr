@@ -22,6 +22,7 @@ let inflight: Promise<UpdateInfo | null> | null = null;
 function backoffHint(res: Response, now: number): number {
   let hint = 0;
   const retryAfter = res.headers.get("retry-after");
+  // Stryker disable next-line ConditionalExpression -- absent or empty header parses to 0 ms, same as skipping
   if (retryAfter) {
     const seconds = Number(retryAfter);
     const parsedMs = Number.isFinite(seconds)

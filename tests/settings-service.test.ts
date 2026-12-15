@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   CONNECTION_STATE_LABEL,
   createSettingsOperationQueue,
+  runProbe,
 } from "../src/lib/settings-service.ts";
 
 test("the connection chip copy is pinned for every state", () => {
@@ -53,4 +54,26 @@ test("a failed settings probe cannot block later saves or checks", async () => {
     await run(async () => "checked after save"),
     "checked after save",
   );
+});
+
+test("probes read at once instead of queueing behind an in-flight save", async () => {
+  const run = createSettingsOperationQueue();
+  const events: string[] = [];
+  const { promise: barrier, resolve: release } = Promise.withResolvers<void>();
+  const save = run(async () => {
+    events.push("save started");
+    await barrier;
+    return "saved";
+  });
+  // On-load and button-triggered probes only read, so they run even while
+  // the shared queue holds a save (VELV-181).
+  const probe = runProbe(async () => {
+    events.push("probe");
+    return "probed";
+  });
+  await Promise.resolve();
+  assert.deepEqual(events, ["probe", "save started"]);
+  release();
+  assert.equal(await save, "saved");
+  assert.equal(await probe, "probed");
 });

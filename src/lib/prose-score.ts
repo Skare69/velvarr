@@ -235,6 +235,7 @@ export function allSourcesInText(text: string, draft: ProseDraft): boolean {
 /** Nearest-rank percentile of a sorted copy, so the caller's list keeps its
  * order; an empty list has no latency and reads 0. */
 export function percentile(values: number[], p: number): number {
+  // Stryker disable next-line ConditionalExpression -- empty list: rank 1 over an empty sort reads sorted[0] ?? 0, still 0
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
   const rank = Math.max(1, Math.ceil((p / 100) * sorted.length));
@@ -249,6 +250,7 @@ const entryKeysOk = (
 
 /** Whether the reply envelope holds exactly the picks key. */
 const replyKeysOk = (reply: object): reply is { picks: unknown } =>
+  // Stryker disable next-line MethodExpression -- single-key envelope: join order cannot flip the picks check
   Object.keys(reply).sort().join() === "picks";
 
 /** The raw repair reply against its items' phrases and candidate tags, for
@@ -446,6 +448,7 @@ function buildBars(
   return rows.map((row) => {
     if (row.rule === "zero") {
       const count = counts[row.name];
+      // Stryker disable next-line ConditionalExpression,StringLiteral,CallExpression -- unreachable: zeroBarCounts always supplies every zero bar metric
       if (count === undefined) throw new Error(`no metric for bar ${row.name}`);
       return {
         name: row.name,
@@ -456,7 +459,9 @@ function buildBars(
     }
     const rate = rates[row.name];
     const min = row.min;
+    // Stryker disable next-line ConditionalExpression,LogicalOperator,BlockStatement,CallExpression -- unreachable: rates and min are defined for every bar row
     if (rate === undefined || min === undefined) {
+      // Stryker disable next-line StringLiteral -- unreachable: the guard above cannot fire
       throw new Error(`no metric for bar ${row.name}`);
     }
     return {

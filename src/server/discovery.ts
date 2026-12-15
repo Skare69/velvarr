@@ -60,6 +60,7 @@ function fingerprint(hiddenTags: CatalogTagSelection[]): string {
   // serve wrong data (a not-configured build throws and is never cached),
   // but identical keys keep the cache stable.
   const configuredTpdb = providerConfigured("tpdb");
+  // Stryker disable next-line StringLiteral -- credential() folds every non-tpdb name onto the StashDB credential.
   const configuredStashdb = providerConfigured("stashdb");
   // Canonical: one tag set is one key. Each selection folds to its
   // normalized label plus provider ids — the same pairing tagMatches and
@@ -117,6 +118,7 @@ function followsFingerprint(accountId: string): string {
 // build out of discover_cache, so recovery lands on the next request.
 const NON_OUTAGE_SOURCE_CODES: Record<string, true> = {
   provider_not_configured: true,
+  // Stryker disable next-line BooleanLiteral -- soft-ceiling streams are unreachable from discovery's fixed builds.
   scan_ceiling: true,
 };
 
@@ -135,6 +137,7 @@ async function readThrough<T>(
     const hit = getDiscoverCache(key);
     if (
       hit !== undefined &&
+      // Stryker disable next-line EqualityOperator -- exact-TTL equality needs a same-millisecond Date.now() tie.
       Date.now() - hit.fetchedAt < DISCOVER_CACHE_TTL_MS
     ) {
       return JSON.parse(hit.payload) as T;
@@ -174,11 +177,14 @@ export async function cachedReleases(
           browseTitles(
             parseBrowseQuery(
               new URLSearchParams({
+                // Stryker disable next-line StringLiteral -- type steers only entity notices and mixed-sort refusals this fixed build never carries.
                 type: "all",
                 sort: "recency",
+                // Stryker disable next-line StringLiteral -- the merge and both providers fold the dropped direction onto desc.
                 direction: "desc",
                 date: today,
                 date_operation: "<=",
+                // Stryker disable next-line StringLiteral -- parseBrowseQuery maps an empty page to 1.
                 page: "1",
                 perPage: String(SHELF_ITEMS + MORE_PREVIEWS),
               }),
@@ -204,9 +210,11 @@ export async function cachedTrending(
     () =>
       searchVisibleCatalog(
         {
+          // Stryker disable next-line StringLiteral -- searchCatalog folds every non-tpdb provider onto the StashDB scene path.
           provider: "stashdb",
           kind: "scene",
           sort: "trending",
+          // Stryker disable next-line StringLiteral -- the scene query folds every non-asc direction onto DESC.
           direction: "desc",
           page: 1,
           perPage: SHELF_ITEMS + MORE_PREVIEWS,

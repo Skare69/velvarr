@@ -87,6 +87,7 @@ export type CredentialCardAction =
 /** The draft's own result dies with the draft: a changed or cleared editor
  * would otherwise show a verdict for values nobody can see anymore. */
 function dropDraftResult(state: CredentialCardState): CredentialCardState {
+  // Stryker disable next-line ConditionalExpression -- reset branch spreads the same values, so the branch choice is invisible
   return state.draftCheck === null &&
     !state.draftChecking &&
     state.draftCheckError === null
