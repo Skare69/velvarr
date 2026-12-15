@@ -199,8 +199,9 @@ for (const lookup of ["TMPDIR", "TEMP"]) {
       import cp from "node:child_process";
       import os from "node:os";
       import { syncBuiltinESMExports } from "node:module";
+      const [scriptUrl, metadata, lookup] = process.argv.slice(1);
       const spawnSync = cp.spawnSync;
-      os.tmpdir = () => process.env[process.argv[3]];
+      os.tmpdir = () => process.env[lookup];
       cp.spawnSync = (command, args, options) => {
         if (command === "git") {
           if (args[0] === "describe") return { status: 0, stdout: "v0.44.0\\n" };
@@ -208,13 +209,16 @@ for (const lookup of ["TMPDIR", "TEMP"]) {
         }
         if (command === "stryker") return spawnSync(process.execPath, [
           "--input-type=module", "--eval", ${JSON.stringify(reportOwner)},
-          args[1], process.argv[2], process.argv[3],
+          args[1], metadata, lookup,
         ], { env: options.env, encoding: "utf8" });
         throw new Error("Unexpected fixture command: " + command);
       };
       syncBuiltinESMExports();
+      // The wrapper's fixture args are not the script's CLI: drop them so
+      // the script reads no positional arguments.
+      process.argv.length = 2;
       // Install process fixtures before the wrapper imports its config.
-      await import(process.argv[1]);
+      await import(scriptUrl);
     `;
     const result = spawnSync(
       process.execPath,
@@ -319,6 +323,9 @@ function runDeltaSecurity(
       ], { env: options.env, stdio: "inherit" });
     };
     syncBuiltinESMExports();
+    // The wrapper's fixture args are not the script's CLI: drop them so
+    // the script reads no positional arguments.
+    process.argv.length = 2;
     // Install the fixtures before the wrapper imports its config.
     await import(wrapper);
   `;

@@ -1,8 +1,12 @@
-// test:mutation:delta - mutate only the files changed since the last tag.
+// test:mutation:delta - mutate only the files changed since a base ref.
 // Review and release cards run this instead of the full gate: same config
-// and suites, but the mutant set is the working-tree diff against the
-// newest reachable tag, intersected with stryker.config.mjs's mutate
-// globs. The run is a review instrument, not a merge bar: it reports the
+// and suites, but the mutant set is the diff against the base,
+// intersected with stryker.config.mjs's mutate globs. Without arguments
+// the base is the newest reachable tag and the diff runs against the
+// working tree. The optional arguments `<base> [<head>]` name that range
+// instead: a review of a commit range can gate exactly its own files, so
+// a late-range release review does not pay for the whole tag diff. The
+// run is a review instrument, not a merge bar: it reports the
 // diff's score and prints every survivor, and it does not enforce break,
 // because a release diff can carry the known accepted survivors
 // (browse.ts, related.ts) that only the full gate's whole denominator
@@ -20,17 +24,38 @@ function git(args) {
   return spawnSync("git", args, { encoding: "utf8" });
 }
 
-const described = git(["describe", "--tags", "--abbrev=0"]);
-if (described.status !== 0) {
+// Positional arguments: an optional base ref, then an optional head ref.
+// A trailing `--` pins both sides to revisions, so a path-looking
+// argument fails in git instead of narrowing the file list to one path.
+const argv = process.argv.slice(2);
+if (argv.length > 2) {
   console.error(
-    "test:mutation:delta: git describe found no tag:",
-    described.stderr.trim(),
+    "test:mutation:delta: usage: bun run test:mutation:delta [<base> [<head>]]",
   );
   process.exit(1);
 }
-const tag = described.stdout.trim();
+const [baseArg, headArg] = argv;
 
-const diff = git(["diff", "--name-only", tag]);
+let baseLabel;
+if (baseArg === undefined) {
+  const described = git(["describe", "--tags", "--abbrev=0"]);
+  if (described.status !== 0) {
+    console.error(
+      "test:mutation:delta: git describe found no tag:",
+      described.stderr.trim(),
+    );
+    process.exit(1);
+  }
+  baseLabel = described.stdout.trim();
+} else {
+  baseLabel = baseArg;
+}
+
+const diff = git(
+  headArg === undefined
+    ? ["diff", "--name-only", baseLabel, "--"]
+    : ["diff", "--name-only", baseLabel, headArg, "--"],
+);
 if (diff.status !== 0) {
   console.error("test:mutation:delta: git diff failed:", diff.stderr.trim());
   process.exit(1);
@@ -88,7 +113,7 @@ const targets = changed.filter((name) => matches(name) && existsSync(name));
 
 if (targets.length === 0) {
   console.log(
-    `test:mutation:delta: no file changed since ${tag} is under the mutate globs; nothing to run.`,
+    `test:mutation:delta: no file changed since ${baseLabel} is under the mutate globs; nothing to run.`,
   );
   process.exit(0);
 }
@@ -126,7 +151,7 @@ if (unmatched.length > 0) {
 }
 
 console.log(
-  `test:mutation:delta: ${targets.length} file(s) changed since ${tag} are under the mutate globs:`,
+  `test:mutation:delta: ${targets.length} file(s) changed since ${baseLabel} are under the mutate globs:`,
 );
 for (const name of targets) console.log(`  ${name}`);
 

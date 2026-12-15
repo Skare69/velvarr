@@ -103,10 +103,14 @@ These are single validation results, not repeated benchmarks.
 ```sh
 bun run test:mutation
 bun run test:mutation:delta
+bun run test:mutation:delta <base> [<head>]
 ```
 
 The full command tests all configured mutation files. The delta command tests
-eligible files that changed since the last release tag.
+eligible files that changed since the last release tag. Without arguments the
+base is the newest release tag and the diff runs against the working tree. With
+a base and an optional head commit the diff runs over that range instead. The
+command prints its chosen base before the run.
 
 Each run creates one unique temporary parent outside the repository. It contains
 the Stryker sandbox and test data. Each test process creates its own subtree.
