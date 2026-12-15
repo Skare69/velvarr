@@ -157,25 +157,24 @@ function withFlareSolverr(t: TestContext): void {
   });
 }
 
-test("TPDB dispatches 20 requests per 10 seconds across API, artwork, and credentials", async (t) => {
+test("TPDB API and artwork budgets refuse independently per 10 seconds", async (t) => {
   const at = regionClock(t, 1);
   const sent = mockFetch(t);
   // Invalid requests consume no TPDB budget.
   await assert.rejects(tpdbApi("bad"), { code: "invalid_token" });
-  await Promise.all(
-    Array.from({ length: 20 }, (_, i) =>
-      i % 3 === 0
-        ? tpdbArt()
-        : i % 3 === 1
-          ? tpdbApi(`fixture-key-${i}`)
-          : tpdbApi(`fixture-key-${i}`, "/scenes", "https://API.theporndb.net"),
+  await Promise.all([
+    ...Array.from({ length: 20 }, (_, i) =>
+      i % 2 === 0
+        ? tpdbApi(`fixture-key-${i}`)
+        : tpdbApi(`fixture-key-${i}`, "/scenes", "https://API.theporndb.net"),
     ),
-  );
-  assert.equal(sent.length, 20);
+    ...Array.from({ length: 20 }, () => tpdbArt()),
+  ]);
+  assert.equal(sent.length, 40, "each budget allows its own 20 in the window");
   at(9_999);
   await assert.rejects(tpdbApi("another-key-1"), blocked);
   await assert.rejects(tpdbArt(), blocked);
-  assert.equal(sent.length, 20, "blocked requests never reach fetch");
+  assert.equal(sent.length, 40, "blocked requests never reach fetch");
 });
 
 test("the TPDB short window releases each request at its exact boundary", async (t) => {
@@ -195,20 +194,23 @@ test("TPDB allows 60 requests per minute across short windows", async (t) => {
   const sent = mockFetch(t);
   for (const offset of [0, 10_000, 20_000]) {
     at(offset);
-    for (let i = 0; i < 20; i++) await (i % 2 === 0 ? tpdbApi() : tpdbArt());
+    for (let i = 0; i < 20; i++) await tpdbApi();
+    for (let i = 0; i < 20; i++) await tpdbArt();
+    // Each budget spent its own short window.
     await assert.rejects(tpdbApi(), blocked);
+    await assert.rejects(tpdbArt(), blocked);
   }
-  // The short window is empty again, but the minute is spent.
+  // The short windows are empty again, but each minute budget is spent.
   at(30_000);
   await assert.rejects(tpdbApi(), blocked);
   await assert.rejects(tpdbArt(), blocked);
   at(59_999);
   await assert.rejects(tpdbApi(), blocked);
-  assert.equal(sent.length, 60);
+  assert.equal(sent.length, 120);
   at(60_000);
   for (let i = 0; i < 20; i++) await tpdbApi();
   await assert.rejects(tpdbApi(), blocked);
-  assert.equal(sent.length, 80);
+  assert.equal(sent.length, 140);
 });
 
 test("failed TPDB attempts consume the budget and blocked attempts do not", async (t) => {
@@ -243,8 +245,8 @@ test("a TPDB 429 rejects as upstream_rate_limited and still counts", async (t) =
   const sent = mockFetch(t, (url) => json(url.pathname === "/429" ? 429 : 200));
   await assert.rejects(tpdbApi("test-api-key", "/429"), refusedByTpdb);
   // Without Retry-After the next request dispatches at once; the refused
-  // dispatch holds one of the 20 short-window slots.
-  for (let i = 0; i < 19; i++) await (i % 2 === 0 ? tpdbApi() : tpdbArt());
+  // dispatch holds one of the API budget's 20 short-window slots.
+  for (let i = 0; i < 19; i++) await tpdbApi();
   await assert.rejects(tpdbApi(), blocked);
   assert.equal(sent.length, 20);
 });
@@ -670,15 +672,16 @@ test("an invalid FlareSolverr URL warns the disabled notice exactly once", async
   ]);
   assert.equal(sent.length, 2, "the hook stays disabled for both calls");
 });
-// VELV-354: real TPDB artwork resolves to the CDN hosts, which must draw the
-// same shared gate as the API host. Otherwise a Browse grid bursts the CDN
-// with no budget and keeps dispatching through a Retry-After pause.
-test("TPDB artwork on the CDN hosts draws the shared 20-per-10-seconds gate", async (t) => {
+// VELV-354: real TPDB artwork resolves to the CDN hosts, and the two hosts
+// share one artwork budget, so a burst cannot dodge the window by splitting
+// across hosts. VELV-365 moved that budget out of the API host's state; the
+// Retry-After cooldown stays shared with the API (the test after this one).
+test("TPDB artwork on the CDN hosts shares one artwork budget", async (t) => {
   regionClock(t, 23);
   const sent = mockFetch(t);
   await Promise.all(Array.from({ length: 20 }, () => tpdbArt()));
   // The 21st dispatch, from the second CDN host, is refused by the shared
-  // gate and never reaches fetch.
+  // artwork budget and never reaches fetch.
   const error = await tpdbArt(TPDB_THUMB).catch((e) => e);
   assert.ok(blocked(error));
   assert.equal(hits(sent, "cdn.theporndb.net"), 20);
@@ -780,4 +783,54 @@ test("a replay killed by its own fresh timeout still reports upstream_timeout", 
     },
   );
   assert.equal(tpdbCalls, 2);
+});
+
+// VELV-365: a Browse grid's poster burst draws the artwork budget, so it
+// cannot spend the API budget that page 2, detail pages, search, and the
+// discovery loop need.
+test("24 artwork fetches in one window leave the next API call untouched", async (t) => {
+  regionClock(t, 26);
+  const sent = mockFetch(t);
+  const results = await Promise.allSettled(
+    Array.from({ length: 24 }, () => tpdbArt()),
+  );
+  const refused = results.filter(
+    (r): r is PromiseRejectedResult => r.status === "rejected",
+  );
+  assert.equal(results.length - refused.length, 20);
+  for (const r of refused) assert.ok(blocked(r.reason));
+  assert.equal(
+    hits(sent, "cdn.theporndb.net"),
+    20,
+    "the artwork burst fills its own 20-per-10-seconds window",
+  );
+  await tpdbApi();
+  assert.equal(
+    hits(sent, "api.theporndb.net"),
+    1,
+    "the next metadata call dispatches",
+  );
+});
+
+// The cooldown is provider-wide in both directions: a 429 from the artwork
+// CDN must pause the API host; the region-6 test pins the reverse.
+test("a Retry-After from artwork pauses the API host too", async (t) => {
+  const at = regionClock(t, 27);
+  const sent = mockFetch(t, (url) =>
+    url.hostname === "cdn.theporndb.net"
+      ? json(429, { "retry-after": "30" })
+      : json(),
+  );
+  await assert.rejects(tpdbArt(), refusedByTpdb);
+  at(29_999);
+  await assert.rejects(tpdbApi(), blocked);
+  await assert.rejects(tpdbArt(), blocked);
+  assert.equal(
+    hits(sent, "api.theporndb.net"),
+    0,
+    "no dispatch in the shared cooldown",
+  );
+  at(30_000);
+  await tpdbApi();
+  assert.equal(hits(sent, "api.theporndb.net"), 1);
 });

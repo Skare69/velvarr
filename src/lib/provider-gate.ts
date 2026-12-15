@@ -1,8 +1,9 @@
 // Pure provider rate-limit decision logic, under the mutation gate via the
 // src/lib glob: the dispatch budgets of the public metadata providers, their
-// sliding windows plus Retry-After cooldown, and the strict HTTP-date and
-// Retry-After parsers. The network glue and the process-wide gate registry
-// stay in src/server/http.ts, the only caller. This module must not import
+// sliding windows plus a shareable Retry-After cooldown, and the strict
+// HTTP-date and Retry-After parsers. The network glue and the process-wide
+// gate registry stay in src/server/http.ts, the only caller. This module
+// must not import
 // ./server/http.ts (http.ts imports it), so a refusal is reported through the
 // injected fail callback: plain data in, and http.ts throws its own AppError
 // from it.
@@ -120,12 +121,18 @@ export type ProviderGate = {
   retryAfter(header: string | null): void;
 };
 
-/** The mutable part of a provider gate: dispatch starts per window and the
- * Retry-After deadline, both on the monotonic clock. Plain data, so copies
+/** The Retry-After deadline, on the monotonic clock. Plain data, so copies
+ * of this module can share it. A provider's gates share one object, so a 429
+ * from any of the provider's hosts pauses the others too. */
+export type ProviderCooldownState = { cooldownUntil: number };
+
+/** The mutable part of a provider gate: dispatch starts per window, and the
+ * Retry-After cooldown by reference. The starts belong to the gate; the
+ * cooldown can be shared between a provider's gates. Plain data, so copies
  * of this module can share it. */
 export type ProviderGateState = {
   starts: number[][];
-  cooldownUntil: number;
+  cooldown: ProviderCooldownState;
 };
 
 /** What a refusal looks like to the caller: plain data, so http.ts turns it
@@ -149,17 +156,17 @@ export function createProviderRateLimit(
   wallNow: () => number = () => Date.now(),
   state: ProviderGateState = {
     starts: windows.map(() => []),
-    cooldownUntil: -Infinity,
+    cooldown: { cooldownUntil: -Infinity },
   },
 ): ProviderGate {
   return {
     take() {
       const time = now();
-      if (time < state.cooldownUntil) {
+      if (time < state.cooldown.cooldownUntil) {
         fail({
           status: 503,
           code: "upstream_rate_limited",
-          message: `${name} asked Velvarr to wait ${Math.ceil((state.cooldownUntil - time) / 1000)} more seconds. Velvarr paused new requests.`,
+          message: `${name} asked Velvarr to wait ${Math.ceil((state.cooldown.cooldownUntil - time) / 1000)} more seconds. Velvarr paused new requests.`,
         });
       }
       windows.forEach(({ limit, windowMs, window }, i) => {
@@ -179,7 +186,10 @@ export function createProviderRateLimit(
       if (!honorRetryAfter) return;
       const delay = parseRetryAfter(header, wallNow());
       if (delay > 0) {
-        state.cooldownUntil = Math.max(state.cooldownUntil, now() + delay);
+        state.cooldown.cooldownUntil = Math.max(
+          state.cooldown.cooldownUntil,
+          now() + delay,
+        );
       }
     },
   };

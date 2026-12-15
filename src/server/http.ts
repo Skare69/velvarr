@@ -15,6 +15,7 @@ import {
   PROVIDER_BUDGETS,
   createProviderRateLimit,
   type ProviderBudget,
+  type ProviderCooldownState,
   type ProviderGate,
   type ProviderGateFailure,
   type ProviderGateState,
@@ -84,8 +85,11 @@ export const USER_AGENT = `Velvarr/${packageJson.version} (+https://github.com/S
 // keeps its own gate functions, so a refusal is this copy's AppError.
 const gateStateRegistry = globalThis as typeof globalThis & {
   __velvarrProviderGateState?: Record<string, ProviderGateState>;
+  __velvarrProviderGateCooldowns?: Record<string, ProviderCooldownState>;
 };
 const sharedGateState = (gateStateRegistry.__velvarrProviderGateState ??= {});
+const sharedCooldowns = (gateStateRegistry.__velvarrProviderGateCooldowns ??=
+  {});
 // The gate reports a refusal as plain data (src/lib/provider-gate.ts keeps
 // no http.ts import); this copy of http.ts turns it into its own AppError.
 const failAppError = ({
@@ -96,37 +100,65 @@ const failAppError = ({
   throw new AppError(status, code, message);
 };
 
-function gateFor(hostname: string, budget: ProviderBudget): ProviderGate {
+function gateFor(
+  stateKey: string,
+  cooldownKey: string,
+  budget: ProviderBudget,
+): ProviderGate {
   return createProviderRateLimit(
     budget,
     failAppError,
     undefined,
     undefined,
-    (sharedGateState[hostname] ??= {
+    (sharedGateState[stateKey] ??= {
       starts: budget.windows.map(() => []),
-      cooldownUntil: -Infinity,
+      cooldown: (sharedCooldowns[cooldownKey] ??= { cooldownUntil: -Infinity }),
     }),
   );
 }
 
-// Hostnames that draw another host's gate. TPDB artwork resolves to CDN
-// hosts behind the same Cloudflare zone as the API host, and TPDB's
-// announced 20-per-10-seconds limit names no host scope, so artwork bursts
-// draw the API host's shared budgets and cooldown (VELV-354).
-const GATE_HOST_ALIASES: Record<string, string> = {
-  "cdn.theporndb.net": "api.theporndb.net",
-  "thumb.theporndb.net": "api.theporndb.net",
+// How each gated host draws its gate. The window state a dispatch fills
+// belongs to its budget; the Retry-After cooldown belongs to the provider.
+// TPDB artwork resolves to CDN hosts behind the same Cloudflare zone as the
+// API host, and TPDB's announced 20-per-10-seconds limit names no host
+// scope (VELV-354), so both CDN hosts share one artwork budget with the
+// API host's window sizes. That artwork state is separate from the API
+// host's state, so a Browse grid's poster burst cannot spend the metadata
+// budget (VELV-365). All three TPDB hosts share one cooldown, so a 429 from
+// any host pauses them all. Hosts without an entry (custom TPDB_BASE_URL
+// hosts, private Stash-Box instances) draw no gate and keep their own
+// policy.
+const GATE_HOSTS: Record<
+  string,
+  { budget: string; state: string; cooldown: string }
+> = {
+  "api.theporndb.net": {
+    budget: "api.theporndb.net",
+    state: "api.theporndb.net",
+    cooldown: "tpdb",
+  },
+  "cdn.theporndb.net": {
+    budget: "api.theporndb.net",
+    state: "tpdb-artwork",
+    cooldown: "tpdb",
+  },
+  "thumb.theporndb.net": {
+    budget: "api.theporndb.net",
+    state: "tpdb-artwork",
+    cooldown: "tpdb",
+  },
+  "stashdb.org": {
+    budget: "stashdb.org",
+    state: "stashdb.org",
+    cooldown: "stashdb.org",
+  },
 };
 
-const providerGates = new Map(
-  Object.entries(PROVIDER_BUDGETS).map(([hostname, budget]) => [
-    hostname,
-    gateFor(hostname, budget),
-  ]),
-);
-for (const [alias, hostname] of Object.entries(GATE_HOST_ALIASES)) {
-  const budget = PROVIDER_BUDGETS[hostname];
-  if (budget) providerGates.set(alias, gateFor(hostname, budget));
+const providerGates = new Map<string, ProviderGate>();
+for (const [hostname, plan] of Object.entries(GATE_HOSTS)) {
+  const budget = PROVIDER_BUDGETS[plan.budget];
+  if (budget)
+    providerGates.set(hostname, gateFor(plan.state, plan.cooldown, budget));
 }
 
 /** Test support: clears every gate's shared state in place, so gates already
@@ -138,7 +170,9 @@ export function resetProviderGateState(): void {
     state.starts.forEach((list) => {
       list.length = 0;
     });
-    state.cooldownUntil = -Infinity;
+  }
+  for (const cooldown of Object.values(sharedCooldowns)) {
+    cooldown.cooldownUntil = -Infinity;
   }
 }
 
@@ -394,7 +428,7 @@ async function send(
   // redirect: 'error' — a 3xx from an upstream is a misconfiguration or an
   // attempt to move credentials elsewhere; it is never followed.
   // Private Stash-Box instances and custom TPDB base URLs have their own
-  // policy. API and artwork on a public provider host share its budgets,
+  // policy. Public provider hosts draw their provider's gate budgets,
   // regardless of the caller's API key.
   providerGates.get(new URL(target).hostname)?.take();
   return fetch(target, init);

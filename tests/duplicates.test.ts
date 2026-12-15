@@ -144,7 +144,7 @@ after(async () => {
 });
 beforeEach(() => {
   resetMetaCache();
-  // Poster fetches draw the shared provider gates; earlier tests in this
+  // Poster fetches draw the provider gates; earlier tests in this
   // file would otherwise fill the 20-per-10-seconds window (VELV-354).
   resetProviderGateState();
   source = row(1);

@@ -118,10 +118,13 @@ StashDB API and artwork requests.
 Each Velvarr process sends at most 60 requests to `stashdb.org` and at most
 60 requests to `api.theporndb.net` in any 60-second window. For
 `api.theporndb.net`, the process also sends at most 20 requests in any
-10-second window. Each host has its own budgets. API and artwork share a
-host's budgets across API keys. TPDB artwork comes from
-`cdn.theporndb.net` and `thumb.theporndb.net`. Requests to those hosts
-draw the `api.theporndb.net` budgets and honor the TPDB pause. Velvarr
+10-second window. Each budget has its own window state, and the requests
+to one budget share it across API keys. TPDB artwork comes from
+`cdn.theporndb.net` and `thumb.theporndb.net`. The two artwork hosts share
+one artwork budget with the same window sizes as the API budget. That
+artwork budget is separate from the `api.theporndb.net` budget, so a
+poster burst on a Browse page cannot spend the budget that metadata
+requests need (VELV-365). Artwork requests honor the TPDB pause. Velvarr
 checks the budgets immediately before each dispatch. Failed dispatch attempts also count. A FlareSolverr
 solve for TPDB and the replay after it count as TPDB dispatches. When a
 budget is full, Velvarr returns `503 upstream_rate_limited` before the
@@ -133,7 +136,7 @@ with the upstream status 429. This also applies when FlareSolverr reports
 a 429 from TPDB. Then Velvarr does not replay the request. A 429 is never
 a Cloudflare challenge, so Velvarr never sends it to FlareSolverr. When the
 429 has a valid `Retry-After` header, Velvarr sends no TPDB request until
-that time, for all API keys. A valid header has a number of seconds or an
+that time, on any TPDB host and for any API key. A valid header has a number of seconds or an
 HTTP date in one of the three forms of RFC 9110, in UTC. A missing,
 malformed, impossible, or past `Retry-After` value starts no pause.
 
