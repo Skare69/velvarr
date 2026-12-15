@@ -45,13 +45,15 @@ export type ArtworkWidth = (typeof ARTWORK_WIDTHS)[number];
 /** Provider artwork may only reach the DOM through the same-origin proxy.
  * Root-relative paths (Jellyfin's /api/images) are already same-origin, so
  * they pass through unwrapped — the proxy only takes provider hosts, and
- * they have no width variants. */
+ * they have no width variants. A scheme-relative URL ("//host", "/\host")
+ * names a foreign origin, so it takes the proxy like any remote URL and the
+ * proxy's host check rejects it there. */
 export function imgSrc(
   url: string | undefined,
   w?: ArtworkWidth,
 ): string | undefined {
   if (!url) return undefined;
-  if (url.startsWith("/")) return url;
+  if (url.startsWith("/") && !/^\/[/\\]/.test(url)) return url;
   return catalogImageUrl(url, w);
 }
 
@@ -60,6 +62,23 @@ export function imgSrc(
 export function artSrcSet(url: string | undefined): string | undefined {
   if (!url || url.startsWith("/")) return undefined;
   return ARTWORK_WIDTHS.map((w) => `${imgSrc(url, w)} ${w}w`).join(", ");
+}
+
+/** True when the given referrer URL names the given origin. Compared as
+ * parsed origins, not a substring: a referrer of
+ * `https://app.example.evil.example` prefix-matches `https://app.example`
+ * (CodeQL's incomplete-url-substring-sanitization class). An empty or
+ * unparseable referrer counts as foreign. */
+export function referrerIsSameOrigin(
+  referrer: string,
+  origin: string,
+): boolean {
+  if (referrer === "") return false;
+  try {
+    return new URL(referrer).origin === origin;
+  } catch {
+    return false;
+  }
 }
 
 /** Tags are labels, not entities: exact folded-label equality can pair them.

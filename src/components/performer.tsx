@@ -47,6 +47,7 @@ import {
   isBrowseableTagSelection,
   mergeTagCounts,
   performerTagJump,
+  referrerIsSameOrigin,
 } from "../lib/contracts";
 import { useBrowseTo } from "./catalog";
 import { browseFilterHref, type BrowseFilter } from "../lib/browse-url";
@@ -1586,10 +1587,11 @@ export function PerformerView({ reference }: { reference: CatalogReference }) {
   // The performer page is entered with a pushed history entry, so Back returns
   // to the results that led here. Shown only when this document was opened
   // from a Velvarr URL — a deep link never offers a control that leaves the
-  // app, and history.length alone cannot tell those apart.
+  // app, and history.length alone cannot tell those apart. referrerIsSameOrigin
+  // compares parsed origins, never a prefix substring.
   const canGoBack =
     typeof window !== "undefined" &&
-    document.referrer.startsWith(window.location.origin);
+    referrerIsSameOrigin(document.referrer, window.location.origin);
 
   return (
     <section aria-label="Performer">

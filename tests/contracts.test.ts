@@ -10,13 +10,18 @@ import fc from "fast-check";
 import "./setup.ts";
 import type { CatalogReference } from "../src/lib/contracts.ts";
 import {
+  ARTWORK_WIDTHS,
   UNDELIVERABLE_REASON,
+  artSrcSet,
+  catalogImageUrl,
   facetTokens,
+  imgSrc,
   isBrowseableTagSelection,
   isOllamaModel,
   isProseChatModel,
   mergeTagCounts,
   performerTagJump,
+  referrerIsSameOrigin,
 } from "../src/lib/contracts.ts";
 
 const PAGE_TPDB: CatalogReference = {
