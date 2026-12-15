@@ -431,3 +431,98 @@ test("delta config write failure cleans only its owned directory", (t) => {
   assert.equal(readFileSync(inheritedFile, "utf8"), "inherited data");
   assert.equal(readFileSync(sentinel, "utf8"), "sentinel data");
 });
+
+// Records the git invocations the script makes, with a stubbed stryker,
+// and rebuilds the script's argv from the fixture's forwarded CLI args.
+function runDeltaArgs(t: TestContext, cli: string[]) {
+  const { base } = fixture(t);
+  const metadata = join(base, "git-calls.json");
+  const wrapperOwner = `
+    import cp from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const [scriptUrl, metadata, ...forwarded] = process.argv.slice(1);
+    const calls = [];
+    cp.spawnSync = (command, args) => {
+      if (command === "git") {
+        calls.push([command, ...args]);
+        if (args[0] === "describe") return { status: 0, stdout: "v0.44.0\\n" };
+        if (args[0] === "diff") return { status: 0, stdout: "src/lib/discord-settings.ts\\n" };
+        return { status: 0, stdout: "" };
+      }
+      if (command === "stryker") return { status: 0 };
+      throw new Error("Unexpected fixture command: " + command);
+    };
+    syncBuiltinESMExports();
+    // Rebuild the argv the script reads: the fixture's own args are not
+    // the script's CLI.
+    process.argv = [process.argv[0], scriptUrl, ...forwarded];
+    await import(scriptUrl);
+    writeFileSync(metadata, JSON.stringify({ calls }));
+  `;
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      wrapperOwner,
+      new URL("../scripts/mutation-delta.mjs", import.meta.url).href,
+      metadata,
+      ...cli,
+    ],
+    {
+      env: { ...process.env, TMPDIR: base, TEMP: base, TMP: base },
+      encoding: "utf8",
+    },
+  );
+  const observation = existsSync(metadata)
+    ? (JSON.parse(readFileSync(metadata, "utf8")) as { calls: string[][] })
+    : { calls: [] as string[][] };
+  return { result, calls: observation.calls };
+}
+
+test("delta without arguments diffs the newest tag against the working tree", (t) => {
+  const { result, calls } = runDeltaArgs(t, []);
+  assert.equal(result.signal, null, result.stderr);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(calls, [
+    ["git", "describe", "--tags", "--abbrev=0"],
+    ["git", "diff", "--name-only", "v0.44.0", "--"],
+  ]);
+  assert.match(
+    result.stdout,
+    /1 file\(s\) changed since v0\.44\.0 are under the mutate globs:/,
+  );
+});
+
+test("delta base and head arguments diff that range instead of the newest tag", (t) => {
+  const baseSha = "61e3163000d004dece66bc00b629b65ca27f453a";
+  const headSha = "93a6a8fd0c2885c092c984d123903144d33aaae4";
+  const { result, calls } = runDeltaArgs(t, [baseSha, headSha]);
+  assert.equal(result.signal, null, result.stderr);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(calls, [
+    ["git", "diff", "--name-only", baseSha, headSha, "--"],
+  ]);
+  assert.match(
+    result.stdout,
+    /changed since 61e3163000d004dece66bc00b629b65ca27f453a/,
+  );
+  assert.match(result.stdout, /src\/lib\/discord-settings\.ts/);
+});
+
+test("delta base argument alone diffs the base against the working tree", (t) => {
+  const { result, calls } = runDeltaArgs(t, ["v0.45.0"]);
+  assert.equal(result.signal, null, result.stderr);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(calls, [["git", "diff", "--name-only", "v0.45.0", "--"]]);
+  assert.match(result.stdout, /changed since v0\.45\.0/);
+});
+
+test("delta rejects more than two positional arguments", (t) => {
+  const { result, calls } = runDeltaArgs(t, ["one", "two", "three"]);
+  assert.equal(result.signal, null, result.stderr);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /usage/);
+  assert.deepEqual(calls, []);
+});
