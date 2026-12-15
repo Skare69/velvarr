@@ -18,14 +18,12 @@ import { isFreeText, TagPicker } from "./tag-picker.tsx";
 import {
   api,
   ApiError,
-  artSrcSet,
   detailParams,
   ErrorPanel,
   GridSkeleton,
   Icon,
   InfoTip,
   ToolbarGroup,
-  imgSrc,
   intOr,
   ItemImage,
   messageOf,
@@ -40,6 +38,7 @@ import {
   useParamsSetter,
   useSession,
 } from "./shared";
+import { artSrcSet, imgSrc } from "../lib/contracts";
 import type {
   BrowseEntity,
   BrowseNotice,

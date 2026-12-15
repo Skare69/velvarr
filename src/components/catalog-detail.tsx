@@ -6,7 +6,6 @@ import "./catalog.css";
 import {
   api,
   ApiError,
-  artSrcSet,
   detailHref,
   detailParams,
   scrollYBeforeLastPush,
@@ -16,7 +15,6 @@ import {
   FileFacts,
   ClampedText,
   Icon,
-  imgSrc,
   ItemImage,
   messageOf,
   MovieCard,
@@ -27,7 +25,7 @@ import {
   useGridColumns,
   useParamsSetter,
 } from "./shared";
-import { isDeliverableMedia } from "../lib/contracts";
+import { artSrcSet, imgSrc, isDeliverableMedia } from "../lib/contracts";
 import type {
   CatalogDetail,
   CatalogDetailResponse,

@@ -13,11 +13,9 @@ import Link from "next/link";
 import {
   ApiError,
   api,
-  artSrcSet,
   CardTypeBadge,
   detailHref,
   ErrorPanel,
-  imgSrc,
   ItemImage,
   messageOf,
   ToolbarGroup,
@@ -34,6 +32,7 @@ import type {
   RequestListResponse,
   RequestRecord,
 } from "../lib/contracts";
+import { artSrcSet, imgSrc } from "../lib/contracts";
 import { canApproveRequest, REQUESTS_CHANGED } from "../lib/approvals";
 import {
   createRequestPages,

@@ -25,15 +25,14 @@ import type {
   ShelfMorePreview,
   SourceError,
 } from "../lib/contracts";
+import { artSrcSet, imgSrc } from "../lib/contracts";
 import {
-  artSrcSet,
   CardStatusBadge,
   type CardStatusKind,
   CardTypeBadge,
   detailParams,
   ErrorPanel,
   Icon,
-  imgSrc,
   ItemImage,
   MovieCard,
   PerformerCard,

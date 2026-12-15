@@ -21,11 +21,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { ARTWORK_VARIANT } from "../lib/contracts.ts";
+import {
+  ARTWORK_VARIANT,
+  ARTWORK_WIDTHS,
+  type ArtworkWidth,
+} from "../lib/contracts.ts";
 import sharp from "sharp";
 
-export const ARTWORK_WIDTHS = [200, 400, 600] as const;
-export type ArtworkWidth = (typeof ARTWORK_WIDTHS)[number];
+export type { ArtworkWidth };
 
 export function isArtworkWidth(value: unknown): value is ArtworkWidth {
   return (ARTWORK_WIDTHS as readonly unknown[]).includes(value);

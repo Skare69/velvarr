@@ -7,15 +7,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import type { CatalogReference, PerformerFollow } from "../lib/contracts.ts";
+import { artSrcSet, imgSrc } from "../lib/contracts.ts";
 import {
   api,
   ApiError,
-  artSrcSet,
   detailHref,
   ErrorPanel,
   Icon,
   ItemImage,
-  imgSrc,
   messageOf,
   spaClick,
   useParamsSetter,

@@ -36,6 +36,32 @@ export function catalogImageUrl(url: string, w?: number): string {
   return `/api/catalog/image?url=${encodeURIComponent(url)}${width}`;
 }
 
+/** The width ladder the image proxy generates (VELV-172); the server never
+ * upscales, so a narrower source serves its original bytes unchanged. */
+export const ARTWORK_WIDTHS = [200, 400, 600] as const;
+
+export type ArtworkWidth = (typeof ARTWORK_WIDTHS)[number];
+
+/** Provider artwork may only reach the DOM through the same-origin proxy.
+ * Root-relative paths (Jellyfin's /api/images) are already same-origin, so
+ * they pass through unwrapped — the proxy only takes provider hosts, and
+ * they have no width variants. */
+export function imgSrc(
+  url: string | undefined,
+  w?: ArtworkWidth,
+): string | undefined {
+  if (!url) return undefined;
+  if (url.startsWith("/")) return url;
+  return catalogImageUrl(url, w);
+}
+
+/** srcset over the proxy's width ladder for one provider URL. Undefined for
+ * root-relative paths, which have no proxy variants to pick from. */
+export function artSrcSet(url: string | undefined): string | undefined {
+  if (!url || url.startsWith("/")) return undefined;
+  return ARTWORK_WIDTHS.map((w) => `${imgSrc(url, w)} ${w}w`).join(", ");
+}
+
 /** Tags are labels, not entities: exact folded-label equality can pair them.
  * Never use this to infer performer or studio identity. */
 export function normalizeFacetName(value: string): string {
