@@ -660,7 +660,7 @@ test("an invalid FlareSolverr URL warns the disabled notice exactly once", async
   await tpdbApi();
   await tpdbApi();
   assert.deepEqual(warns, [
-    "[tpdb] VELVARR_TPDB_FLARESOLVER_URL is not a valid URL; FlareSolverr handling is disabled",
+    "[tpdb] VELVARR_TPDB_FLARESOLVER_URL (or its alias VELVARR_TPDB_FLARESOLVERR_URL) is not a valid URL; FlareSolverr handling is disabled",
   ]);
   assert.equal(sent.length, 2, "the hook stays disabled for both calls");
 });

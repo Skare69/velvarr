@@ -2988,7 +2988,7 @@ test("a garbage env URL warns once per process and never engages the solver", as
     for (const message of warns.slice(before)) {
       assert.equal(
         message,
-        "[tpdb] VELVARR_TPDB_FLARESOLVER_URL is not a valid URL; FlareSolverr handling is disabled",
+        "[tpdb] VELVARR_TPDB_FLARESOLVER_URL (or its alias VELVARR_TPDB_FLARESOLVERR_URL) is not a valid URL; FlareSolverr handling is disabled",
       );
     }
   } finally {
