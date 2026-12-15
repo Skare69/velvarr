@@ -461,7 +461,7 @@ function buildBars(
     const min = row.min;
     // Stryker disable next-line ConditionalExpression,LogicalOperator,BlockStatement,CallExpression -- unreachable: rates and min are defined for every bar row
     if (rate === undefined || min === undefined) {
-      // Stryker disable next-line StringLiteral -- unreachable: the guard above cannot fire
+      // Stryker disable next-line StringLiteral,CallExpression -- unreachable: the guard above cannot fire
       throw new Error(`no metric for bar ${row.name}`);
     }
     return {

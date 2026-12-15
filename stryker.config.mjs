@@ -202,6 +202,10 @@ const config = {
   //   and only ever holds numbers),
   // - lib/update.ts's `i <= max` loop bound (the extra iteration reads
   //   `undefined ?? 0` on both sides and exits with the same verdict),
+  // - prose-repair.ts's stop-word separator regex's dropped `+` (splitting
+  //   without it inserts empty pieces between separator runs and at the
+  //   ends, and the `w.length >= 3` filter drops exactly those, probed on
+  //   16 separator-run cases against the real module),
   // - prose-draft.ts's year integer check's dropped typeof arm
   //   (Number.isInteger is type-strict and rejects every non-number),
   // - prose-map.ts's note-order comparator signs (same-field notes emit
@@ -277,11 +281,13 @@ const config = {
   //   `resetEpochS > 0` rewrites (NaN skips both ways, and a finite
   //   non-positive reset only computes a candidate the final
   //   `max(hint, 0)` clamp erases),
-  // - and performer-merge.ts's linkKey strips and uniform case folds and
-  //   credential-card.ts's pristine-state identity return, both disabled
+  //   and performer-merge.ts's linkKey strips and uniform case folds,
+  //   credential-card.ts's pristine-state identity return, and
+  //   prose-score.ts's unreachable "no metric for bar" throw, all disabled
   //   in source next to the lines (a "www." label never occurs mid-host
   //   in provider links, the whole-string case fold keeps every pair's
-  //   equality, and the reset branch spreads the same values).
+  //   equality, the reset branch spreads the same values, and zeroBarCounts
+  //   and the rates map always supply every bar metric).
   // Two mutants sit outside the score: prose-repair.ts's stop-word table
   // build crashes at module load under its mutant (every suite dies on
   // import, so it can only ever report as a RuntimeError, which the
