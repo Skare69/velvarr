@@ -118,6 +118,17 @@ export function parseRetryAfter(value: string | null, nowMs: number): number {
 
 export type ProviderGate = {
   take(): void;
+  /** This host's dispatch-wait budget in ms; 0 fails fast. */
+  readonly waitMs: number;
+  /** Resolves when a dispatch would be admitted, or when maxWaitMs has
+   * passed. Never waits out a Retry-After cooldown: that refusal returns
+   * at once. Records no entry and refuses nothing — the caller's dispatch
+   * re-checks and produces the failure. */
+  admitWithin(maxWaitMs: number): Promise<void>;
+  /** Waits the host's budget (when set): admits and charges atomically
+   * once the gate allows, refuses with the gate's own failure otherwise.
+   * A budget of 0 dispatches fail-fast through take(). */
+  dispatch(): Promise<void>;
   retryAfter(header: string | null): void;
 };
 
@@ -143,12 +154,33 @@ export type ProviderGateFailure = {
   message: string;
 };
 
-/** Sliding windows for actual dispatches, with no queue or reserved slots,
- * plus the provider's own Retry-After cooldown. A blocked dispatch records
- * nothing in any window. A monotonic clock keeps wall-clock changes from
- * releasing the budget early; the wall clock only resolves HTTP dates. The
- * fail callback throws the caller's refusal error and returns never, so a
- * take() ends either dispatched or thrown. */
+/** Optional wiring for the dispatch wait: the sleep between admission
+ * checks (tests inject a fake-time step) and the host's wait budget. */
+export type ProviderGateOptions = {
+  sleep?: (ms: number) => Promise<void>;
+  waitMs?: number;
+};
+
+// The dispatch wait polls the admission check at this interval; a sliding
+// window boundary is missed by at most one tick. The exact value changes
+// nothing observable, only pacing.
+// Stryker disable next-line NumberLiteral -- any positive tick paces the poll; admission still happens within one tick of the boundary
+const WAIT_TICK_MS = 250;
+const defaultWaitSleep = (ms: number): Promise<void> => {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(resolve, ms);
+  return promise;
+};
+
+/** Sliding windows for actual dispatches, plus the provider's own
+ * Retry-After cooldown. A blocked dispatch records nothing in any window.
+ * A monotonic clock keeps wall-clock changes from releasing the budget
+ * early; the wall clock only resolves HTTP dates. The fail callback throws
+ * the caller's refusal error and returns never, so a take() ends either
+ * dispatched or thrown. take() itself has no queue: hosts that declare a
+ * waitMs (the TPDB artwork CDN hosts) get a bounded admission wait in
+ * dispatch() instead of an instant refusal; API hosts keep waitMs 0 and
+ * fail fast. */
 export function createProviderRateLimit(
   { name, windows, honorRetryAfter }: ProviderBudget,
   fail: (failure: ProviderGateFailure) => never,
@@ -158,30 +190,81 @@ export function createProviderRateLimit(
     starts: windows.map(() => []),
     cooldown: { cooldownUntil: -Infinity },
   },
+  { sleep = defaultWaitSleep, waitMs = 0 }: ProviderGateOptions = {},
 ): ProviderGate {
-  return {
-    take() {
-      const time = now();
-      if (time < state.cooldown.cooldownUntil) {
-        fail({
+  // The admission check prunes expired entries and returns the refusal a
+  // blocked dispatch would fail with; take() throws it, the wait only
+  // branches on it. One source of truth, one set of refusal messages.
+  const refusalAt = (time: number): ProviderGateFailure | null => {
+    if (time < state.cooldown.cooldownUntil) {
+      return {
+        status: 503,
+        code: "upstream_rate_limited",
+        message: `${name} asked Velvarr to wait ${Math.ceil((state.cooldown.cooldownUntil - time) / 1000)} more seconds. Velvarr paused new requests.`,
+      };
+    }
+    for (let i = 0; i < windows.length; i++) {
+      const { limit, windowMs, window } = windows[i]!;
+      const list = state.starts[i]!;
+      while (list.length > 0 && list[0]! <= time - windowMs) list.shift();
+      if (list.length >= limit) {
+        return {
           status: 503,
           code: "upstream_rate_limited",
-          message: `${name} asked Velvarr to wait ${Math.ceil((state.cooldown.cooldownUntil - time) / 1000)} more seconds. Velvarr paused new requests.`,
-        });
+          message: `${name} allows ${limit} requests per ${window}. Velvarr paused new requests. Try again shortly.`,
+        };
       }
-      windows.forEach(({ limit, windowMs, window }, i) => {
-        const list = state.starts[i]!;
-        while (list.length > 0 && list[0]! <= time - windowMs) list.shift();
-        if (list.length >= limit) {
-          fail({
-            status: 503,
-            code: "upstream_rate_limited",
-            message: `${name} allows ${limit} requests per ${window}. Velvarr paused new requests. Try again shortly.`,
-          });
-        }
-      });
-      for (const list of state.starts) list.push(time);
-    },
+    }
+    return null;
+  };
+  const take = (): void => {
+    const time = now();
+    const refusal = refusalAt(time);
+    if (refusal !== null) fail(refusal);
+    for (const list of state.starts) list.push(time);
+  };
+  const admitWithin = async (maxWaitMs: number): Promise<void> => {
+    // Peek-only wait for callers that dispatch later (the artwork proxy
+    // pre-waits before the slot cap): no entry is recorded, so the eventual
+    // dispatch re-checks and can still lose a race.
+    const deadline = now() + maxWaitMs;
+    for (;;) {
+      const time = now();
+      if (refusalAt(time) === null) return;
+      if (time < state.cooldown.cooldownUntil || time >= deadline) return;
+      await sleep(WAIT_TICK_MS);
+    }
+  };
+  const dispatch = async (): Promise<void> => {
+    if (waitMs === 0) {
+      take();
+      return;
+    }
+    const deadline = now() + waitMs;
+    for (;;) {
+      const time = now();
+      const refusal = refusalAt(time);
+      if (refusal === null) {
+        // Admit and charge in one synchronous step: nothing can slip
+        // between the check and the push, so a burst's overflow dispatches
+        // queue here instead of losing a peek-then-take race.
+        for (const list of state.starts) list.push(time);
+        return;
+      }
+      // A provider-announced pause is never waited out: Retry-After can ask
+      // for minutes and the wait budget is seconds, so waiting would hold
+      // dispatches against the provider's instruction. The deadline keeps
+      // the queue bounded. Both exits refuse with the gate's own failure.
+      if (time < state.cooldown.cooldownUntil || time >= deadline)
+        fail(refusal);
+      await sleep(WAIT_TICK_MS);
+    }
+  };
+  return {
+    waitMs,
+    take,
+    admitWithin,
+    dispatch,
     retryAfter(header) {
       if (!honorRetryAfter) return;
       const delay = parseRetryAfter(header, wallNow());

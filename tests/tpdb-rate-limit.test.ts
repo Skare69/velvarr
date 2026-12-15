@@ -5,9 +5,9 @@
 // The gates are process-global and the tests in this file run in order, so
 // each test starts its monotonic clock in its own region (region * 1e9):
 // every window entry and any cooldown (none here is longer than 3601
-// seconds) that an earlier test left behind has expired there. This file
-// imports only exports that predate VELV-344, so it loads and fails by
-// assertion against the pre-fix code.
+// seconds) that an earlier test left behind has expired there. Since
+// VELV-369 the file also imports the artwork dispatch wait's sleep seam, so
+// it no longer loads against code older than that fix.
 
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
@@ -16,6 +16,7 @@ import {
   AppError,
   requestBytes,
   requestJsonBytes,
+  setProviderGateWaitSleepForTest,
   upstreamCheckError,
 } from "../src/server/http.ts";
 import { resetTpdbChallengeState } from "../src/server/tpdb-flaresolverr.ts";
@@ -58,17 +59,36 @@ function hits(sent: URL[], hostname: string): number {
 }
 
 // Puts performance.now at the start of this test's clock region and returns
-// a setter for the offset into it.
+// a setter for the offset into it. VELV-369: the artwork gate's dispatch
+// wait sleeps through a seam that advances the same fake clock, so a
+// waited dispatch runs deterministically and in no real time; waitMs()
+// reports how much fake time the waits consumed, and advance(ms) moves the
+// clock for a test that overrides the seam with its own step.
 function regionClock(
   t: TestContext,
   region: number,
-): (offsetMs: number) => void {
+): ((offsetMs: number) => void) & {
+  waitedMs(): number;
+  advance(offsetMs: number): void;
+} {
   const base = region * 1e9;
   let now = base;
   t.mock.method(performance, "now", () => now);
-  return (offsetMs) => {
+  let waitedMs = 0;
+  setProviderGateWaitSleepForTest(async (ms) => {
+    now += ms;
+    waitedMs += ms;
+  });
+  t.after(() => setProviderGateWaitSleepForTest(undefined));
+  const at = (offsetMs: number) => {
     now = base + offsetMs;
   };
+  return Object.assign(at, {
+    waitedMs: () => waitedMs,
+    advance: (offsetMs: number) => {
+      now += offsetMs;
+    },
+  });
 }
 
 function tpdbApi(key = "test-api-key", path = "/scenes", base = TPDB) {
@@ -173,8 +193,11 @@ test("TPDB API and artwork budgets refuse independently per 10 seconds", async (
   assert.equal(sent.length, 40, "each budget allows its own 20 in the window");
   at(9_999);
   await assert.rejects(tpdbApi("another-key-1"), blocked);
-  await assert.rejects(tpdbArt(), blocked);
-  assert.equal(sent.length, 40, "blocked requests never reach fetch");
+  // VELV-369: the API refusal stays fail-fast; the artwork overflow waits
+  // out its window and dispatches, having spent no API budget.
+  await tpdbArt();
+  assert.equal(sent.length, 41, "the waited artwork dispatch reaches fetch");
+  assert.equal(hits(sent, "api.theporndb.net"), 20);
 });
 
 test("the TPDB short window releases each request at its exact boundary", async (t) => {
@@ -196,9 +219,10 @@ test("TPDB allows 60 requests per minute across short windows", async (t) => {
     at(offset);
     for (let i = 0; i < 20; i++) await tpdbApi();
     for (let i = 0; i < 20; i++) await tpdbArt();
-    // Each budget spent its own short window.
+    // Each budget spent its own short window; the API refusal stays
+    // fail-fast. The artwork overflow waits since VELV-369, and its caps
+    // are pinned by the budget-independence and CDN-sharing tests.
     await assert.rejects(tpdbApi(), blocked);
-    await assert.rejects(tpdbArt(), blocked);
   }
   // The short windows are empty again, but each minute budget is spent.
   at(30_000);
@@ -677,16 +701,21 @@ test("an invalid FlareSolverr URL warns the disabled notice exactly once", async
 // across hosts. VELV-365 moved that budget out of the API host's state; the
 // Retry-After cooldown stays shared with the API (the test after this one).
 test("TPDB artwork on the CDN hosts shares one artwork budget", async (t) => {
-  regionClock(t, 23);
+  const at = regionClock(t, 23);
   const sent = mockFetch(t);
   await Promise.all(Array.from({ length: 20 }, () => tpdbArt()));
-  // The 21st dispatch, from the second CDN host, is refused by the shared
-  // artwork budget and never reaches fetch.
-  const error = await tpdbArt(TPDB_THUMB).catch((e) => e);
-  assert.ok(blocked(error));
+  // The 21st dispatch, from the second CDN host, shares the artwork budget:
+  // it waits out the 10-second window (VELV-369) and only then dispatches
+  // on thumb.theporndb.net. A per-host window would have dispatched at
+  // once, so the waited time pins the sharing.
+  await tpdbArt(TPDB_THUMB);
+  assert.ok(
+    at.waitedMs() >= 10_000,
+    "the shared-budget overflow waited for the window",
+  );
   assert.equal(hits(sent, "cdn.theporndb.net"), 20);
-  assert.equal(hits(sent, "thumb.theporndb.net"), 0);
-  assert.equal(sent.length, 20);
+  assert.equal(hits(sent, "thumb.theporndb.net"), 1);
+  assert.equal(sent.length, 21);
 });
 // VELV-367: the outer timer fires while a FlareSolverr solve is still
 // running, and the failure that surfaces afterwards is the replay's network
@@ -787,22 +816,25 @@ test("a replay killed by its own fresh timeout still reports upstream_timeout", 
 
 // VELV-365: a Browse grid's poster burst draws the artwork budget, so it
 // cannot spend the API budget that page 2, detail pages, search, and the
-// discovery loop need.
-test("24 artwork fetches in one window leave the next API call untouched", async (t) => {
-  regionClock(t, 26);
+// discovery loop need. VELV-369: the overflow waits out the window, so all
+// 24 dispatch.
+test("24 artwork fetches in one window all dispatch; the next API call is untouched", async (t) => {
+  const at = regionClock(t, 26);
   const sent = mockFetch(t);
   const results = await Promise.allSettled(
     Array.from({ length: 24 }, () => tpdbArt()),
   );
-  const refused = results.filter(
-    (r): r is PromiseRejectedResult => r.status === "rejected",
+  const fulfilled = results.filter((r) => r.status === "fulfilled").length;
+  assert.equal(
+    fulfilled,
+    24,
+    "every artwork dispatch waits out the window and succeeds",
   );
-  assert.equal(results.length - refused.length, 20);
-  for (const r of refused) assert.ok(blocked(r.reason));
+  assert.ok(at.waitedMs() >= 10_000, "the overflow waited out the window");
   assert.equal(
     hits(sent, "cdn.theporndb.net"),
-    20,
-    "the artwork burst fills its own 20-per-10-seconds window",
+    24,
+    "the artwork burst fills its own 20-per-10-seconds window plus the waited overflow",
   );
   await tpdbApi();
   assert.equal(
@@ -833,4 +865,38 @@ test("a Retry-After from artwork pauses the API host too", async (t) => {
   at(30_000);
   await tpdbApi();
   assert.equal(hits(sent, "api.theporndb.net"), 1);
+});
+
+// VELV-369: a provider-announced pause is never waited out — the artwork
+// dispatch wait returns at once when the cooldown is armed, on both hosts.
+test("an armed TPDB cooldown refuses waiting artwork dispatches at once", async (t) => {
+  const at = regionClock(t, 28);
+  const sent = mockFetch(t, (url) =>
+    url.hostname === "cdn.theporndb.net"
+      ? json(429, { "retry-after": "30" })
+      : json(),
+  );
+  await assert.rejects(tpdbArt(), refusedByTpdb);
+  await assert.rejects(tpdbArt(), blocked);
+  await assert.rejects(tpdbApi(), blocked);
+  assert.equal(at.waitedMs(), 0, "the cooldown refusal waited no ticks");
+  assert.equal(sent.length, 1, "no dispatch in the shared cooldown");
+});
+
+// VELV-369: the dispatch wait is bounded — when the minute window holds no
+// room until long after the budget expires, the overflow still refuses.
+test("the artwork dispatch wait gives up at its deadline", async (t) => {
+  const at = regionClock(t, 29);
+  const sent = mockFetch(t);
+  // Three short-window bursts, spaced one window apart, fill the minute.
+  for (const offset of [0, 10_000, 20_000]) {
+    at(offset);
+    for (let i = 0; i < 20; i++) await tpdbArt();
+  }
+  assert.equal(sent.length, 60);
+  // The minute window only frees at 60 s; the 12 s wait budget expires
+  // first. The seam steps 1 s per tick to reach it.
+  setProviderGateWaitSleepForTest(async () => at.advance(1_000));
+  await assert.rejects(tpdbArt(), blocked);
+  assert.equal(sent.length, 60, "the deadline expiry never reaches fetch");
 });

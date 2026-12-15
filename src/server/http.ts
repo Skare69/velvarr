@@ -100,10 +100,29 @@ const failAppError = ({
   throw new AppError(status, code, message);
 };
 
+// Test seam for the dispatch wait's sleep. The gates are built at import
+// time, so the seam resolves per call: a suite drives the wait in fake
+// time, production sleeps real timer ticks.
+const defaultGateWaitSleep = (ms: number): Promise<void> => {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(resolve, ms);
+  return promise;
+};
+let gateWaitSleep: (ms: number) => Promise<void> = defaultGateWaitSleep;
+
+/** Test support: replaces the dispatch wait's sleep; undefined restores the
+ * real timer sleep. */
+export function setProviderGateWaitSleepForTest(
+  sleep: ((ms: number) => Promise<void>) | undefined,
+): void {
+  gateWaitSleep = sleep ?? defaultGateWaitSleep;
+}
+
 function gateFor(
   stateKey: string,
   cooldownKey: string,
   budget: ProviderBudget,
+  waitMs: number,
 ): ProviderGate {
   return createProviderRateLimit(
     budget,
@@ -114,6 +133,7 @@ function gateFor(
       starts: budget.windows.map(() => []),
       cooldown: (sharedCooldowns[cooldownKey] ??= { cooldownUntil: -Infinity }),
     }),
+    { waitMs, sleep: (ms) => gateWaitSleep(ms) },
   );
 }
 
@@ -128,9 +148,19 @@ function gateFor(
 // any host pauses them all. Hosts without an entry (custom TPDB_BASE_URL
 // hosts, private Stash-Box instances) draw no gate and keep their own
 // policy.
+//
+// VELV-369: the artwork CDN hosts declare a bounded dispatch wait, so a
+// cold artwork cache's poster burst (24 cards per Browse page) waits out
+// the 10-second window instead of failing into letter placeholders. The
+// budget covers one window refill with tick margin and stays far below any
+// Retry-After pause a 429 asks for (cooldowns are never waited out). The
+// API host keeps failing fast, so metadata calls never queue behind an
+// image burst.
+const TPDB_ARTWORK_GATE_WAIT_MS = 12_000;
+
 const GATE_HOSTS: Record<
   string,
-  { budget: string; state: string; cooldown: string }
+  { budget: string; state: string; cooldown: string; waitMs?: number }
 > = {
   "api.theporndb.net": {
     budget: "api.theporndb.net",
@@ -141,11 +171,13 @@ const GATE_HOSTS: Record<
     budget: "api.theporndb.net",
     state: "tpdb-artwork",
     cooldown: "tpdb",
+    waitMs: TPDB_ARTWORK_GATE_WAIT_MS,
   },
   "thumb.theporndb.net": {
     budget: "api.theporndb.net",
     state: "tpdb-artwork",
     cooldown: "tpdb",
+    waitMs: TPDB_ARTWORK_GATE_WAIT_MS,
   },
   "stashdb.org": {
     budget: "stashdb.org",
@@ -158,7 +190,21 @@ const providerGates = new Map<string, ProviderGate>();
 for (const [hostname, plan] of Object.entries(GATE_HOSTS)) {
   const budget = PROVIDER_BUDGETS[plan.budget];
   if (budget)
-    providerGates.set(hostname, gateFor(plan.state, plan.cooldown, budget));
+    providerGates.set(
+      hostname,
+      gateFor(plan.state, plan.cooldown, budget, plan.waitMs ?? 0),
+    );
+}
+
+/** Bounded dispatch wait for gated hosts that declare one (VELV-369):
+ * resolves when the host's gate would admit a dispatch, or when its wait
+ * budget has passed — the caller's dispatch then refuses with the gate's
+ * own failure. Hosts without a gate or without a wait resolve at once.
+ * fetchProviderArtwork calls this before the artwork slot cap, so the wait
+ * holds no slot. */
+export async function waitForProviderDispatch(target: string): Promise<void> {
+  const gate = providerGates.get(new URL(target).hostname);
+  if (gate?.waitMs) await gate.admitWithin(gate.waitMs);
 }
 
 /** Test support: clears every gate's shared state in place, so gates already
@@ -429,8 +475,9 @@ async function send(
   // attempt to move credentials elsewhere; it is never followed.
   // Private Stash-Box instances and custom TPDB base URLs have their own
   // policy. Public provider hosts draw their provider's gate budgets,
-  // regardless of the caller's API key.
-  providerGates.get(new URL(target).hostname)?.take();
+  // regardless of the caller's API key; the artwork CDN hosts wait out
+  // their window (bounded) instead of refusing the dispatch (VELV-369).
+  await providerGates.get(new URL(target).hostname)?.dispatch();
   return fetch(target, init);
 }
 

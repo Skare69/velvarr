@@ -54,6 +54,7 @@ import {
   requestBytes,
   requestJsonBytes,
   sourceError,
+  waitForProviderDispatch,
 } from "./http.ts";
 import type { Service } from "./http.ts";
 import type {
@@ -177,6 +178,18 @@ async function withArtworkSlot<T>(run: () => Promise<T>): Promise<T> {
     artworkSlots.active -= 1;
     artworkSlots.waiters.shift()?.();
   }
+}
+
+// Runs run() after the origin's bounded dispatch wait (gated hosts only;
+// ungated hosts resolve at once), so the wait holds no artwork slot
+// (VELV-369): a TPDB poster burst queues on its own provider gate while
+// another provider's artwork keeps its slots.
+async function withArtworkGate<T>(
+  origin: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  await waitForProviderDispatch(origin);
+  return withArtworkSlot(run);
 }
 
 /** Test seam: the suite reuses one fixture upstream per file; tests reset
@@ -869,8 +882,10 @@ export async function fetchProviderArtwork(
   // so onMiss charges once per upstream fetch; hits and joins never do.
   options.onMiss?.();
   // The fetch itself then queues on the global artwork slot cap; every
-  // joiner of the same URL awaits the one pending promise below.
-  const pending = withArtworkSlot(fetchOnce)
+  // joiner of the same URL awaits the one pending promise below. The
+  // bounded dispatch wait for gated hosts runs before the slot cap, so a
+  // waiting poster burst holds no slot (VELV-369).
+  const pending = withArtworkGate(u.origin, fetchOnce)
     .then((entry) => {
       artworkCache.set(key, { at: Date.now(), ...entry });
       artworkCacheBytes += entry.bytes.length;
