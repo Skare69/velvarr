@@ -42,25 +42,31 @@ export const ARTWORK_WIDTHS = [200, 400, 600] as const;
 
 export type ArtworkWidth = (typeof ARTWORK_WIDTHS)[number];
 
+/** True root-relative path: starts with "/" but is not scheme-relative
+ * ("//host", "/\host" names a foreign origin). imgSrc and artSrcSet share
+ * it, so the two never classify one URL differently. */
+function isRootRelative(url: string): boolean {
+  return url.startsWith("/") && !/^\/[/\\]/.test(url);
+}
+
 /** Provider artwork may only reach the DOM through the same-origin proxy.
  * Root-relative paths (Jellyfin's /api/images) are already same-origin, so
- * they pass through unwrapped — the proxy only takes provider hosts, and
- * they have no width variants. A scheme-relative URL ("//host", "/\host")
- * names a foreign origin, so it takes the proxy like any remote URL and the
- * proxy's host check rejects it there. */
+ * they pass through unwrapped — the proxy only takes provider hosts. A
+ * scheme-relative URL takes the proxy like any remote URL, and the proxy's
+ * host check rejects it there. */
 export function imgSrc(
   url: string | undefined,
   w?: ArtworkWidth,
 ): string | undefined {
   if (!url) return undefined;
-  if (url.startsWith("/") && !/^\/[/\\]/.test(url)) return url;
+  if (isRootRelative(url)) return url;
   return catalogImageUrl(url, w);
 }
 
 /** srcset over the proxy's width ladder for one provider URL. Undefined for
  * root-relative paths, which have no proxy variants to pick from. */
 export function artSrcSet(url: string | undefined): string | undefined {
-  if (!url || url.startsWith("/")) return undefined;
+  if (!url || isRootRelative(url)) return undefined;
   return ARTWORK_WIDTHS.map((w) => `${imgSrc(url, w)} ${w}w`).join(", ");
 }
 
@@ -73,7 +79,6 @@ export function referrerIsSameOrigin(
   referrer: string,
   origin: string,
 ): boolean {
-  if (referrer === "") return false;
   try {
     return new URL(referrer).origin === origin;
   } catch {

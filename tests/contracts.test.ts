@@ -255,6 +255,12 @@ test("isProseChatModel agrees with its spec on any value", () => {
 test("imgSrc keeps only true root-relative paths unwrapped", () => {
   assert.equal(imgSrc(undefined), undefined);
   assert.equal(imgSrc("/api/images/x.jpg"), "/api/images/x.jpg");
+  // Only the first two characters say scheme-relative: a "//" or "/\" later
+  // in the path stays a plain same-origin path. An unanchored root-relative
+  // regex would classify these by the mid-path match and send them to the
+  // proxy, which rejects same-origin paths and breaks the image.
+  assert.equal(imgSrc("/api/images/a//b.jpg"), "/api/images/a//b.jpg");
+  assert.equal(imgSrc("/api/images/a/\\b.jpg"), "/api/images/a/\\b.jpg");
   assert.equal(
     imgSrc("https://images.example/x.jpg"),
     catalogImageUrl("https://images.example/x.jpg"),
@@ -274,15 +280,30 @@ test("imgSrc keeps only true root-relative paths unwrapped", () => {
   );
 });
 
-test("artSrcSet stays undefined for root-relative and scheme-relative art", () => {
+test("artSrcSet classifies exactly like imgSrc", () => {
   assert.equal(artSrcSet(undefined), undefined);
   assert.equal(artSrcSet("/api/images/x.jpg"), undefined);
-  assert.equal(artSrcSet("//evil.example/x.jpg"), undefined);
-  assert.equal(artSrcSet("/\\evil.example/x.jpg"), undefined);
+  assert.equal(artSrcSet("/api/images/a//b.jpg"), undefined);
   assert.equal(
     artSrcSet("https://images.example/x.jpg"),
     ARTWORK_WIDTHS.map(
       (w) => `${catalogImageUrl("https://images.example/x.jpg", w)} ${w}w`,
+    ).join(", "),
+  );
+  // A scheme-relative URL is foreign, so its srcset entries ride the proxy
+  // exactly like imgSrc's src does (the proxy's host check rejects them
+  // there). The old separate "starts with /" bail made src and srcset
+  // disagree: a proxied src with no srcset.
+  assert.equal(
+    artSrcSet("//evil.example/x.jpg"),
+    ARTWORK_WIDTHS.map(
+      (w) => `${catalogImageUrl("//evil.example/x.jpg", w)} ${w}w`,
+    ).join(", "),
+  );
+  assert.equal(
+    artSrcSet("/\\evil.example/x.jpg"),
+    ARTWORK_WIDTHS.map(
+      (w) => `${catalogImageUrl("/\\evil.example/x.jpg", w)} ${w}w`,
     ).join(", "),
   );
 });
