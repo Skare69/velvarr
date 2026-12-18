@@ -568,8 +568,8 @@ scenario(
     await edit(w).click();
     assert.deepEqual(
       await page.getByRole("heading", { level: 2 }).allTextContents(),
-      // Discord is a connection card, beside Jellyfin and Whisparr.
-      ["Jellyfin", "Whisparr", "Discord"],
+      // Discord is a connection card, beside Jellyfin, Whisparr and Prowlarr.
+      ["Jellyfin", "Whisparr", "Prowlarr", "Discord"],
     );
     assert.equal(
       await page.locator(".settings-page div[aria-label]:not([role])").count(),
@@ -1115,5 +1115,168 @@ scenario(
     await expect(jf.getByText("review-server", { exact: true })).toBeVisible();
     await cancel(jf).click();
     await expect(jf.getByText("review-server", { exact: true })).toBeVisible();
+  },
+);
+
+const prowlarrCard = (page) =>
+  page.locator('section[aria-labelledby="prowlarr-heading"]');
+// Synthetic fixture URL and key: these strings exercise the card form, they
+// are not credentials to any real service.
+const prowlarrUrl = "http://prowlarr.review:9696";
+const prowlarrKey = "synthetic-prowlarr-key";
+
+scenario(
+  "Prowlarr joins the connection cards unconfigured",
+  async ({ page, fresh, check, badge }) => {
+    const card = prowlarrCard(page);
+    await fresh();
+    await expect(badge(card)).toHaveText("Not configured");
+    // Unconfigured shows the editor directly, like a first-time Whisparr.
+    await expect(
+      card.getByRole("button", { name: "Edit", exact: true }),
+    ).toHaveCount(0);
+    await expect(check(card)).toBeEnabled();
+    await expect(
+      card.getByLabel("Prowlarr URL", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      card.getByLabel("Prowlarr API key", { exact: true }),
+    ).toBeVisible();
+  },
+);
+
+scenario(
+  "Prowlarr saves a first connection and shows its status",
+  async ({ page, fresh, control, save, edit, badge }) => {
+    const card = prowlarrCard(page);
+    await fresh();
+    await card.getByLabel("Prowlarr URL", { exact: true }).fill(prowlarrUrl);
+    await card
+      .getByLabel("Prowlarr API key", { exact: true })
+      .fill(prowlarrKey);
+    await save(card).click();
+    await expect(
+      card.getByText("Prowlarr settings saved.", { exact: true }),
+    ).toBeFocused();
+    await expect(badge(card)).toHaveText("Connected");
+    await expect(card.getByText("Prowlarr · 3.0.1")).toBeVisible();
+    await expect(edit(card)).toBeEnabled();
+    const data = await control({});
+    assert.deepEqual(data.config.prowlarr, {
+      url: prowlarrUrl,
+      apiKeyConfigured: true,
+    });
+    const patch = data.requests.filter((r) => r.method === "PATCH").at(-1);
+    assert.deepEqual(patch.body, {
+      prowlarrUrl,
+      prowlarrApiKey: prowlarrKey,
+    });
+    // The prowlarr-only branch carries no Whisparr or provider fields.
+    assert.equal("whisparrUrl" in patch.body, false);
+  },
+);
+
+scenario(
+  "Prowlarr draft check tests the typed connection without saving",
+  async ({ page, fresh, control, check, badge }) => {
+    const card = prowlarrCard(page);
+    await fresh();
+    await card.getByLabel("Prowlarr URL", { exact: true }).fill(prowlarrUrl);
+    await card
+      .getByLabel("Prowlarr API key", { exact: true })
+      .fill("synthetic-prowlarr-draft");
+    await check(card).click();
+    const line = card.locator(".settings-check-line");
+    await expect(line).toHaveText(
+      /draft-version answered with these settings\.$/,
+    );
+    // The check button is one persistent button: a passing draft check
+    // takes over its word ("Connected"); clicking it again re-probes.
+    const recheck = card.getByRole("button", {
+      name: "Connected",
+      exact: true,
+    });
+    await control({ prowlarrDraftFail: true });
+    await recheck.click();
+    await expect(line).toContainText(
+      "The synthetic Prowlarr credential was rejected.",
+    );
+    await expect(line).toHaveClass(/is-failed/);
+    await expect(
+      card.getByRole("button", { name: "Check again", exact: true }),
+    ).toBeVisible();
+    const data = await control({});
+    const probes = data.requests.filter(
+      (r) => r.path === "/api/admin/prowlarr/test",
+    );
+    assert.equal(probes.length, 2);
+    assert.ok(
+      probes.every(
+        (p) =>
+          p.method === "POST" &&
+          p.body.url === prowlarrUrl &&
+          typeof p.body.apiKey === "string" &&
+          p.body.apiKey.length > 0,
+      ),
+      "the draft check must POST the typed values",
+    );
+    assert.equal(data.requests.filter((r) => r.method === "PATCH").length, 0);
+    assert.equal(data.config.prowlarr, null);
+    await expect(badge(card)).toHaveText("Unsaved changes");
+  },
+);
+
+scenario(
+  "Prowlarr removal confirms and keeps release requests",
+  async ({ page, fresh, control, edit, badge }) => {
+    const card = prowlarrCard(page);
+    await fresh();
+    await control({
+      prowlarr: { url: prowlarrUrl, apiKeyConfigured: true },
+      releaseRequests: [
+        {
+          releaseKey: "1f0e3dad99d24ded9b1f7a1b1dfcd19a",
+          status: "grabbed",
+          title: "Neon Dreams 2160p",
+          indexer: "Synthetic Indexer",
+          size: 2400000000,
+        },
+      ],
+    });
+    await page.goto("/?view=settings");
+    await expect(badge(card)).toHaveText("Connected");
+    await edit(card).click();
+    await card
+      .getByRole("button", { name: "Remove connection", exact: true })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Keep connection", exact: true })
+      .click();
+    assert.equal(
+      (await control({})).requests.filter((r) => r.method === "PATCH").length,
+      0,
+    );
+    await card
+      .getByRole("button", { name: "Remove connection", exact: true })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Remove connection", exact: true })
+      .click();
+    await expect(badge(card)).toHaveText("Not configured");
+    await expect(
+      card.getByText("Prowlarr connection removed.", { exact: true }),
+    ).toBeVisible();
+    const removed = await control({});
+    assert.equal(removed.config.prowlarr, null);
+    // Patch independence: the Prowlarr removal leaves Whisparr standing.
+    assert.equal(removed.config.whisparr.url, "http://whisparr.review:6969");
+    assert.deepEqual(
+      removed.requests.filter((r) => r.method === "PATCH").at(-1).body,
+      { prowlarrUrl: "" },
+    );
+    // Release requests already made stay.
+    assert.equal(removed.releaseRows.length, 1);
   },
 );

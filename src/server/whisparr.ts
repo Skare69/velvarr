@@ -1,7 +1,8 @@
 // Whisparr integration. Reads (status, resolution, adoption, observation) are
-// always allowed. Writes are exclusively the delivery add path and are gated
-// on config.whisparr.delivery being present, enabled, and fully specified;
-// a missing or disabled delivery is an explicit blocked condition, never a
+// always allowed. Writes are exclusively the delivery add path and the
+// release push, both gated on config.whisparr.delivery being present and
+// enabled; the add path additionally requires a fully specified delivery. A
+// missing or disabled delivery is an explicit blocked condition, never a
 // silent no-op. Every other mutation (commands, monitoring edits, scans,
 // deletes) is out of scope and never issued.
 
@@ -973,4 +974,188 @@ export async function deliverToWhisparr(
     outcome: "uncertain",
     reason: "Whisparr accepted the add but did not confirm the stored item.",
   };
+}
+
+// --- release push ---
+
+export type PushedRelease = {
+  title: string;
+  downloadUrl: string | null;
+  magnetUrl: string | null;
+  protocol: "torrent" | "usenet";
+  publishDate: string | null;
+  indexer: string;
+  size: number | null;
+  seeders: number | null;
+  leechers: number | null;
+  infoHash: string | null;
+};
+
+export type ReleasePushResult =
+  | { outcome: "grabbed" }
+  | { outcome: "rejected"; reasons: string[] }
+  | { outcome: "failed"; reason: string }
+  | { outcome: "unknown"; reason: string };
+
+/** Readiness probe for the release-push path: a configured Whisparr whose
+ * delivery block is present and enabled. Unlike requireDelivery this never
+ * throws — callers probe it before offering or running a grab. */
+export function releasePushReady(config: IntegrationConfig): boolean {
+  const whisparr = config?.whisparr;
+  if (!whisparr?.url || !whisparr.apiKey) return false;
+  return whisparr.delivery?.enabled === true;
+}
+
+const PUSH_TIMEOUT_MS = 20_000;
+let pushTimeoutMs: number | undefined = PUSH_TIMEOUT_MS;
+
+/** Tests only: override the release-push timeout; undefined falls back to
+ * the HTTP client default. */
+export function setPushTimeoutForTest(ms: number | undefined): void {
+  pushTimeoutMs = ms;
+}
+
+/** Whisparr's push decision for one release (Radarr-family): the flags plus
+ * the rejection words when refused. Boundary DTO — field values stay
+ * unknown until the strict checks validate them. */
+interface ReleaseDecisionDto {
+  approved?: unknown;
+  rejected?: unknown;
+  rejections?: unknown;
+}
+
+interface ReleaseRejectionDto {
+  errorMessage?: unknown;
+  reason?: unknown;
+}
+
+/** One history record; only the grab-identity fields matter here. */
+interface HistoryRecordDto {
+  sourceTitle?: unknown;
+  date?: unknown;
+}
+
+/** One rejection row's words: Radarr-family emits RestValidationFailure
+ * objects with an errorMessage; tolerate a bare reason too. */
+function rejectionWord(item: unknown): string | undefined {
+  if (item === null || typeof item !== "object") return undefined;
+  const dto = item as ReleaseRejectionDto;
+  return asString(dto.errorMessage) ?? asString(dto.reason);
+}
+
+/** Whisparr's rejection words: `rejections` rows are strings or rejection
+ * objects. Trimmed, at most five, at most 300 characters each; nothing
+ * usable falls back to one generic reason. */
+function rejectionReasons(raw: unknown): string[] {
+  const words: string[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (words.length === 5) break;
+      const word = typeof item === "string" ? item : rejectionWord(item);
+      const trimmed = word === undefined ? "" : word.trim().slice(0, 300);
+      if (trimmed !== "") words.push(trimmed);
+    }
+  }
+  return words.length > 0 ? words : ["Whisparr rejected this release."];
+}
+
+/** Push one resolved release to Whisparr via /api/v3/release/push. Whisparr
+ * is Radarr-derived and decides the push like an RSS item, so a title that
+ * matches no movie in its library comes back HTTP 200 with rejected flags
+ * and nothing is downloaded. The reply body is never forwarded to clients —
+ * it echoes the pushed download URL, which carries the Prowlarr API key. */
+export async function pushReleaseToWhisparr(
+  config: IntegrationConfig,
+  release: PushedRelease,
+): Promise<ReleasePushResult> {
+  const whisparr = requireWhisparr(config);
+  // Deliberately no `indexer` field: Whisparr resolves indexer names against
+  // its own indexers and 400s on a name it does not host.
+  const body = {
+    title: release.title,
+    protocol: release.protocol,
+    publishDate: release.publishDate ?? new Date().toISOString(),
+    ...(release.downloadUrl ? { downloadUrl: release.downloadUrl } : {}),
+    ...(release.magnetUrl ? { magnetUrl: release.magnetUrl } : {}),
+    ...(release.size !== null ? { size: release.size } : {}),
+    ...(release.seeders !== null ? { seeders: release.seeders } : {}),
+    ...(release.leechers !== null ? { leechers: release.leechers } : {}),
+    ...(release.infoHash ? { infoHash: release.infoHash } : {}),
+  };
+
+  let reply: unknown;
+  try {
+    reply = await requestJson<unknown>(
+      whisparr.url,
+      "/api/v3/release/push",
+      whisparr.apiKey,
+      { service: "whisparr", method: "POST", body, timeoutMs: pushTimeoutMs },
+    );
+  } catch (err) {
+    const proven = err instanceof AppError ? err.upstreamStatus : undefined;
+    const message = err instanceof Error ? err.message : String(err);
+    // upstreamStatus is set only when the upstream genuinely answered: a 4xx
+    // proves the push was refused, so it is a plain failure; 5xx, timeout,
+    // and network errors leave the outcome unknown — Whisparr may have
+    // processed the push.
+    if (proven !== undefined && proven < 500) {
+      return { outcome: "failed", reason: message };
+    }
+    return { outcome: "unknown", reason: message };
+  }
+
+  // One pushed release → one decision: the first element of Whisparr's
+  // decision array, or the bare object when it answers without an array.
+  const unexpected: ReleasePushResult = {
+    outcome: "unknown",
+    reason: "Whisparr returned an unexpected reply to the release push.",
+  };
+  const raw = Array.isArray(reply) ? reply[0] : reply;
+  const decision =
+    raw !== null && typeof raw === "object"
+      ? (raw as ReleaseDecisionDto)
+      : null;
+  if (decision === null) return unexpected;
+  if (decision.approved === true && decision.rejected !== true) {
+    return { outcome: "grabbed" };
+  }
+  if (decision.rejected === true || decision.approved === false) {
+    return {
+      outcome: "rejected",
+      reasons: rejectionReasons(decision.rejections),
+    };
+  }
+  return unexpected;
+}
+
+/** Settle an unknown push against Whisparr's grab history (eventType 1 is a
+ * grab). History rows are written when the grab happens, so a clean read —
+ * no record with the pushed title dated at or after sinceMs — proves that
+ * nothing was grabbed. */
+export async function whisparrGrabbedSince(
+  config: IntegrationConfig,
+  title: string,
+  sinceMs: number,
+): Promise<boolean> {
+  const whisparr = requireWhisparr(config);
+  const page = await requestJson<QueuePageDto>(
+    whisparr.url,
+    "/api/v3/history?page=1&pageSize=200&sortKey=date&sortDirection=descending&eventType=1",
+    whisparr.apiKey,
+    { service: "whisparr" },
+  );
+  if (!Array.isArray(page?.records)) {
+    throw new AppError(
+      502,
+      "upstream_bad_response",
+      "Whisparr returned an unexpected history listing.",
+    );
+  }
+  const records = page.records as HistoryRecordDto[];
+  return records.some((record) => {
+    if (record.sourceTitle !== title) return false;
+    const date =
+      typeof record.date === "string" ? Date.parse(record.date) : NaN;
+    return Number.isFinite(date) && date >= sinceMs;
+  });
 }

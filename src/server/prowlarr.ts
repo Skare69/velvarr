@@ -1,0 +1,478 @@
+// Prowlarr search client (VELV-378). The browser sees only opaque 32-hex
+// release keys: full releases (guid, download URL, magnet URL — fields that
+// can carry the Prowlarr API key) live in this module's in-memory cache
+// alone, and every message built from upstream data goes through scrubKey
+// before it reaches a client.
+
+import { createHash } from "node:crypto";
+
+import { AppError, requestJson } from "./http.ts";
+import { redactSecret } from "../lib/redact.ts";
+import {
+  RELEASE_QUERY_MAX,
+  RELEASE_QUERY_MIN,
+  type ReleaseView,
+} from "../lib/releases.ts";
+import type { IntegrationConfig } from "../lib/contracts.ts";
+
+/** How many releases one search answer carries. */
+export const RELEASE_CAP = 50;
+
+/** The full release behind a wire key. Never serialized to a client as-is;
+ * releaseView strips it down. */
+export type ProwlarrRelease = ReleaseView & {
+  guid: string;
+  indexerId: number;
+  protocol: "torrent" | "usenet";
+  downloadUrl: string | null;
+  magnetUrl: string | null;
+  infoHash: string | null;
+};
+
+export type ProwlarrStatus = {
+  configured: boolean;
+  appName?: string;
+  version?: string;
+  indexerCount?: number;
+};
+
+// --- upstream DTOs ---
+
+interface SearchRowDto {
+  guid?: unknown;
+  title?: unknown;
+  indexer?: unknown;
+  indexerId?: unknown;
+  size?: unknown;
+  seeders?: unknown;
+  leechers?: unknown;
+  publishDate?: unknown;
+  infoUrl?: unknown;
+  downloadUrl?: unknown;
+  magnetUrl?: unknown;
+  infoHash?: unknown;
+  protocol?: unknown;
+}
+
+interface SystemStatusDto {
+  appName?: unknown;
+  version?: unknown;
+}
+
+interface IndexerDto {
+  enable?: unknown;
+}
+
+// --- field validation ---
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+/** Count fields (size, seeders, leechers): a finite number >= 0, else null —
+ * never a faked 0 for unknown data. */
+function count(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : null;
+}
+
+// Control characters and whitespace are rejected before URL parsing, because
+// the parser silently strips or re-encodes both and would hide a broken link.
+const URL_BAD_RE = /[\u0000-\u001f\u007f\s]/;
+
+/** http(s) URLs only, trimmed, with no control characters or whitespace. */
+function urlOf(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const url = value.trim();
+  if (url === "" || URL_BAD_RE.test(url)) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+      ? url
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** magnet: URIs are the one non-http scheme a grab may use. */
+function magnetOf(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const magnet = value.trim();
+  if (!magnet.toLowerCase().startsWith("magnet:?")) return null;
+  return URL_BAD_RE.test(magnet) ? null : magnet;
+}
+
+const HEX40_RE = /^[0-9a-f]{40}$/i;
+const BASE32_RE = /^[a-z2-7]{32}$/i;
+
+/** Info hashes travel in two spellings: hex-40 (SHA-1) or base32-32 (magnet
+ * links). Each normalizes to its canonical case, so dedupe and the Whisparr
+ * push see one spelling. */
+function infoHashOf(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const hash = value.trim();
+  if (HEX40_RE.test(hash)) return hash.toLowerCase();
+  if (BASE32_RE.test(hash)) return hash.toUpperCase();
+  return null;
+}
+
+/** ISO 8601 or null; Prowlarr publishes dates as strings. */
+function publishDateOf(value: unknown): string | null {
+  if (typeof value !== "string" || value === "") return null;
+  const time = Date.parse(value);
+  return Number.isNaN(time) ? null : new Date(time).toISOString();
+}
+
+/** Prowlarr info links can carry the API key as a query parameter; such a
+ * link, or one repeating the raw key, never crosses to a browser. */
+function infoUrlOf(value: unknown, apiKey: string): string | null {
+  if (typeof value !== "string") return null;
+  if (value.toLowerCase().includes("apikey=")) return null;
+  if (apiKey !== "" && value.includes(apiKey)) return null;
+  return urlOf(value);
+}
+
+/** The opaque wire identity: first 32 hex chars of sha256 over
+ * `${indexerId}\n${guid}`. The newline keeps the two fields from running
+ * together into one ambiguous string. */
+function releaseKeyOf(indexerId: number, guid: string): string {
+  return createHash("sha256")
+    .update(`${indexerId}\n${guid}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+// --- normalization ---
+
+/** One raw search row to a full release, or null when the row cannot be
+ * identified or grabbed: no guid/title/integer indexerId, neither a valid
+ * downloadUrl nor a magnetUrl, or a protocol that is neither torrent nor
+ * usenet. Optional fields that are absent or invalid become null. */
+export function normalizeRelease(
+  row: unknown,
+  apiKey: string,
+): ProwlarrRelease | null {
+  if (typeof row !== "object" || row === null) return null;
+  const dto = row as SearchRowDto;
+  const guid = asString(dto.guid);
+  const title = asString(dto.title);
+  const indexerId = dto.indexerId;
+  const protocol = dto.protocol;
+  if (guid === undefined || title === undefined) return null;
+  if (typeof indexerId !== "number" || !Number.isInteger(indexerId)) {
+    return null;
+  }
+  if (protocol !== "torrent" && protocol !== "usenet") return null;
+  const downloadUrl = urlOf(dto.downloadUrl);
+  const magnetUrl = magnetOf(dto.magnetUrl);
+  if (downloadUrl === null && magnetUrl === null) return null;
+  return {
+    key: releaseKeyOf(indexerId, guid),
+    title,
+    indexer: asString(dto.indexer) ?? "",
+    size: count(dto.size),
+    seeders: count(dto.seeders),
+    leechers: count(dto.leechers),
+    publishDate: publishDateOf(dto.publishDate),
+    infoUrl: infoUrlOf(dto.infoUrl, apiKey),
+    guid,
+    indexerId,
+    protocol,
+    downloadUrl,
+    magnetUrl,
+    infoHash: infoHashOf(dto.infoHash),
+  };
+}
+
+// --- dedupe and ranking ---
+
+/** Seeders of unknown size rank below every known count. */
+const UNSEEDED = -1;
+
+function seedersOf(release: ProwlarrRelease): number {
+  return release.seeders ?? UNSEEDED;
+}
+
+/** Dedupe by infoHash when the row carries one, else by the release key: the
+ * same torrent indexed under several indexer entries answers once, keeping
+ * the better-seeded copy. First-occurrence order survives; no ranking and no
+ * cap here. */
+export function dedupeReleases(releases: ProwlarrRelease[]): ProwlarrRelease[] {
+  const seen = new Map<string, ProwlarrRelease>();
+  for (const release of releases) {
+    const dedupeKey = release.infoHash ?? release.key;
+    const kept = seen.get(dedupeKey);
+    if (kept === undefined || seedersOf(release) > seedersOf(kept)) {
+      seen.set(dedupeKey, release);
+    }
+  }
+  return [...seen.values()];
+}
+
+/** Seeders desc, then newest first; a missing date ranks oldest, after all
+ * known dates. */
+function compareReleases(a: ProwlarrRelease, b: ProwlarrRelease): number {
+  const seeders = seedersOf(b) - seedersOf(a);
+  if (seeders !== 0) return seeders;
+  const dateA =
+    a.publishDate === null
+      ? Number.NEGATIVE_INFINITY
+      : Date.parse(a.publishDate);
+  const dateB =
+    b.publishDate === null
+      ? Number.NEGATIVE_INFINITY
+      : Date.parse(b.publishDate);
+  return dateB - dateA;
+}
+
+// --- wire projection ---
+
+/** The only release shape that crosses to a browser. Field copy, never a
+ * spread: the full record's guid, URLs, hash, and indexerId stay behind. */
+export function releaseView(release: ProwlarrRelease): ReleaseView {
+  return {
+    key: release.key,
+    title: release.title,
+    indexer: release.indexer,
+    size: release.size,
+    seeders: release.seeders,
+    leechers: release.leechers,
+    publishDate: release.publishDate,
+    infoUrl: release.infoUrl,
+  };
+}
+
+// --- release cache ---
+
+// In-memory, keyed by the opaque release key; TTL 30 min, 2000-entry recency
+// cap. The only release store: no persisted index (spec non-goal).
+const RELEASE_CACHE_TTL_MS = 30 * 60 * 1000;
+const RELEASE_CACHE_MAX = 2000;
+
+const releaseCache = new Map<
+  string,
+  { release: ProwlarrRelease; expiresAt: number }
+>();
+
+function remember(releases: ProwlarrRelease[]): void {
+  const expiresAt = Date.now() + RELEASE_CACHE_TTL_MS;
+  for (const release of releases) {
+    // delete+set keeps the Map in recency order for the cap below.
+    releaseCache.delete(release.key);
+    releaseCache.set(release.key, { release, expiresAt });
+  }
+  while (releaseCache.size > RELEASE_CACHE_MAX) {
+    const oldest = releaseCache.keys().next();
+    if (oldest.done) break;
+    releaseCache.delete(oldest.value);
+  }
+}
+
+/** The cached full release behind a wire key, or null when unknown or
+ * expired. */
+export function cachedRelease(key: string): ProwlarrRelease | null {
+  const entry = releaseCache.get(key);
+  if (entry === undefined) return null;
+  if (entry.expiresAt <= Date.now()) {
+    releaseCache.delete(key);
+    return null;
+  }
+  return entry.release;
+}
+
+/** Tests only: forget every cached release. */
+export function resetReleaseCache(): void {
+  releaseCache.clear();
+}
+
+// --- configuration gate ---
+
+interface ProwlarrEndpoint {
+  url: string;
+  apiKey: string;
+}
+
+function requireProwlarr(config: IntegrationConfig): ProwlarrEndpoint {
+  const prowlarr = config.prowlarr;
+  if (
+    prowlarr === undefined ||
+    prowlarr.url.trim() === "" ||
+    prowlarr.apiKey === ""
+  ) {
+    throw new AppError(409, "not_configured", "Prowlarr is not configured.");
+  }
+  return prowlarr;
+}
+
+export function prowlarrConfigured(config: IntegrationConfig): boolean {
+  const prowlarr = config.prowlarr;
+  return (
+    prowlarr !== undefined &&
+    prowlarr.url.trim() !== "" &&
+    prowlarr.apiKey !== ""
+  );
+}
+
+// --- query validation ---
+
+const QUERY_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+
+/** Trim and validate a search query: 2–200 characters after trimming, no
+ * control characters. Everything else is `400 invalid_query`. */
+export function validQuery(raw: string | null): string {
+  const query = (raw ?? "").trim();
+  if (
+    query.length < RELEASE_QUERY_MIN ||
+    query.length > RELEASE_QUERY_MAX ||
+    QUERY_CONTROL_RE.test(query)
+  ) {
+    throw new AppError(
+      400,
+      "invalid_query",
+      "The query must have 2 to 200 characters.",
+    );
+  }
+  return query;
+}
+
+// --- search ---
+
+const SEARCH_TIMEOUT_MS = 30_000;
+const SEARCH_SIZE_LIMIT = 8 * 1024 * 1024;
+const SEARCH_LIMIT = 100;
+
+let searchTimeoutMs: number | undefined;
+
+/** Test support: replaces the search timeout; undefined restores the 30 s
+ * default. */
+export function setSearchTimeoutForTest(ms: number | undefined): void {
+  searchTimeoutMs = ms;
+}
+
+/** One search against every configured indexer: normalized, deduped, ranked.
+ * ponytail: the cap is enforced after dedupe, not as the request limit —
+ * Prowlarr builds exist that ignore the limit parameter. */
+async function searchIndexers(
+  config: IntegrationConfig,
+  query: string,
+): Promise<{ releases: ProwlarrRelease[]; truncated: boolean }> {
+  const prowlarr = requireProwlarr(config);
+  const path = `/api/v1/search?query=${encodeURIComponent(query)}&type=search&limit=${SEARCH_LIMIT}`;
+  const dto = await requestJson<unknown>(prowlarr.url, path, prowlarr.apiKey, {
+    service: "prowlarr",
+    timeoutMs: searchTimeoutMs ?? SEARCH_TIMEOUT_MS,
+    sizeLimit: SEARCH_SIZE_LIMIT,
+  });
+  if (!Array.isArray(dto)) {
+    throw new AppError(
+      502,
+      "upstream_bad_response",
+      "Prowlarr returned an unexpected search result.",
+    );
+  }
+  const normalized = dto
+    .map((row) => normalizeRelease(row, prowlarr.apiKey))
+    .filter((release): release is ProwlarrRelease => release !== null);
+  const ranked = dedupeReleases(normalized).sort(compareReleases);
+  const truncated = ranked.length > RELEASE_CAP;
+  const releases = ranked.slice(0, RELEASE_CAP);
+  // Cache only what was returned: a release the browser never saw has no key
+  // to resolve, and remembering every row would grow memory for nothing.
+  remember(releases);
+  return { releases, truncated };
+}
+
+export async function searchReleases(
+  config: IntegrationConfig,
+  query: string,
+): Promise<{ releases: ReleaseView[]; truncated: boolean }> {
+  const { releases, truncated } = await searchIndexers(
+    config,
+    validQuery(query),
+  );
+  return { releases: releases.map(releaseView), truncated };
+}
+
+// --- key resolution ---
+
+const RELEASE_KEY_RE = /^[0-9a-f]{32}$/;
+
+/** The opaque release key shape the wire carries: 32 lowercase hex chars. */
+export function isReleaseKey(v: unknown): v is string {
+  return typeof v === "string" && RELEASE_KEY_RE.test(v);
+}
+
+const RELEASE_EXPIRED_MESSAGE =
+  "That release is no longer in the search results. Search again.";
+
+/** The full release behind a wire key: the cache first, then a fresh search
+ * by the title hint (a restart or cache loss must not kill an approved
+ * grab). The hint is clamped, not re-validated — it is Velvarr's own stored
+ * title, and a bad one must answer `release_expired`, not `invalid_query`. */
+export async function resolveRelease(
+  config: IntegrationConfig,
+  key: string,
+  titleHint?: string,
+): Promise<ProwlarrRelease> {
+  const cached = cachedRelease(key);
+  if (cached !== null) return cached;
+  const query = (titleHint ?? "").trim().slice(0, RELEASE_QUERY_MAX);
+  if (query.length < RELEASE_QUERY_MIN) {
+    throw new AppError(409, "release_expired", RELEASE_EXPIRED_MESSAGE);
+  }
+  const { releases } = await searchIndexers(config, query);
+  const found = releases.find((release) => release.key === key);
+  if (found === undefined) {
+    throw new AppError(409, "release_expired", RELEASE_EXPIRED_MESSAGE);
+  }
+  return found;
+}
+
+// --- status probe ---
+
+export async function getProwlarrStatus(
+  config: IntegrationConfig,
+): Promise<ProwlarrStatus> {
+  const prowlarr = requireProwlarr(config);
+  const [status, indexers] = await Promise.all([
+    requestJson<SystemStatusDto>(
+      prowlarr.url,
+      "/api/v1/system/status",
+      prowlarr.apiKey,
+      { service: "prowlarr" },
+    ),
+    requestJson<unknown>(prowlarr.url, "/api/v1/indexer", prowlarr.apiKey, {
+      service: "prowlarr",
+    }),
+  ]);
+  const appName = asString(status?.appName);
+  // A server that names itself something else is not Prowlarr — refuse
+  // rather than present its numbers as a Prowlarr connection.
+  if (appName !== undefined && appName.toLowerCase() !== "prowlarr") {
+    throw new AppError(
+      502,
+      "upstream_bad_response",
+      "That server is not Prowlarr.",
+    );
+  }
+  return {
+    configured: true,
+    appName,
+    version: asString(status?.version),
+    indexerCount: Array.isArray(indexers)
+      ? indexers.filter((entry) => (entry as IndexerDto)?.enable === true)
+          .length
+      : undefined,
+  };
+}
+
+// --- key scrubbing ---
+
+/** Every message about Prowlarr passes through here before it reaches a
+ * client: upstream text can quote a Prowlarr link, and those links carry the
+ * API key. */
+export function scrubKey(message: string, config: IntegrationConfig): string {
+  return redactSecret(message, config.prowlarr?.apiKey);
+}

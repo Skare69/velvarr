@@ -8,7 +8,8 @@ process backed by one SQLite file: the UI, the JSON API, and two background
 loops (acquisition and discovery) run in that one server. Administrators
 approve requests; an acquisition worker records every delivery attempt in
 SQLite before it touches the network, so a crash never loses or duplicates an
-add.
+add. With Prowlarr configured, Search also lists indexer releases and can
+send a chosen one to Whisparr ([Release requests](#release-requests)).
 
 ## Architecture
 
@@ -233,6 +234,53 @@ sequenceDiagram
   (`src/app/api/[...path]/routes/browse.ts`), never from the catalog
   route; the verdict is per user: an exact match plus that user's
   authorization.
+
+## Release requests
+
+A release is one Prowlarr search result (`GET /api/v1/search`, torrent or
+usenet). It has no TPDB or StashDB identity, so release requests have their
+own table, `release_requests`, and never touch the catalog request flow or
+the acquisition worker.
+
+- **Search** — the server normalizes the non-uniform indexer metadata, drops
+  duplicates by info hash or by indexer and guid, ranks by seeders, and
+  returns at most 50. The browser gets an opaque key and never the download
+  URL, which carries the Prowlarr key. The server keeps the full results in
+  memory for 30 minutes and grabs only releases that it returned itself.
+- **Request** — `POST /api/releases/requests` stores a snapshot (title,
+  indexer, size, guid) as `pending`. An administrator or an auto-approve
+  account is approved at once. Others wait for staff under the same
+  permission rules as title requests. A unique index allows one active
+  request per account and release.
+- **Grab** — approval claims the row `approved` → `grabbing` in one atomic
+  update, so two approvers send once. The server then calls
+  `POST /api/v3/release/push` with title, protocol, publish date, link, and
+  size, but no indexer name: Whisparr resolves names against its own
+  indexers. After a restart the server resolves the release again by key or
+  recorded title. Whisparr answers 200 with a decision list and decides like
+  an RSS item, so a release that matches no movie in its library is refused
+  (`Unknown Movie`) with nothing downloaded. Velvarr stores that outcome as
+  `rejected`, with Whisparr's reasons.
+
+A release request holds one of these statuses:
+
+| Status | Meaning |
+| --- | --- |
+| `pending` | Waiting for approval. |
+| `approved` | Approved, and the send has not started or still waits. |
+| `grabbing` | The push call is in flight. |
+| `grabbed` | Whisparr accepted the release. |
+| `rejected` | Whisparr refused it, with its reasons. |
+| `failed` | Proven not sent: the release is gone, a 4xx answer, or another request holds it. |
+| `unknown` | The call may have been processed: timeout, 5xx, bad reply, or a restart mid-call. |
+| `declined` / `cancelled` | A staff decision, or the requester withdrew it. |
+
+An `unknown` or crash-orphaned `grabbing` row holds its release, so Velvarr
+never sends it blindly twice. After two minutes, **Check status** reads
+Whisparr's grab history: a grab of that title since the attempt means
+`grabbed`, and a clean read means `failed` and frees the release. Boot turns
+crash-orphaned `grabbing` rows into `unknown`. Only one request per release
+can hold `grabbing`, `grabbed`, or `unknown` across all accounts.
 
 ## Acquisition life cycle
 

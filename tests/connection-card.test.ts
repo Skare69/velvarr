@@ -582,6 +582,60 @@ test("failed Whisparr removal preserves the saved connection and editable draft"
   assert.equal(h.checks, 0);
 });
 
+test("Prowlarr: a changed Save sends only Prowlarr fields, keeps a blank key saved, and reads Prowlarr notices", async () => {
+  const h = card("prowlarr", {
+    save: async (body) => ({
+      ...settings(),
+      prowlarr: { url: body.prowlarrUrl ?? "", apiKeyConfigured: true },
+    }),
+  });
+  h.setInfo({
+    ...settings(),
+    prowlarr: { url: "https://prowlarr.example.test", apiKeyConfigured: true },
+  });
+  h.begin();
+  h.draft({ apiKey: " replacement-key " });
+  assert.equal((await h.apply()).saved, true);
+  assert.deepEqual(h.saves, [
+    {
+      prowlarrUrl: "https://prowlarr.example.test",
+      prowlarrApiKey: "replacement-key",
+    },
+  ]);
+  assert.equal(h.state.saved, "Prowlarr settings saved.");
+  assert.equal(h.state.editing, false);
+  assert.equal(h.state.draft.apiKey, "");
+  assert.equal(h.checks, 1);
+  // A moved url with a blank key field keeps the stored key: no key field
+  // crosses the wire, and the notice stays the save notice.
+  h.begin();
+  h.draft({ url: " https://moved.example.test " });
+  assert.equal((await h.apply()).saved, true);
+  assert.deepEqual(h.saves[1], { prowlarrUrl: "https://moved.example.test" });
+  assert.equal(h.state.saved, "Prowlarr settings saved.");
+  assert.equal(h.state.draft.url, "https://moved.example.test");
+  assert.equal(h.checks, 2);
+});
+
+test("confirmed Prowlarr removal ignores the draft, sends only removal, and checks the result", async () => {
+  const removed = { ...settings(), prowlarr: null };
+  const h = card("prowlarr", {
+    save: async () => removed,
+    check: async () => ({ configured: false }),
+  });
+  h.begin();
+  h.draft({ url: "https://unsaved.example.test", apiKey: "discard-me" });
+  assert.equal((await h.apply({ remove: true })).saved, true);
+  assert.deepEqual(h.saves, [{ prowlarrUrl: "" }]);
+  assert.equal(h.state.saved, "Prowlarr connection removed.");
+  assert.equal(h.state.draft.url, "");
+  assert.equal(h.state.draft.apiKey, "");
+  assert.equal(h.state.editing, false);
+  assert.equal(h.state.status?.configured, false);
+  assert.equal(h.state.pending, false);
+  assert.equal(h.checks, 1);
+});
+
 test("connection probes remain independent of configuration reads", async () => {
   const h = card("jellyfin");
   h.setInfo(undefined);

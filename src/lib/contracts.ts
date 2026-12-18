@@ -902,6 +902,10 @@ export type IntegrationConfig = {
     delivery?: WhisparrDelivery;
     pathMappings?: WhisparrPathMapping[];
   };
+  /** Optional indexer aggregator (VELV-378). The API key stays server-side:
+   * Prowlarr's own download links carry the key, so the admin wire only ever
+   * says whether a key is set (apiKeyConfigured), never the key itself. */
+  prowlarr?: { url: string; apiKey: string };
   /** Stored metadata-provider credentials (admin UI). Absent or empty
    * fields fall back to the environment variables. */
   providers?: {

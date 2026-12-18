@@ -23,6 +23,7 @@ import {
   useParamsSetter,
   useSession,
 } from "./shared";
+import { ReleaseRequestsPanel } from "./releases.tsx";
 import { acquisitionPhase, acquisitionText } from "../lib/status";
 import "./views.css";
 import type {
@@ -686,6 +687,7 @@ export function RequestsView() {
       </div>
 
       {content}
+      <ReleaseRequestsPanel />
     </div>
   );
 }

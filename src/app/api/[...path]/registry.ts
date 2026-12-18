@@ -13,6 +13,7 @@ import { routes as browseRoutes } from "./routes/browse.ts";
 import { routes as libraryRoutes } from "./routes/library.ts";
 import { routes as adminRoutes } from "./routes/admin.ts";
 import { routes as discoverRoutes } from "./routes/discover.ts";
+import { routes as releaseRoutes } from "./routes/releases.ts";
 
 let folded: RouteDef[] | undefined;
 
@@ -27,6 +28,7 @@ export function routeTable(): RouteDef[] {
     ...libraryRoutes,
     ...adminRoutes,
     ...discoverRoutes,
+    ...releaseRoutes,
   ];
   return folded;
 }

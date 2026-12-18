@@ -142,6 +142,10 @@ const DROP_MIGRATION_20 = `
   DROP INDEX IF EXISTS tpdb_merge_submissions_pair;
   ALTER TABLE tpdb_merge_submissions DROP COLUMN pair_key;
 `;
+// A rewind below version 21 must shed migration 21's release requests
+// table (its indexes ride on the table), or replaying the migration fails
+// as a duplicate.
+const DROP_MIGRATION_21 = "DROP TABLE IF EXISTS release_requests;";
 // A rewind below version 19 must shed migration 19's state column and,
 // through migration 20's drop above, its pair key index and column, or
 // replaying them fails as duplicates.
@@ -1451,8 +1455,9 @@ test("v1 database migrates in place preserving config, accounts, sessions, and g
     raw.prepare("PRAGMA user_version").get() as { user_version: number }
   ).user_version;
   raw.close();
-  // Schema 16 folds stored provider ids to lowercase.
-  assert.equal(version, 20, "v1 database must migrate to the current schema");
+  // Schema 21 joins release requests (Prowlarr releases); schema 16 folded
+  // stored provider ids to lowercase.
+  assert.equal(version, 21, "v1 database must migrate to the current schema");
   assert.equal(owner.proseSearch, false, "migrated accounts start ungranted");
   // A v1 database never contained the removal tables (current migration 5
   // creates none), so nothing here can assert about them; the schema-10 test
@@ -1646,6 +1651,7 @@ test("a schema-10 database migrates to 11: every removal object is dropped, rows
   raw.exec(DROP_MIGRATION_14);
   raw.exec(DROP_MIGRATION_15);
   raw.exec(DROP_MIGRATION_17);
+  raw.exec(DROP_MIGRATION_21);
   raw.exec("PRAGMA user_version = 10");
   raw.close();
   storage.closeStorage();
@@ -1679,7 +1685,7 @@ test("a schema-10 database migrates to 11: every removal object is dropped, rows
   );
   assert.equal(
     versionRow.user_version,
-    20,
+    21,
     "schema 10 database must migrate to the current schema",
   );
   assert.ok(
@@ -1898,6 +1904,7 @@ test("migration 16 folds lone ids and keeps case-duplicate rows untouched for ma
   assert.ok(instanceId, "bootstrap stores the whisparr instance identity");
   const raw = new DatabaseSync(join(dir, "velvarr.sqlite"));
   raw.exec(DROP_MIGRATION_17);
+  raw.exec(DROP_MIGRATION_21);
   raw.exec("PRAGMA user_version = 15");
   raw
     .prepare(
@@ -2071,6 +2078,7 @@ test("migration 16 keeps every row: the contacted acquisition and both shadows s
   assert.ok(instanceId, "bootstrap stores the whisparr instance identity");
   const raw = new DatabaseSync(join(dir, "velvarr.sqlite"));
   raw.exec(DROP_MIGRATION_17);
+  raw.exec(DROP_MIGRATION_21);
   raw.exec("PRAGMA user_version = 15");
   // A NEWER uppercase pending duplicate...
   const dupRequestId = randomUUID();
@@ -2152,7 +2160,7 @@ test("migration 16 keeps every row: the contacted acquisition and both shadows s
     user_version: number;
   };
   check.close();
-  assert.equal(versionRow.user_version, 20);
+  assert.equal(versionRow.user_version, 21);
   assert.equal(
     mixed.n,
     2,
@@ -2177,6 +2185,7 @@ test("migration 19 adds the submission state: pre-existing rows read confirmed",
   // Rewind to the pre-state schema; migration 19 replays on the next open.
   const rewind = new DatabaseSync(join(dir, "velvarr.sqlite"));
   rewind.exec(DROP_MIGRATION_19);
+  rewind.exec(DROP_MIGRATION_21);
   rewind.exec("PRAGMA user_version = 18");
   rewind.close();
 
@@ -2261,6 +2270,7 @@ test("migration 20 adds the canonical pair key: single rows backfill, a raced tw
   // only exist as pre-migration data.
   const rewind = new DatabaseSync(join(dir, "velvarr.sqlite"));
   rewind.exec(DROP_MIGRATION_20);
+  rewind.exec(DROP_MIGRATION_21);
   rewind.exec("PRAGMA user_version = 19");
   const seed = rewind.prepare(
     "INSERT INTO tpdb_merge_submissions (source_id, target_id, submitted_by, submitted_at, message, state) VALUES (?, ?, ?, ?, ?, 'confirmed')",
@@ -2300,7 +2310,7 @@ test("migration 20 adds the canonical pair key: single rows backfill, a raced tw
     const version = check.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 20);
+    assert.equal(version.user_version, 21);
     // A pair with one row backfills its pair key; a pair the old race
     // doubled backfills nothing, so the UNIQUE index still builds and the
     // frozen rows keep the either-direction read as their only lock.
@@ -2348,6 +2358,7 @@ test("migration 16 keeps an uppercase request spelling its acquisition still car
   const ownerRequestId = randomUUID();
   const raw = new DatabaseSync(join(dir, "velvarr.sqlite"));
   raw.exec(DROP_MIGRATION_17);
+  raw.exec(DROP_MIGRATION_21);
   raw.exec("PRAGMA user_version = 15");
   raw
     .prepare(
@@ -2443,6 +2454,7 @@ test("migration 16 keeps an acquisition whose spelling a kept active request car
   const pendingRequestId = randomUUID();
   const raw = new DatabaseSync(join(dir, "velvarr.sqlite"));
   raw.exec(DROP_MIGRATION_17);
+  raw.exec(DROP_MIGRATION_21);
   raw.exec("PRAGMA user_version = 15");
   raw
     .prepare(
@@ -2530,6 +2542,7 @@ test("migration 16 keeps a whole colliding identity, so another account's cancel
   const bUpperRequestId = randomUUID();
   const raw = new DatabaseSync(join(dir, "velvarr.sqlite"));
   raw.exec(DROP_MIGRATION_17);
+  raw.exec(DROP_MIGRATION_21);
   raw.exec("PRAGMA user_version = 15");
   raw
     .prepare(
@@ -2613,6 +2626,7 @@ test("migration 16 keeps a current-instance acquisition whose spelling survives 
   const requestId = randomUUID();
   const raw = new DatabaseSync(join(dir, "velvarr.sqlite"));
   raw.exec(DROP_MIGRATION_17);
+  raw.exec(DROP_MIGRATION_21);
   raw.exec("PRAGMA user_version = 15");
   raw
     .prepare(
@@ -4102,7 +4116,7 @@ test("migration 13 admits failed_permanent and preserves acquisition rows", () =
     const versionRow = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(versionRow.user_version, 20);
+    assert.equal(versionRow.user_version, 21);
     // The fabricated row survives the rebuild intact.
     const row = raw
       .prepare(
@@ -5218,6 +5232,7 @@ test("schema 9 preferences survive the schema 10 upgrade: hidden tags kept, orde
     DROP TABLE IF EXISTS discover_cache;
     ${DROP_MIGRATION_14}
     ${DROP_MIGRATION_18}
+    ${DROP_MIGRATION_21}
     -- The rebuilt accounts table has no merge_duplicates column to drop;
     -- only migration 17's table and index exist here.
     DROP INDEX IF EXISTS movie_merges_primary;
@@ -5813,6 +5828,7 @@ test("migration 14 adds the request indexes to a schema 13 database and keeps ev
   for (const name of indexes) v13.exec(`DROP INDEX ${name}`);
   v13.exec(DROP_MIGRATION_15);
   v13.exec(DROP_MIGRATION_17);
+  v13.exec(DROP_MIGRATION_21);
   v13.exec("PRAGMA user_version = 13");
   const before = v13.prepare("SELECT * FROM requests ORDER BY id").all();
   v13.close();
@@ -5824,7 +5840,7 @@ test("migration 14 adds the request indexes to a schema 13 database and keeps ev
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 20);
+    assert.equal(version.user_version, 21);
     const present = (
       raw
         .prepare(
@@ -5856,6 +5872,7 @@ test("migration 15 adds the natural-language search grant to a schema 14 databas
   const v14 = new DatabaseSync(file);
   v14.exec(DROP_MIGRATION_15);
   v14.exec(DROP_MIGRATION_17);
+  v14.exec(DROP_MIGRATION_21);
   v14.exec("PRAGMA user_version = 14");
   v14.close();
 
@@ -5870,7 +5887,7 @@ test("migration 15 adds the natural-language search grant to a schema 14 databas
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 20);
+    assert.equal(version.user_version, 21);
     const column = (
       raw.prepare("PRAGMA table_info(accounts)").all() as {
         name: string;
@@ -5913,6 +5930,7 @@ test("migration 17 adds the merge grant and movie merge links to a schema 16 dat
   const file = join(dir, "velvarr.sqlite");
   const v16 = new DatabaseSync(file);
   v16.exec(DROP_MIGRATION_17);
+  v16.exec(DROP_MIGRATION_21);
   v16.exec("PRAGMA user_version = 16");
   v16.close();
 
@@ -5929,7 +5947,7 @@ test("migration 17 adds the merge grant and movie merge links to a schema 16 dat
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 20);
+    assert.equal(version.user_version, 21);
     const column = (
       raw.prepare("PRAGMA table_info(accounts)").all() as {
         name: string;
@@ -5988,6 +6006,7 @@ test("migration 18 adds TPDB merge submissions to a schema 17 database; a pair r
   const file = join(dir, "velvarr.sqlite");
   const v17 = new DatabaseSync(file);
   v17.exec(DROP_MIGRATION_18);
+  v17.exec(DROP_MIGRATION_21);
   v17.exec("PRAGMA user_version = 17");
   v17.close();
 
@@ -6001,7 +6020,7 @@ test("migration 18 adds TPDB merge submissions to a schema 17 database; a pair r
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 20);
+    assert.equal(version.user_version, 21);
   } finally {
     raw.close();
   }
@@ -6030,4 +6049,180 @@ test("migration 18 adds TPDB merge submissions to a schema 17 database; a pair r
     storage.getTpdbMergeSubmission(a, "cccccccc-3333-4333-8333-333333333333"),
     null,
   );
+});
+
+test("migration 21 adds release requests: the table, both hold indexes, and the one-grab rule", () => {
+  const dir = freshDir();
+  storage.bootstrap(testConfig(), ownerUser(), "jf-owner-token");
+  const owner = storage.getAccount(ownerUser().id) as Account;
+  storage.closeStorage();
+
+  // Schema 20 is schema 21 without the release requests table; every index
+  // of migration 21 rides on that table, so dropping the table sheds them.
+  const file = join(dir, "velvarr.sqlite");
+  const v20 = new DatabaseSync(file);
+  v20.exec(DROP_MIGRATION_21);
+  v20.exec("PRAGMA user_version = 20");
+  v20.close();
+
+  const reopened = storage.getAccount(ownerUser().id);
+  assert.ok(reopened, "the owner row survives the upgrade");
+
+  const raw = new DatabaseSync(file);
+  try {
+    const version = raw.prepare("PRAGMA user_version").get() as {
+      user_version: number;
+    };
+    // The pin moved to 21 because release requests joined the schema.
+    assert.equal(version.user_version, 21);
+    const columns = (
+      raw.prepare("PRAGMA table_info(release_requests)").all() as {
+        name: string;
+      }[]
+    ).map((c) => c.name);
+    assert.deepEqual(columns, [
+      "id",
+      "account_id",
+      "release_key",
+      "guid",
+      "indexer_id",
+      "indexer",
+      "title",
+      "size",
+      "status",
+      "detail",
+      "auto_approved",
+      "decided_by",
+      "created_at",
+      "decided_at",
+      "attempt_at",
+      "updated_at",
+    ]);
+
+    const indexSql = new Map(
+      (
+        raw
+          .prepare(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'release_requests'",
+          )
+          .all() as { name: string; sql: string | null }[]
+      ).map((row) => [row.name, row.sql ?? ""]),
+    );
+    // Both holds are unique partial indexes: they bind only while a row
+    // keeps an active intent, and one row per instance holds a release.
+    const activeIntent = indexSql.get("release_requests_active_intent");
+    assert.ok(
+      activeIntent,
+      "migration 21 creates release_requests_active_intent",
+    );
+    assert.match(activeIntent, /UNIQUE/);
+    assert.match(activeIntent, /account_id/);
+    assert.match(activeIntent, /release_key/);
+    assert.match(activeIntent, /WHERE status IN/);
+    for (const status of [
+      "pending",
+      "approved",
+      "grabbing",
+      "grabbed",
+      "unknown",
+    ])
+      assert.ok(
+        activeIntent.includes(`'${status}'`),
+        `the active intent index holds ${status}`,
+      );
+    const oneGrab = indexSql.get("release_requests_one_grab");
+    assert.ok(oneGrab, "migration 21 creates release_requests_one_grab");
+    assert.match(oneGrab, /UNIQUE/);
+    assert.match(oneGrab, /release_key/);
+    assert.match(oneGrab, /WHERE status IN/);
+    for (const status of ["grabbing", "grabbed", "unknown"])
+      assert.ok(
+        oneGrab.includes(`'${status}'`),
+        `the one-grab index holds ${status}`,
+      );
+    assert.equal(
+      oneGrab.includes("'pending'"),
+      false,
+      "the one-grab index does not hold plain intents",
+    );
+
+    // One hold of a release per instance: a second grabbing row for the
+    // same release key loses, whichever account holds the first.
+    const insert = raw.prepare(
+      "INSERT INTO release_requests (id, account_id, release_key, guid, indexer_id, indexer, title, size, status, auto_approved, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+    );
+    const at = Date.now();
+    insert.run(
+      randomUUID(),
+      owner.id,
+      "aa".repeat(16),
+      "guid-first",
+      1,
+      "example",
+      "First release",
+      1024,
+      "grabbing",
+      at,
+      at,
+    );
+    assert.throws(
+      () =>
+        insert.run(
+          randomUUID(),
+          owner.id,
+          "aa".repeat(16),
+          "guid-second",
+          2,
+          "other",
+          "Second release",
+          2048,
+          "grabbing",
+          at,
+          at,
+        ),
+      /release_requests/,
+      // SQLite names either the index or the columns depending on version;
+      // both messages name this table.
+      "the one-grab index must refuse a second hold of the same release",
+    );
+    // Statuses outside the hold set never collide, even for the same key.
+    insert.run(
+      randomUUID(),
+      owner.id,
+      "aa".repeat(16),
+      "guid-declined",
+      1,
+      "example",
+      "Declined copy",
+      null,
+      "declined",
+      at,
+      at,
+    );
+    insert.run(
+      randomUUID(),
+      owner.id,
+      "aa".repeat(16),
+      "guid-cancelled",
+      1,
+      "example",
+      "Cancelled copy",
+      512,
+      "cancelled",
+      at,
+      at,
+    );
+    const nonHolding = raw
+      .prepare(
+        "SELECT COUNT(*) AS n FROM release_requests WHERE release_key = ? AND status IN ('declined', 'cancelled')",
+      )
+      .get("aa".repeat(16)) as { n: number };
+    assert.equal(
+      nonHolding.n,
+      2,
+      "two rows for one release key coexist in non-holding statuses",
+    );
+  } finally {
+    raw.close();
+  }
 });

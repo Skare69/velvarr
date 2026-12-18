@@ -23,6 +23,7 @@ import {
   useParamsSetter,
 } from "./shared.tsx";
 import { NotConfiguredLine } from "./discover.tsx";
+import { ReleasesSection } from "./releases.tsx";
 import "./views.css";
 
 // Displayed totals: locale digit grouping, one format on every count.
@@ -354,6 +355,7 @@ export function SearchView() {
                 onOpen={open}
               />
             ))}
+            {ready && <ReleasesSection query={q} />}
           </>
         )}
       </div>

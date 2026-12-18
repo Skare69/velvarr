@@ -1,0 +1,518 @@
+// Release requests turn one opaque indexer release into a single Whisparr
+// send under the same approval rules as catalog titles. The intent row is
+// stored before any network call; the approved → grabbing claim is one
+// atomic UPDATE, so exactly one push runs per release however many approvers
+// race; an unknown outcome holds the release until Check status settles it
+// against Whisparr's history. The table stands alone: the catalog request
+// and acquisition flow is untouched.
+
+import { randomUUID } from "node:crypto";
+import type { Account, IntegrationConfig } from "../lib/contracts.ts";
+import type {
+  ReleaseRequestList,
+  ReleaseRequestStatus,
+  ReleaseRequestView,
+} from "../lib/releases.ts";
+import { AppError, errorReason } from "./http.ts";
+import {
+  cachedRelease,
+  isReleaseKey,
+  resolveRelease,
+  scrubKey,
+  type ProwlarrRelease,
+} from "./prowlarr.ts";
+import {
+  database,
+  getAccount,
+  isUniqueConflict,
+  transaction,
+} from "./storage.ts";
+import {
+  pushReleaseToWhisparr,
+  releasePushReady,
+  whisparrGrabbedSince,
+} from "./whisparr.ts";
+
+/** Pending release requests one account may hold. ponytail: fixed cap. */
+export const RELEASE_OPEN_CAP = 100;
+
+/** Reason text on a row is user-facing; upstream replies are clipped no
+ *  matter how long they are. */
+const DETAIL_MAX = 600;
+
+/** An unknown send may still be in flight upstream; settling against
+ *  Whisparr's history sooner risks reading a decision Whisparr has not made
+ *  yet. */
+const SETTLE_AFTER_MS = 2 * 60_000;
+
+// Mirror of the release_requests row (migration 21). detail arrives already
+// key-scrubbed and passes through views as stored.
+type ReleaseRequestRow = {
+  id: string;
+  account_id: string;
+  release_key: string;
+  guid: string;
+  indexer_id: number;
+  indexer: string;
+  title: string;
+  size: number | null;
+  status: ReleaseRequestStatus;
+  detail: string | null;
+  auto_approved: number;
+  decided_by: string | null;
+  created_at: number;
+  decided_at: number | null;
+  attempt_at: number | null;
+  updated_at: number;
+};
+
+function rowById(id: string): ReleaseRequestRow | undefined {
+  return database()
+    .prepare("SELECT * FROM release_requests WHERE id = ?")
+    .get(id) as ReleaseRequestRow | undefined;
+}
+
+function toView(
+  row: ReleaseRequestRow & { requester_name?: string | null },
+  withRequester: boolean,
+): ReleaseRequestView {
+  const view: ReleaseRequestView = {
+    id: row.id,
+    releaseKey: row.release_key,
+    status: row.status,
+    title: row.title,
+    indexer: row.indexer,
+    size: row.size,
+    detail: row.detail,
+    autoApproved: row.auto_approved === 1,
+    createdAt: row.created_at,
+    decidedAt: row.decided_at,
+  };
+  // Staff listings name the requester; a requester's own list carries no
+  // requester fields.
+  if (withRequester && row.requester_name) {
+    view.requestedBy = row.requester_name;
+    view.requestedById = row.account_id;
+  }
+  return view;
+}
+
+/** Fresh read for a caller's answer, so a grab that ran after the write
+ *  shows its outcome instead of the pre-grab state. */
+function viewOf(id: string): ReleaseRequestView {
+  const row = rowById(id);
+  if (!row) {
+    throw new AppError(404, "request_not_found", "request not found");
+  }
+  return toView(row, false);
+}
+
+// --- submit ---
+
+export async function submitReleaseRequest(
+  config: IntegrationConfig,
+  accountId: string,
+  key: unknown,
+): Promise<{ request: ReleaseRequestView; autoApproved: boolean }> {
+  if (!isReleaseKey(key)) {
+    throw new AppError(400, "invalid_field", "Invalid release.");
+  }
+  // Only a cached release may be filed: the cache holds the full snapshot a
+  // later grab needs, and a key it cannot answer for is exactly the expired
+  // case.
+  const release = cachedRelease(key);
+  if (!release) {
+    throw new AppError(
+      409,
+      "release_expired",
+      "That release is no longer available. Search again.",
+    );
+  }
+  if (!releasePushReady(config)) {
+    throw new AppError(
+      409,
+      "delivery_disabled",
+      "Whisparr is not configured or delivery is paused, so releases cannot be sent.",
+    );
+  }
+  const id = randomUUID();
+  const now = Date.now();
+  let approveNow = false;
+  let grantOnly = false;
+  try {
+    transaction(() => {
+      // Admission and grants come from the stored account, never from a
+      // caller-supplied stale Account.
+      const account = getAccount(accountId);
+      if (!account || !account.enabled) {
+        throw new AppError(
+          403,
+          "account_not_admitted",
+          "only admitted accounts may request releases",
+        );
+      }
+      const pending = database()
+        .prepare(
+          "SELECT COUNT(*) AS n FROM release_requests WHERE account_id = ? AND status = 'pending'",
+        )
+        .get(accountId) as { n: number };
+      if (pending.n >= RELEASE_OPEN_CAP) {
+        throw new AppError(
+          429,
+          "request_limit",
+          `You have ${RELEASE_OPEN_CAP} release requests waiting for a decision.`,
+        );
+      }
+      database()
+        .prepare(
+          "INSERT INTO release_requests (id, account_id, release_key, guid, indexer_id, indexer, title, size, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+        )
+        .run(
+          id,
+          accountId,
+          key,
+          release.guid,
+          release.indexerId,
+          release.indexer,
+          release.title,
+          release.size,
+          now,
+          now,
+        );
+      // Admins approve at once, but their approval is human: auto_approved
+      // marks only the machine grant.
+      approveNow = account.role === "admin" || account.autoApprove;
+      grantOnly = account.role !== "admin" && account.autoApprove;
+      if (approveNow) {
+        database()
+          .prepare(
+            "UPDATE release_requests SET status = 'approved', decided_by = ?, decided_at = ?, auto_approved = ?, updated_at = ? WHERE id = ?",
+          )
+          .run(account.id, now, grantOnly ? 1 : 0, now, id);
+      }
+    });
+  } catch (e) {
+    // node:sqlite names either the conflicting columns or the index; both
+    // contain the table name, so the table name is the match.
+    if (isUniqueConflict(e, ["release_requests"])) {
+      throw new AppError(
+        409,
+        "request_exists",
+        "You already have an active request for this release.",
+      );
+    }
+    throw e;
+  }
+  if (approveNow) await grab(config, id);
+  return { request: viewOf(id), autoApproved: grantOnly };
+}
+
+// --- decide ---
+
+export async function decideReleaseRequest(
+  config: IntegrationConfig,
+  actor: Account,
+  id: string,
+  decision: "approved" | "declined",
+): Promise<ReleaseRequestView> {
+  if (decision === "approved" && !releasePushReady(config)) {
+    throw new AppError(
+      409,
+      "delivery_disabled",
+      "Whisparr is not configured or delivery is paused, so releases cannot be sent.",
+    );
+  }
+  let send = false;
+  transaction(() => {
+    const stored = getAccount(actor.id);
+    if (!stored || !stored.enabled) {
+      throw new AppError(
+        403,
+        "forbidden",
+        "decisions require an enabled account",
+      );
+    }
+    const staff = stored.role === "admin" || stored.role === "moderator";
+    const selfApproving =
+      decision === "approved" && stored.autoApprove && !staff;
+    const row = rowById(id);
+    if (selfApproving) {
+      if (!row || row.account_id !== stored.id) {
+        throw new AppError(
+          403,
+          "forbidden",
+          "the auto-approve grant only covers your own requests",
+        );
+      }
+    } else if (!staff) {
+      throw new AppError(403, "forbidden", "decisions require elevated role");
+    } else if (!row) {
+      throw new AppError(404, "request_not_found", "request not found");
+    }
+    // Approving an already-approved row re-runs a send that was held back
+    // earlier; the original decider record stays untouched.
+    const retry = decision === "approved" && row.status === "approved";
+    if (row.status !== "pending" && !retry) {
+      throw new AppError(
+        409,
+        "request_not_pending",
+        "only pending requests can be decided",
+      );
+    }
+    if (!retry) {
+      const now = Date.now();
+      database()
+        .prepare(
+          "UPDATE release_requests SET status = ?, decided_by = ?, decided_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .run(decision, stored.id, now, now, id);
+    }
+    send = decision === "approved";
+  });
+  if (send) await grab(config, id);
+  return viewOf(id);
+}
+
+// --- cancel ---
+
+export function cancelReleaseRequest(
+  actor: Account,
+  id: string,
+): ReleaseRequestView {
+  const now = Date.now();
+  // One conditional UPDATE decides both outcomes; the row re-read below
+  // only names the refusal.
+  const changed = database()
+    .prepare(
+      "UPDATE release_requests SET status = 'cancelled', decided_at = ?, updated_at = ? WHERE id = ? AND account_id = ? AND status IN ('pending', 'approved')",
+    )
+    .run(now, now, id, actor.id).changes;
+  if (changed === 0) {
+    const row = rowById(id);
+    if (!row || row.account_id !== actor.id) {
+      throw new AppError(404, "request_not_found", "request not found");
+    }
+    throw new AppError(
+      409,
+      "request_not_cancellable",
+      "only pending requests can be cancelled",
+    );
+  }
+  return viewOf(id);
+}
+
+// --- grab ---
+
+const CLAIM_LOST_DETAIL =
+  "Another request already sent this release, or its outcome is still being settled.";
+
+/** Send one approved release to Whisparr. The claim hands the send to
+ *  exactly one caller; every failure after it is either a proven non-send
+ *  (failed) or a held outcome (unknown). */
+async function grab(config: IntegrationConfig, id: string): Promise<void> {
+  const now = Date.now();
+  try {
+    const claimed = database()
+      .prepare(
+        "UPDATE release_requests SET status = 'grabbing', attempt_at = ?, updated_at = ? WHERE id = ? AND status = 'approved'",
+      )
+      .run(now, now, id).changes;
+    if (claimed !== 1) return;
+  } catch (e) {
+    if (isUniqueConflict(e, ["release_requests"])) {
+      // The one-hold index fired: another account's row owns this release
+      // (grabbing, grabbed, or unknown). This row never sent anything.
+      database()
+        .prepare(
+          "UPDATE release_requests SET status = 'failed', detail = ?, updated_at = ? WHERE id = ? AND status = 'approved'",
+        )
+        .run(CLAIM_LOST_DETAIL, Date.now(), id);
+      return;
+    }
+    throw e;
+  }
+  const row = rowById(id);
+  if (!row) return;
+
+  let release: ProwlarrRelease;
+  try {
+    release = await resolveRelease(config, row.release_key, row.title);
+  } catch (e) {
+    // resolveRelease failure is a proven non-send: nothing reached Whisparr.
+    finish(
+      id,
+      "failed",
+      scrubKey(e instanceof Error ? e.message : errorReason(e), config),
+    );
+    return;
+  }
+  try {
+    const result = await pushReleaseToWhisparr(config, {
+      title: release.title,
+      downloadUrl: release.downloadUrl,
+      magnetUrl: release.magnetUrl,
+      protocol: release.protocol,
+      publishDate: release.publishDate,
+      indexer: release.indexer,
+      size: release.size,
+      seeders: release.seeders,
+      leechers: release.leechers,
+      infoHash: release.infoHash,
+    });
+    switch (result.outcome) {
+      case "grabbed":
+        finish(id, "grabbed", "Sent to Whisparr.");
+        return;
+      case "rejected":
+        finish(id, "rejected", scrubKey(result.reasons.join(" "), config));
+        return;
+      case "failed":
+        finish(id, "failed", scrubKey(result.reason, config));
+        return;
+      case "unknown":
+        finish(
+          id,
+          "unknown",
+          scrubKey(
+            `${result.reason} Whether Whisparr took it is not known; check status.`,
+            config,
+          ),
+        );
+        return;
+    }
+  } catch (e) {
+    // Anything unexpected leaves the send unproven: hold the release until
+    // Whisparr's history says what happened.
+    finish(
+      id,
+      "unknown",
+      scrubKey(
+        `${errorReason(e)} Check status before requesting again.`,
+        config,
+      ),
+    );
+  }
+}
+
+function finish(
+  id: string,
+  status: ReleaseRequestStatus,
+  detail: string,
+): void {
+  // WHERE status = 'grabbing' keeps a cancelled or otherwise moved row from
+  // being overwritten by a late outcome.
+  database()
+    .prepare(
+      "UPDATE release_requests SET status = ?, detail = ?, updated_at = ? WHERE id = ? AND status = 'grabbing'",
+    )
+    .run(status, detail.slice(0, DETAIL_MAX), Date.now(), id);
+}
+
+// --- settle unknown ---
+
+export async function checkUnknownRelease(
+  config: IntegrationConfig,
+  actor: Account,
+  id: string,
+): Promise<ReleaseRequestView> {
+  const stored = getAccount(actor.id);
+  if (!stored || !stored.enabled) {
+    throw new AppError(403, "forbidden", "checks require an enabled account");
+  }
+  const staff = stored.role === "admin" || stored.role === "moderator";
+  const row = rowById(id);
+  if (!row || (row.account_id !== stored.id && !staff)) {
+    throw new AppError(404, "request_not_found", "request not found");
+  }
+  if (row.status !== "unknown") {
+    throw new AppError(
+      409,
+      "request_not_unknown",
+      "only a request with an unknown outcome needs checking",
+    );
+  }
+  // Unknown rows always carry attempt_at from the claim; the fallback only
+  // satisfies the nullable column shape.
+  const attemptAt = row.attempt_at ?? 0;
+  if (Date.now() - attemptAt < SETTLE_AFTER_MS) {
+    throw new AppError(
+      409,
+      "check_too_soon",
+      "Whisparr may still be handling this release. Check again in a couple of minutes.",
+    );
+  }
+  if (!config.whisparr?.url || !config.whisparr.apiKey) {
+    throw new AppError(409, "not_configured", "Whisparr is not configured.");
+  }
+  // 60 s grace: Whisparr's own history clock may sit slightly behind ours.
+  const grabbed = await whisparrGrabbedSince(
+    config,
+    row.title,
+    attemptAt - 60_000,
+  );
+  const status: ReleaseRequestStatus = grabbed ? "grabbed" : "failed";
+  const detail = grabbed
+    ? "Whisparr's history shows this release was grabbed."
+    : "Whisparr's history shows no grab of this release, so it is safe to request again.";
+  database()
+    .prepare(
+      "UPDATE release_requests SET status = ?, detail = ?, updated_at = ? WHERE id = ? AND status = 'unknown'",
+    )
+    .run(status, detail, Date.now(), id);
+  return viewOf(id);
+}
+
+// --- boot recovery ---
+
+/** Boot calls this: a send that died mid-call is never retried, so its row
+ *  becomes unknown and waits for Check status against Whisparr's history.
+ *  Returns the number of rows moved. */
+export function recoverReleaseGrabs(): number {
+  return Number(
+    database()
+      .prepare(
+        "UPDATE release_requests SET status = 'unknown', detail = ?, updated_at = ? WHERE status = 'grabbing'",
+      )
+      .run(
+        "Velvarr stopped before the outcome was recorded. Check status before requesting again.",
+        Date.now(),
+      ).changes,
+  );
+}
+
+// --- listing ---
+
+export function listReleaseRequests(
+  viewer: Account,
+  scope: "mine" | "all" | "pending",
+): ReleaseRequestList {
+  const staff = viewer.role === "admin" || viewer.role === "moderator";
+  if (!staff && scope !== "mine") {
+    throw new AppError(403, "forbidden", "Staff access required.");
+  }
+  const where =
+    scope === "mine"
+      ? "WHERE r.account_id = ?"
+      : scope === "pending"
+        ? "WHERE r.status = 'pending'"
+        : "";
+  const rows = database()
+    .prepare(
+      `SELECT r.*, a.name AS requester_name FROM release_requests AS r JOIN accounts AS a ON a.id = r.account_id ${where} ORDER BY r.created_at DESC LIMIT 200`,
+    )
+    .all(...(scope === "mine" ? [viewer.id] : [])) as (ReleaseRequestRow & {
+    requester_name: string | null;
+  })[];
+  const requests = rows.map((row) => toView(row, scope !== "mine"));
+  // Staff screens carry the queue size; a requester's own list needs none.
+  let pendingApprovals = 0;
+  if (staff) {
+    const counted = database()
+      .prepare(
+        "SELECT COUNT(*) AS n FROM release_requests WHERE status = 'pending'",
+      )
+      .get() as { n: number };
+    pendingApprovals = counted.n;
+  }
+  return { requests, pendingApprovals };
+}

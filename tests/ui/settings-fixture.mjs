@@ -53,6 +53,7 @@ const initial = () => ({
     },
     pathMappings: [{ whisparrPrefix: "/data/media", jellyfinPrefix: "/media" }],
   },
+  prowlarr: null,
   providers: {
     tpdb: { configured: true, source: "stored" },
     stashdb: { configured: true, source: "stored" },
@@ -121,6 +122,60 @@ const release = (pending) => {
   for (const resolve of pending) resolve();
   pending.clear();
 };
+let releaseRows = [],
+  releaseSeq = 0;
+// Two synthetic Prowlarr releases for the Search view; a test swaps the
+// payload through mode.releases. The keys look like real opaque keys
+// (32 hex) so the UI's key handling is exercised, but they are fixture
+// data, not credentials.
+const syntheticReleases = [
+  {
+    key: "1f0e3dad99d24ded9b1f7a1b1dfcd19a",
+    title: "Neon Dreams 2160p",
+    indexer: "Synthetic Indexer",
+    size: 2400000000,
+    seeders: 12,
+    leechers: 3,
+    publishDate: "2026-12-01T10:00:00.000Z",
+    infoUrl: "https://synthetic-indexer.example.test/detail/neon-2160p",
+  },
+  {
+    key: "2729c45f6f3f6f0e9f0c1b0a4d5e6f70",
+    title: "Neon Dreams 1080p",
+    indexer: "Second Synthetic",
+    size: 900000000,
+    seeders: 4,
+    leechers: 1,
+    publishDate: "2026-11-20T10:00:00.000Z",
+    infoUrl: null,
+  },
+];
+const releaseSearch = (query) => ({
+  configured: true,
+  grabEnabled: true,
+  query,
+  releases: syntheticReleases,
+  truncated: false,
+  ...(mode.releases ?? {}),
+});
+// A submitted row's outcome text mirrors src/server/release-requests.ts so
+// the rendered outcome lines read like the real server's rows. grabDetail
+// overrides the rejected/unknown/failed wording for one scenario.
+const releaseOutcomeDetail = (status) =>
+  status === "grabbed"
+    ? "Sent to Whisparr."
+    : status === "rejected"
+      ? (mode.grabDetail ??
+        "Whisparr rejected the release: the title matches no movie in its library.")
+      : status === "unknown"
+        ? (mode.grabDetail ??
+          "The Whisparr push timed out. Whether Whisparr took it is not known; check status.")
+        : status === "failed"
+          ? (mode.grabDetail ?? "Whisparr refused the push.")
+          : null;
+// Own-request reads omit the requester fields, like listReleaseRequests's
+// scope "mine".
+const ownReleaseView = ({ requestedBy, requestedById, ...view }) => view;
 const hold = (pending) => new Promise((resolve) => pending.add(resolve));
 // holdProbe: true holds every probe; a path substring holds only the
 // matching probes, so one card can stay pending while its peers settle.
@@ -149,6 +204,8 @@ const server = http.createServer(async (req, res) => {
         mode = {};
         discordOverrides = {};
         requests = [];
+        releaseRows = [];
+        releaseSeq = 0;
         release(heldConfig);
         release(heldPatch);
         release(heldProbe);
@@ -156,13 +213,28 @@ const server = http.createServer(async (req, res) => {
       }
       if (update.config) config = update.config;
       Object.assign(mode, update);
+      // Synthetic saved Prowlarr connection: set together with the initial
+      // load, since the settings page reads integrations once per mount.
+      if ("prowlarr" in update) config.prowlarr = update.prowlarr;
+      if (Array.isArray(update.releaseRequests)) {
+        releaseRows = update.releaseRequests.map((row) => ({
+          size: null,
+          detail: null,
+          autoApproved: false,
+          decidedAt: null,
+          requestedBy: "Review admin",
+          requestedById: "review-admin",
+          ...row,
+          id: row.id ?? "release-request-" + ++releaseSeq,
+        }));
+      }
       if ("environmentDiscord" in update || !config.discord) updateDiscord();
       if (!mode.holdConfig) release(heldConfig);
       if (!mode.holdPatch) release(heldPatch);
       if (!mode.holdProbe) release(heldProbe);
       if (!mode.holdBrowseMore) release(heldBrowse);
     }
-    return json(res, 200, { mode, config, requests });
+    return json(res, 200, { mode, config, requests, releaseRows });
   }
   if (path === "/__settings_test/ready") {
     try {
@@ -279,6 +351,81 @@ const server = http.createServer(async (req, res) => {
       const items = start === 0 ? library.page0 : library.pageN;
       return json(res, 200, { items, total: library.total, start, limit });
     }
+    if (path === "/api/releases") {
+      const query =
+        new URL(req.url, "http://127.0.0.1").searchParams.get("q") ?? "";
+      return json(res, 200, releaseSearch(query));
+    }
+    if (path === "/api/releases/requests" && req.method === "POST") {
+      const key = String(request.body?.releaseKey ?? "");
+      const status = mode.grabOutcomes?.[key] ?? "pending";
+      const known = syntheticReleases.find((r) => r.key === key);
+      const row = {
+        id: "release-request-" + ++releaseSeq,
+        releaseKey: key,
+        status,
+        title: known?.title ?? "Submitted release",
+        indexer: known?.indexer ?? "Synthetic Indexer",
+        size: known?.size ?? null,
+        detail: releaseOutcomeDetail(status),
+        autoApproved: false,
+        createdAt: Date.now(),
+        decidedAt: status === "pending" ? null : Date.now(),
+        requestedBy: "Review admin",
+        requestedById: "review-admin",
+      };
+      releaseRows.push(row);
+      return json(res, 201, { request: ownReleaseView(row) });
+    }
+    if (path === "/api/releases/requests") {
+      const scope =
+        new URL(req.url, "http://127.0.0.1").searchParams.get("scope") ??
+        "mine";
+      // Scope "mine" returns only the viewer's rows and omits the requester
+      // fields, matching listReleaseRequests; staff scopes widen the view,
+      // "pending" narrowed to rows awaiting a decision.
+      const rows =
+        scope === "mine"
+          ? releaseRows.filter((r) => r.requestedById === "review-admin")
+          : scope === "pending"
+            ? releaseRows.filter((r) => r.status === "pending")
+            : releaseRows;
+      return json(res, 200, {
+        requests: rows.map((r) => (scope === "mine" ? ownReleaseView(r) : r)),
+        pendingApprovals: releaseRows.filter((r) => r.status === "pending")
+          .length,
+      });
+    }
+    const releaseRequestMatch = path.match(
+      /^\/api\/releases\/requests\/([^/]+)(\/check)?$/,
+    );
+    if (releaseRequestMatch) {
+      const row = releaseRows.find(
+        (r) => r.id === decodeURIComponent(releaseRequestMatch[1]),
+      );
+      if (!row) return error(res, 404, "No such release request.");
+      if (releaseRequestMatch[2] !== undefined) {
+        // Settle an unknown outcome the way checkUnknownRelease does.
+        const outcome = mode.checkOutcome ?? "grabbed";
+        row.status = outcome;
+        row.detail =
+          outcome === "grabbed"
+            ? "Whisparr's history shows this release was grabbed."
+            : "Whisparr's history shows no grab of this release, so it is safe to request again.";
+        row.decidedAt = Date.now();
+        return json(res, 200, { request: row });
+      }
+      const decision = request.body?.decision;
+      if (
+        decision !== "approved" &&
+        decision !== "declined" &&
+        decision !== "cancelled"
+      )
+        return error(res, 400, "Unsupported release request decision.");
+      row.status = decision;
+      row.decidedAt = Date.now();
+      return json(res, 200, { request: row });
+    }
     if (path === "/api/admin/integrations") {
       if (req.method === "GET" && mode.holdConfig) await hold(heldConfig);
       if (requestGeneration !== generation)
@@ -323,6 +470,18 @@ const server = http.createServer(async (req, res) => {
           if ("pathMappings" in b)
             config.whisparr.pathMappings = b.pathMappings;
         }
+        // Prowlarr-only save branch: a blank URL removes the connection and
+        // a blank key keeps the stored one on the same origin, so a
+        // Prowlarr PATCH never disturbs Whisparr, providers, or Discord.
+        if ("prowlarrUrl" in b)
+          config.prowlarr = b.prowlarrUrl
+            ? {
+                url: b.prowlarrUrl,
+                apiKeyConfigured:
+                  Boolean(b.prowlarrApiKey) ||
+                  config.prowlarr?.apiKeyConfigured === true,
+              }
+            : null;
         for (const [key, id] of [
           ["tpdbApiToken", "tpdb"],
           ["stashdbApiKey", "stashdb"],
@@ -475,6 +634,43 @@ const server = http.createServer(async (req, res) => {
               ],
             },
       );
+    }
+    if (path === "/api/admin/prowlarr" || path === "/api/admin/prowlarr/test") {
+      const draftTest = path.endsWith("/test");
+      if (probeHeld(path)) await hold(heldProbe);
+      if (requestGeneration !== generation)
+        return error(res, 409, "Obsolete test request.");
+      if (mode.prowlarr403) return error(res, 403, "Administrators only.");
+      if (draftTest && mode.prowlarrDraftHttpFail)
+        return error(res, 503, "The draft test is unavailable.");
+      if (!draftTest && mode.prowlarrHttpFail)
+        return error(
+          res,
+          503,
+          "The synthetic Prowlarr status endpoint is unavailable.",
+        );
+      // No saved connection, or a draft with no URL, answers as
+      // unconfigured like the real routes do.
+      if (!draftTest && !config.prowlarr)
+        return json(res, 200, { configured: false });
+      if (draftTest && !request.body?.url?.trim())
+        return json(res, 200, { configured: false });
+      if (draftTest ? mode.prowlarrDraftFail : mode.prowlarrFail)
+        return json(res, 200, {
+          configured: true,
+          error: {
+            code: draftTest ? "upstream_auth" : "unreachable",
+            message: draftTest
+              ? "The synthetic Prowlarr credential was rejected."
+              : "The synthetic Prowlarr server could not be reached.",
+          },
+        });
+      return json(res, 200, {
+        configured: true,
+        appName: "Prowlarr",
+        version: draftTest ? "draft-version" : "3.0.1",
+        indexerCount: 4,
+      });
     }
     if (path.startsWith("/api/admin/providers/")) {
       const provider = path.split("/")[4];

@@ -24,6 +24,11 @@ export async function register(): Promise<void> {
     ]);
     initializeStorage();
     recoverAbandonedWork();
+    // A release send that died mid-call is unknown at boot, never silently
+    // retried.
+    const { recoverReleaseGrabs } =
+      await import("./server/release-requests.ts");
+    recoverReleaseGrabs();
     startAcquisitionLoop();
     // Discovery warm loop: same pattern as the acquisition loop; no shutdown
     // wiring — a killed mid-pass leaves at most a missing refresh, and the

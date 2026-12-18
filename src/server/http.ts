@@ -1,5 +1,5 @@
-// Shared upstream HTTP layer for the Jellyfin, Whisparr, TPDB, and StashDB
-// integrations.
+// Shared upstream HTTP layer for the Jellyfin, Whisparr, Prowlarr, TPDB, and
+// StashDB integrations.
 
 import { isIP } from "node:net";
 
@@ -250,12 +250,14 @@ export function sourceError(
   return { provider, ...shelfError(err) };
 }
 
-export type Service = "jellyfin" | "whisparr" | "tpdb" | "stashdb";
+export type Service = "jellyfin" | "whisparr" | "prowlarr" | "tpdb" | "stashdb";
 
 function serviceName(service: Service): string {
   switch (service) {
     case "whisparr":
       return "Whisparr";
+    case "prowlarr":
+      return "Prowlarr";
     case "tpdb":
       return "TPDB";
     case "stashdb":
@@ -435,7 +437,8 @@ async function send(
   const target = upstreamTarget(baseUrl, path);
   const cleanToken = validateToken(token);
   const headers: Record<string, string> = { Accept: accept };
-  if (service === "whisparr") headers["X-Api-Key"] = cleanToken;
+  if (service === "whisparr" || service === "prowlarr")
+    headers["X-Api-Key"] = cleanToken;
   else if (service === "tpdb" || service === "stashdb") {
     // Metadata providers: Bearer for TPDB, ApiKey for StashDB. An empty
     // token means no credential header at all, which is how allowlisted

@@ -364,3 +364,165 @@ test("one incomplete mapping fails persistence even beside complete ones", () =>
     /both a Whisparr prefix and a Jellyfin prefix/,
   );
 });
+
+test("Prowlarr drafts read the saved url and change only for a typed key or a moved url", () => {
+  const info = {
+    ...settings(),
+    prowlarr: { url: "https://prowlarr.example.test", apiKeyConfigured: true },
+  };
+  const draft = connectionDraft("prowlarr", info);
+  assert.equal(draft.url, "https://prowlarr.example.test");
+  assert.equal(draft.apiKey, "", "the saved key never rides on a draft");
+  assert.equal(connectionDraftChanged("prowlarr", draft, info), false);
+  assert.equal(
+    connectionDraftChanged(
+      "prowlarr",
+      { ...draft, apiKey: " replacement " },
+      info,
+    ),
+    true,
+    "a typed key is a change even beside an unchanged url",
+  );
+  assert.equal(
+    connectionDraftChanged(
+      "prowlarr",
+      { ...draft, url: "https://moved.example.test" },
+      info,
+    ),
+    true,
+    "a moved url is a change even with a blank key field",
+  );
+  assert.equal(
+    connectionDraftChanged(
+      "prowlarr",
+      { ...draft, url: ` ${draft.url} `, apiKey: " " },
+      info,
+    ),
+    false,
+    "padded values still compare equal to the saved draft",
+  );
+});
+
+test("Prowlarr field errors and patches follow the saved connection's key state", () => {
+  const stored = {
+    ...settings(),
+    prowlarr: { url: "https://prowlarr.example.test", apiKeyConfigured: true },
+  };
+  const fresh = { ...settings(), prowlarr: null };
+  // A blank url on a stored connection names Remove connection; a new
+  // connection asks for url and key, and no key error rides beside it.
+  assert.deepEqual(
+    connectionFieldErrors(
+      "prowlarr",
+      { ...connectionDraft("prowlarr", stored), url: "" },
+      stored,
+    ),
+    { url: "Enter a Prowlarr URL, or use Remove connection to remove it." },
+  );
+  assert.deepEqual(
+    connectionFieldErrors(
+      "prowlarr",
+      connectionDraft("prowlarr", fresh),
+      fresh,
+    ),
+    {
+      url: "Enter a Prowlarr URL and API key, then save to check the connection.",
+    },
+  );
+  // A whitespace-only url still reports the url error.
+  assert.deepEqual(
+    connectionFieldErrors(
+      "prowlarr",
+      { ...connectionDraft("prowlarr", stored), url: "   " },
+      stored,
+    ),
+    { url: "Enter a Prowlarr URL, or use Remove connection to remove it." },
+  );
+  // A stored connection whose key is missing demands the key once a url
+  // exists, while a blank url stops at the url error.
+  const keyless = {
+    ...settings(),
+    prowlarr: { url: "https://prowlarr.example.test", apiKeyConfigured: false },
+  };
+  assert.deepEqual(
+    connectionFieldErrors(
+      "prowlarr",
+      connectionDraft("prowlarr", keyless),
+      keyless,
+    ),
+    { apiKey: "A Prowlarr API key is required for a new connection." },
+  );
+  assert.deepEqual(
+    connectionFieldErrors(
+      "prowlarr",
+      { ...connectionDraft("prowlarr", keyless), url: " " },
+      keyless,
+    ),
+    { url: "Enter a Prowlarr URL, or use Remove connection to remove it." },
+  );
+  // A configured stored connection with a blank draft key has no errors.
+  assert.deepEqual(
+    connectionFieldErrors(
+      "prowlarr",
+      connectionDraft("prowlarr", stored),
+      stored,
+    ),
+    {},
+  );
+
+  // A save sends only the Prowlarr fields; a blank key field keeps the
+  // stored key, so no key field crosses the wire at all.
+  assert.deepEqual(
+    connectionPatch(
+      "prowlarr",
+      {
+        ...connectionDraft("prowlarr", fresh),
+        url: " https://prowlarr.example.test ",
+        apiKey: " new-key ",
+      },
+      fresh,
+    ),
+    { prowlarrUrl: "https://prowlarr.example.test", prowlarrApiKey: "new-key" },
+  );
+  assert.deepEqual(
+    connectionPatch(
+      "prowlarr",
+      { ...connectionDraft("prowlarr", stored), apiKey: " new-key " },
+      stored,
+    ),
+    {
+      prowlarrUrl: "https://prowlarr.example.test",
+      prowlarrApiKey: "new-key",
+    },
+  );
+  assert.deepEqual(
+    connectionPatch(
+      "prowlarr",
+      {
+        ...connectionDraft("prowlarr", stored),
+        url: " https://moved.example.test ",
+      },
+      stored,
+    ),
+    { prowlarrUrl: "https://moved.example.test" },
+  );
+  // Save refuses with the first field error message.
+  assert.throws(
+    () =>
+      connectionPatch(
+        "prowlarr",
+        { ...connectionDraft("prowlarr", stored), url: " " },
+        stored,
+      ),
+    { message: "Enter a Prowlarr URL, or use Remove connection to remove it." },
+  );
+  assert.throws(
+    () =>
+      connectionPatch(
+        "prowlarr",
+        connectionDraft("prowlarr", keyless),
+        keyless,
+      ),
+    { message: "A Prowlarr API key is required for a new connection." },
+  );
+});

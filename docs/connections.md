@@ -1,6 +1,6 @@
 # Connection settings
 
-Administrators manage Jellyfin and Whisparr in **Settings → Connections**.
+Administrators manage Jellyfin, Whisparr, and Prowlarr in **Settings → Connections**.
 Each service uses the same compact cards and status indicators as **Metadata
 providers** and **AI**. See the [metadata providers guide](metadata-providers.md)
 for those credentials and the [AI guide](ai.md) for the AI cards.
@@ -12,7 +12,7 @@ cards wait.
 
 ## Edit a connection
 
-1. Choose **Edit** on Jellyfin or Whisparr.
+1. Choose **Edit** on Jellyfin, Whisparr, or Prowlarr.
 2. Update that service's fields. Leave a configured API key blank to keep it.
 3. Choose **Save**, or **Cancel** to discard the draft.
 
@@ -67,3 +67,32 @@ ignored when saving.
 **Remove connection** asks for confirmation before removing the saved Whisparr
 URL, credential, delivery settings, and path mappings. Choose **Keep connection**
 to return to the editor without changing anything.
+
+## Prowlarr
+
+Prowlarr is optional. With it, Search shows a Releases section of indexer
+results. Without it, the section does not appear.
+
+Prowlarr's editor contains its URL and API key. The API key is in Prowlarr
+under **Settings → General → API Key**.
+
+- **Prowlarr URL** follows the rules of the other connections: https, or http
+  for a loopback address and, with `VELVARR_ALLOW_HTTP=1`, a private address.
+- **Prowlarr API key** authenticates Velvarr's connection. Velvarr stores the
+  key encrypted, never shows it again, and never sends it to a browser.
+  Leave the field blank to keep the saved key. Moving to another server
+  origin requires the key again.
+
+**Check connection** reads Prowlarr's status and indexer list with the typed
+values, without saving them.
+
+Use an address that Whisparr can reach as well, for example
+`http://prowlarr:9696` on a shared Docker network. A release's download link
+comes from Prowlarr and contains the Prowlarr API key. Velvarr sends that
+link to Whisparr and never passes it to a browser.
+
+Velvarr sends releases to Whisparr only while Whisparr is configured and
+delivery (**Send approved requests to Whisparr**) is on.
+
+**Remove connection** asks for confirmation before removing the saved Prowlarr
+URL and credential. Release requests already made stay.

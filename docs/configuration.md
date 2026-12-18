@@ -41,6 +41,14 @@ Each failed sign-in writes one log line: `[auth] failed sign-in attempt: account
 
 After 5 wrong passwords for one name in 5 minutes, Velvarr refuses new sign-ins for that name until the 5 minutes end. A browser that signed in correctly before has a known-device cookie (`velvarr_device`, valid for 30 days, sent only to `/api/login`). That browser has its own limit of 5 wrong passwords, so wrong passwords from other clients do not block it. Open sessions continue to work.
 
+## Prowlarr
+
+Prowlarr has no environment variables. Administrators set its URL and API key
+in Settings → Connections → Prowlarr. See
+[Connections](connections.md#prowlarr). The key is stored encrypted like the
+other connection keys. Velvarr sends releases to Whisparr only while Whisparr
+is configured with delivery on.
+
 ## Discord notifications
 
 Open Settings → Connections → Discord as an administrator. Save changes without a restart.

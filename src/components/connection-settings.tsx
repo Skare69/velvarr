@@ -51,6 +51,7 @@ export function ConnectionsSettings({
 }: SettingsOperations & { onForbidden: () => void }) {
   const [jellyfinEditing, setJellyfinEditing] = useState(false);
   const [whisparrEditing, setWhisparrEditing] = useState(false);
+  const [prowlarrEditing, setProwlarrEditing] = useState(false);
   const { info, loadError, load, save, unavailable } =
     useSettingsConfiguration<ConnectionsInfo>({ runOperation, onForbidden });
 
@@ -63,13 +64,22 @@ export function ConnectionsSettings({
           onRetry={load}
         />
       )}
-      {(["jellyfin", "whisparr"] as const).map((service) => (
+      {(["jellyfin", "whisparr", "prowlarr"] as const).map((service) => (
         <ConnectionCard
           key={service}
           service={service}
-          primaryAction={service === "jellyfin" || !jellyfinEditing}
+          primaryAction={
+            service === "jellyfin" ||
+            (service === "whisparr"
+              ? !jellyfinEditing
+              : !jellyfinEditing && !whisparrEditing)
+          }
           onEditingChange={
-            service === "jellyfin" ? setJellyfinEditing : setWhisparrEditing
+            service === "jellyfin"
+              ? setJellyfinEditing
+              : service === "whisparr"
+                ? setWhisparrEditing
+                : setProwlarrEditing
           }
           info={info}
           configurationUnavailable={unavailable}
@@ -83,7 +93,7 @@ export function ConnectionsSettings({
         saving={saving}
         runOperation={runOperation}
         onForbidden={onForbidden}
-        primaryAction={!jellyfinEditing && !whisparrEditing}
+        primaryAction={!jellyfinEditing && !whisparrEditing && !prowlarrEditing}
       />
     </>
   );
@@ -108,7 +118,12 @@ function ConnectionCard({
   onSave: SaveConnection;
   onForbidden: () => void;
 }) {
-  const name = service === "jellyfin" ? "Jellyfin" : "Whisparr";
+  const name =
+    service === "jellyfin"
+      ? "Jellyfin"
+      : service === "prowlarr"
+        ? "Prowlarr"
+        : "Whisparr";
   const [editor, dispatch] = useReducer(
     reduceConnectionCard,
     service,
@@ -284,7 +299,9 @@ function ConnectionCard({
         description={
           service === "jellyfin"
             ? "Your media server, accounts, and playback connection."
-            : "Your download connection, delivery settings, and library path mappings."
+            : service === "prowlarr"
+              ? "Searches your indexers for releases. Optional; without it the Releases section stays hidden."
+              : "Your download connection, delivery settings, and library path mappings."
         }
         status={
           <>
@@ -439,6 +456,8 @@ function ConnectionCard({
                 another server origin requires its API key again.
                 {service === "jellyfin" &&
                   " The external URL is the address your browser uses for playback; the Jellyfin server identity stays the same."}
+                {service === "prowlarr" &&
+                  " Use an address Whisparr can reach as well: the release link Prowlarr hands over is sent on to Whisparr."}
               </p>
               <div className="settings-check">
                 {checkMode !== null && (
@@ -490,6 +509,7 @@ function ConnectionCard({
                 errors={fieldErrors}
               />
             )}
+            {service === "prowlarr" && <ProwlarrFields />}
             <div className="settings-service-buttons settings-card-actions">
               <button
                 type="submit"
@@ -510,33 +530,42 @@ function ConnectionCard({
           {saveFeedback}
         </form>
       )}
-      {editing && service === "whisparr" && info?.whisparr && (
-        <>
-          <div className="settings-destructive-row">
-            <button
-              type="button"
-              className="btn btn-danger"
+      {editing &&
+        (service === "whisparr"
+          ? info?.whisparr
+          : service === "prowlarr"
+            ? info?.prowlarr
+            : null) && (
+          <>
+            <div className="settings-destructive-row">
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={busy}
+                onClick={() => removeRef.current?.showModal()}
+              >
+                <Icon name="trash" />
+                Remove connection
+              </button>
+            </div>
+            <SettingsConfirmationDialog
+              dialogRef={removeRef}
+              title={
+                service === "prowlarr"
+                  ? "Remove the Prowlarr connection?"
+                  : "Remove the Whisparr connection?"
+              }
+              cancelLabel="Keep connection"
+              confirmLabel="Remove connection"
               disabled={busy}
-              onClick={() => removeRef.current?.showModal()}
+              onConfirm={() => void apply(true)}
             >
-              <Icon name="trash" />
-              Remove connection
-            </button>
-          </div>
-          <SettingsConfirmationDialog
-            dialogRef={removeRef}
-            title="Remove the Whisparr connection?"
-            cancelLabel="Keep connection"
-            confirmLabel="Remove connection"
-            disabled={busy}
-            onConfirm={() => void apply(true)}
-          >
-            This removes the saved URL, credential, delivery settings, and path
-            mappings. Approved requests remain in Velvarr until delivery is
-            configured again.
-          </SettingsConfirmationDialog>
-        </>
-      )}
+              {service === "prowlarr"
+                ? "This removes the saved URL and credential. Release requests already made stay in Velvarr, and the Releases section hides until Prowlarr is set up again."
+                : "This removes the saved URL, credential, delivery settings, and path mappings. Approved requests remain in Velvarr until delivery is configured again."}
+            </SettingsConfirmationDialog>
+          </>
+        )}
       {!editing && saveFeedback}
     </section>
   );
@@ -758,6 +787,12 @@ function WhisparrFields({
       </fieldset>
     </>
   );
+}
+
+/** Prowlarr uses the URL and API key fields in the editor grid above and adds
+ * no delivery or path-mapping controls of its own. */
+function ProwlarrFields() {
+  return null;
 }
 
 function fieldErrorAttributes(

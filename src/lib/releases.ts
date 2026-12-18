@@ -1,0 +1,86 @@
+// Wire vocabulary for Prowlarr release search and the release-request
+// lifecycle (VELV-378). A release is one Prowlarr search result. The browser
+// sees only the opaque `key`: the download URL and the guid stay on the
+// server, because Prowlarr's download links carry its API key.
+
+/** The full release-request lifecycle, in lifecycle order. Storage's status
+ * CHECK, the hold indexes, and every listing read agree on these nine. */
+export const RELEASE_STATUSES = [
+  "pending",
+  "approved",
+  "grabbing",
+  "grabbed",
+  "rejected",
+  "failed",
+  "unknown",
+  "declined",
+  "cancelled",
+] as const;
+
+export type ReleaseRequestStatus = (typeof RELEASE_STATUSES)[number];
+
+/** Statuses that are a live intent: one active request per account per
+ * release (storage's `release_requests_active_intent` index holds exactly
+ * these). A settled status (rejected, failed, declined, cancelled) frees
+ * both the account and — for failed/rejected — the release. */
+export const RELEASE_ACTIVE_STATUSES = [
+  "pending",
+  "approved",
+  "grabbing",
+  "grabbed",
+  "unknown",
+] as const;
+
+/** Search query bounds: trimmed length must land inside them. */
+export const RELEASE_QUERY_MIN = 2;
+export const RELEASE_QUERY_MAX = 200;
+
+/** One release row on the wire. `size`, `seeders`, `leechers`,
+ * `publishDate`, and `infoUrl` are null when the source gave nothing usable
+ * — never a faked 0 or a guessed date. */
+export type ReleaseView = {
+  key: string;
+  title: string;
+  indexer: string;
+  size: number | null;
+  seeders: number | null;
+  leechers: number | null;
+  publishDate: string | null;
+  infoUrl: string | null;
+};
+
+/** GET /api/releases answer. `configured: false` carries empty releases and
+ * `truncated: false` — the UI hides the whole section on it. */
+export type ReleaseSearchResponse = {
+  configured: boolean;
+  grabEnabled: boolean;
+  query: string;
+  releases: ReleaseView[];
+  truncated: boolean;
+};
+
+/** One release request on the wire. `title`/`indexer`/`size` are snapshots
+ * taken at submit time; `detail` is the key-scrubbed outcome reason, null
+ * while there is nothing to say. Staff listings additionally carry
+ * `requestedBy`/`requestedById`; they stay absent on own-request reads. */
+export type ReleaseRequestView = {
+  id: string;
+  releaseKey: string;
+  status: ReleaseRequestStatus;
+  title: string;
+  indexer: string;
+  size: number | null;
+  detail: string | null;
+  autoApproved: boolean;
+  createdAt: number;
+  decidedAt: number | null;
+  requestedBy?: string;
+  requestedById?: string;
+};
+
+/** GET /api/releases/requests answer: the scope's rows and the pending
+ * count the viewer may decide (the sidebar badge). */
+export type ReleaseRequestList = {
+  requests: ReleaseRequestView[];
+  pendingApprovals: number;
+};
