@@ -10,6 +10,11 @@ const DEFAULT_TTL_MS = 15 * 60_000;
 // Covers FlareSolverr's maxTimeout of 60000 plus envelope overhead.
 const DEFAULT_SOLVE_TIMEOUT_MS = 75_000;
 
+// Every body the hook reads itself is bounded at the same 2 MiB as http.ts
+// JSON_LIMIT; this module cannot import ./http.ts (http.ts imports it), so
+// the constant is mirrored here.
+const BODY_LIMIT = 2 * 1024 * 1024;
+
 const JSON_CONTENT_TYPE = /application\/(?:[\w.+-]+\+)?json/i;
 
 export type Clearance = {
@@ -96,6 +101,44 @@ async function discard(res: Response): Promise<void> {
     await res.body?.cancel();
   } catch {
     // ignore
+  }
+}
+
+// Bounded body read, the pattern of http.ts readBounded (VELV-384): past
+// limit bytes the stream is cancelled and the prefix read so far stands in
+// for the body. The prefix is enough because a challenge page is small and
+// http.ts throws on the 403/503 status before any body is used.
+async function readCappedText(
+  res: Response,
+  limit: number,
+): Promise<{ text: string; capped: boolean }> {
+  const reader = res.body?.getReader();
+  if (!reader) return { text: "", capped: false };
+  const decoder = new TextDecoder();
+  let text = "";
+  let total = 0;
+  let capped = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        capped = true;
+        break;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    if (!capped) text += decoder.decode();
+    return { text, capped };
+  } finally {
+    // Releases the socket on the capped and error paths; a fully read body
+    // is already closed and the cancel is a no-op there (VELV-217).
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -189,7 +232,9 @@ async function doSolve(
   // real reason; the HTTP status is only the fallback message.
   let env: Record<string, unknown> | null = null;
   try {
-    const parsed: unknown = JSON.parse(await res.text());
+    const { text, capped } = await readCappedText(res, BODY_LIMIT);
+    if (capped) return fail("flaresolverr returned an oversized envelope");
+    const parsed: unknown = JSON.parse(text);
     // Stryker disable next-line ConditionalExpression,LogicalOperator -- a non-object envelope carries no status or solution, so every branch fails with the same "HTTP <status>" message
     if (typeof parsed === "object" && parsed !== null) {
       env = parsed as Record<string, unknown>;
@@ -335,9 +380,12 @@ export async function tpdbChallengeFetch(
     if (tried) logCachedServe(tried, origin);
     return first;
   }
-  // Challenge pages are small HTML documents from Cloudflare/TPDB; a 403/503
-  // body never reaches parseJson, so it is read without a size cap.
-  const text = await first.text();
+  // Challenge pages are small HTML documents from Cloudflare/TPDB, and a
+  // 403/503 body never reaches parseJson (http.ts throws on the status
+  // first), so only the prefix that tells challenge from not-challenge is
+  // needed. The read is still bounded at the shared 2 MiB (VELV-384): past
+  // the cap the stream is cancelled and the prefix stands in for the body.
+  const { text } = await readCappedText(first, BODY_LIMIT);
   if (
     !isChallengeResponse(
       first.status,
@@ -394,7 +442,7 @@ export async function tpdbChallengeFetch(
     console.log(`[tpdb] served ${origin} via flaresolverr replay`);
     return second;
   }
-  const secondText = await second.text();
+  const { text: secondText } = await readCappedText(second, BODY_LIMIT);
   if (
     !isChallengeResponse(
       second.status,
