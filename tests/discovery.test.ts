@@ -28,6 +28,7 @@ import {
   releasesCacheKey,
   trendingCacheKey,
 } from "../src/server/discovery.ts";
+import type * as DiscoveryModule from "../src/server/discovery.ts";
 import { normalizeFacetName, type FacetItem } from "../src/lib/contracts.ts";
 import { AppError } from "../src/server/http.ts";
 import { resetMetaCache } from "../src/server/providers.ts";
@@ -311,6 +312,78 @@ test("concurrent misses share one build; a failed build rejects with the provide
         assert.match(reason.message, /^tpdb: .+; stashdb: .+$/);
         // The failed build propagates out of readThrough: an outage is
         // never written to discover_cache and never served stale.
+      },
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+// VELV-387: the join must be process-wide, not per module copy. Next bundles
+// discovery.ts separately into the API routes and the instrumentation warm
+// loop, so a plain module map gives each bundle copy its own join and a cold
+// start builds one discover_cache key twice (the same bundling VELV-355
+// solved for the TPDB challenge state). Importing the module twice through
+// different specifiers reproduces exactly that: two module records, one
+// process, one shared registry.
+test("two module copies of discovery join one key into one build", async () => {
+  const realFetch = globalThis.fetch;
+  // Graphql answers empty and stays out of the count; the gate holds the
+  // first listing open so both copies are inside readThrough together
+  // before either can finish. Once the gate opens, requestJson's 10-minute
+  // provider meta cache serves the second copy's duplicate build from the
+  // first copy's response bytes — one wire call in either state — so the
+  // wire count pins provider quota while value identity proves the join:
+  // each independent build constructs a fresh result object, and only a
+  // shared join serves both copies one object.
+  let builds = 0;
+  const gate = Promise.withResolvers<void>();
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/graphql")) return jsonReply(EMPTY_STASH_PAGE);
+    builds += 1;
+    await gate.promise;
+    return jsonReply({ data: [], links: {}, meta: {} });
+  }) as typeof fetch;
+  try {
+    await withEnv(
+      {
+        TPDB_API_TOKEN: TPDB_TOKEN,
+        STASHDB_API_KEY: STASH_TOKEN,
+        TPDB_BASE_URL: DISCARD,
+        STASHDB_BASE_URL: DISCARD,
+      },
+      async () => {
+        const copyA = import("../src/server/discovery.ts");
+        const secondCopySpecifier =
+          "../src/server/discovery.ts?velv-387-second-copy";
+        const copyB = import(secondCopySpecifier) as Promise<
+          typeof DiscoveryModule
+        >;
+        // A fresh day key: the join test above caches the empty releases
+        // build for 2026-10-15, and a cache hit would never build at all.
+        // resetMetaCache keeps requestJson's 10-minute provider meta cache
+        // from absorbing the second copy's duplicate listing without a wire
+        // call — the count must see both builds, not one build's request.
+        const today = "2026-11-20";
+        resetMetaCache();
+        const pa = (await copyA).cachedReleases([], today);
+        const pb = (await copyB).cachedReleases([], today);
+        gate.resolve();
+        const [a, b] = await Promise.all([pa, pb]);
+        assert.equal(a.status, "fulfilled");
+        assert.equal(b.status, "fulfilled");
+        assert.equal(
+          builds,
+          1,
+          "two copies cost one listing wire call: a duplicate build must not reach the provider twice",
+        );
+        assert.ok(
+          a.status === "fulfilled" &&
+            b.status === "fulfilled" &&
+            Object.is(a.value, b.value),
+          "both copies serve the one build's value object",
+        );
       },
     );
   } finally {

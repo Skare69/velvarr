@@ -50,8 +50,75 @@ export const DISCOVER_CACHE_TTL_MS = 5 * 60_000;
 // Stryker disable next-line ArithmeticOperator -- consumed only by the warm loop below.
 const PRUNE_MAX_AGE_MS = 60 * 60_000;
 
-// In-process join: concurrent misses for one key share a single build.
-const inFlight = new Map<string, Promise<unknown>>();
+// Cross-bundle join: Next bundles this module separately into the API routes
+// and the instrumentation warm loop, so plain module state gives every bundle
+// copy its own join map and a cold start builds one discover_cache key twice
+// (VELV-387; the same bundling VELV-355 solved for the TPDB challenge state).
+// The registry lives on globalThis and shares settled plain-data outcomes
+// only: a rejected promise would carry the building bundle's AppError
+// instance, and that class is a separate object per bundle, so an instanceof
+// check in a joining bundle would fail on it.
+type JoinFailure =
+  | {
+      appError: true;
+      status: number;
+      code: string;
+      message: string;
+      upstreamStatus?: number;
+      details?: Record<string, unknown>;
+    }
+  | { appError: false; message: string };
+type JoinOutcome =
+  { ok: true; value: unknown } | { ok: false; failure: JoinFailure };
+type DiscoveryJoinState = { inFlight: Map<string, Promise<JoinOutcome>> };
+const joinRegistry = globalThis as typeof globalThis & {
+  __velvarrDiscoveryJoinState?: DiscoveryJoinState;
+};
+const sharedJoin = (joinRegistry.__velvarrDiscoveryJoinState ??= {
+  inFlight: new Map<string, Promise<JoinOutcome>>(),
+});
+
+// Plain data only crosses the registry (see the join comment above): an
+// AppError is rebuilt from its fields in the joining bundle, other
+// throwables from the message alone.
+function joinFailureRecord(error: unknown): JoinFailure {
+  if (error instanceof AppError) {
+    return {
+      appError: true,
+      status: error.status,
+      code: error.code,
+      message: error.message,
+      ...(error.upstreamStatus !== undefined
+        ? { upstreamStatus: error.upstreamStatus }
+        : {}),
+      ...(error.details !== undefined ? { details: error.details } : {}),
+    };
+  }
+  return {
+    appError: false,
+    message: error instanceof Error ? error.message : String(error),
+  };
+}
+
+function joinError(failure: JoinFailure): unknown {
+  if (!failure.appError) return new Error(failure.message);
+  const restored = new AppError(
+    failure.status,
+    failure.code,
+    failure.message,
+    failure.upstreamStatus,
+  );
+  if (failure.details !== undefined) restored.details = failure.details;
+  return restored;
+}
+
+async function joinOutcome(build: Promise<unknown>): Promise<JoinOutcome> {
+  try {
+    return { ok: true, value: await build };
+  } catch (error) {
+    return { ok: false, failure: joinFailureRecord(error) };
+  }
+}
 
 function fingerprint(hiddenTags: CatalogTagSelection[]): string {
   // Covers hiddenTags plus provider configured-ness. Configured-ness comes
@@ -131,33 +198,49 @@ async function readThrough<T>(
   build: () => Promise<T>,
   cacheable: (value: T) => boolean = () => true,
 ): Promise<T> {
-  const existing = inFlight.get(key);
-  if (existing !== undefined) return existing as Promise<T>;
-  const pass = (async () => {
-    const hit = getDiscoverCache(key);
-    if (
-      hit !== undefined &&
-      // Stryker disable next-line EqualityOperator -- exact-TTL equality needs a same-millisecond Date.now() tie.
-      Date.now() - hit.fetchedAt < DISCOVER_CACHE_TTL_MS
-    ) {
-      return JSON.parse(hit.payload) as T;
-    }
-    // A failed build propagates: never written, never served stale. A
-    // build carrying a source outage returns but is not written: the
-    // next miss rebuilds, so recovery lands on the next request instead
-    // of after a full TTL.
-    const value = await build();
-    if (cacheable(value)) {
-      putDiscoverCache(key, JSON.stringify(value), Date.now());
-    }
-    return value;
-  })();
-  inFlight.set(key, pass);
-  try {
-    return await pass;
-  } finally {
-    inFlight.delete(key);
-  }
+  const settled =
+    sharedJoin.inFlight.get(key) ?? startSharedJoin(key, build, cacheable);
+  const outcome = await settled;
+  if (!outcome.ok) throw joinError(outcome.failure);
+  return outcome.value as T;
+}
+
+// Starts the build for one key and registers its settled outcome on the
+// shared registry. Map get to map set is synchronous inside readThrough, so
+// no interleaving caller can miss the entry. Eviction rides the shared
+// promise's finally, attached once: a joined caller must never evict a
+// newer build's entry.
+function startSharedJoin<T>(
+  key: string,
+  build: () => Promise<T>,
+  cacheable: (value: T) => boolean,
+): Promise<JoinOutcome> {
+  const outcome = joinOutcome(
+    (async () => {
+      const hit = getDiscoverCache(key);
+      if (
+        hit !== undefined &&
+        // Stryker disable next-line EqualityOperator -- exact-TTL equality needs a same-millisecond Date.now() tie.
+        Date.now() - hit.fetchedAt < DISCOVER_CACHE_TTL_MS
+      ) {
+        return JSON.parse(hit.payload) as T;
+      }
+      // A failed build propagates: never written, never served stale. A
+      // build carrying a source outage returns but is not written: the
+      // next miss rebuilds, so recovery lands on the next request instead
+      // of after a full TTL.
+      const value = await build();
+      if (cacheable(value)) {
+        putDiscoverCache(key, JSON.stringify(value), Date.now());
+      }
+      return value;
+    })(),
+  );
+  void outcome.finally(() => {
+    sharedJoin.inFlight.delete(key);
+  });
+  sharedJoin.inFlight.set(key, outcome);
+  return outcome;
 }
 
 export async function cachedReleases(
