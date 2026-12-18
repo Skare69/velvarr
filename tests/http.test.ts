@@ -562,6 +562,212 @@ test("a take blocked by a TPDB cooldown consumes no window slot", () => {
   assert.throws(take, rateLimited);
 });
 
+// VELV-398: the dispatch wait's own loop — the waited path the artwork CDN
+// hosts run when a burst overflows the window. The harness sleeps in fake
+// ticks, so the pacing is exact and nothing waits in real time.
+test("a waited dispatch sleeps out the window, admits at the boundary, and charges one slot", async () => {
+  const g = waitingLimiter(
+    {
+      name: "Test",
+      windows: [{ limit: 1, windowMs: 10_000, window: "10 seconds" }],
+    },
+    30_000,
+  );
+  g.take();
+  await g.dispatch();
+  assert.equal(
+    g.ticks(),
+    40,
+    "one 250 ms tick per step until the window frees",
+  );
+  // Admitted at the exact boundary, where the taken start has just left
+  // the window: the slot now holds the waited dispatch alone.
+  assert.deepEqual(g.state.starts[0], [10_000]);
+});
+
+test("a waited dispatch refuses at its deadline with the window's refusal copy", async () => {
+  const g = waitingLimiter(
+    {
+      name: "Test",
+      windows: [{ limit: 1, windowMs: 60_000, window: "minute" }],
+    },
+    5_000,
+  );
+  g.take();
+  await assert.rejects(g.dispatch(), (error: AppError) => {
+    assert.equal(error.status, 503);
+    assert.equal(error.code, "upstream_rate_limited");
+    assert.equal(
+      error.message,
+      "Test allows 1 requests per minute. Velvarr paused new requests. Try again shortly.",
+    );
+    return true;
+  });
+  assert.equal(g.ticks(), 20, "slept exactly to the deadline, never past it");
+  assert.deepEqual(
+    g.state.starts[0],
+    [0],
+    "the refused dispatch recorded nothing",
+  );
+});
+
+test("a waited dispatch refuses an armed cooldown at once and rounds the seconds up", async () => {
+  const g = waitingLimiter(
+    {
+      name: "Test",
+      windows: [{ limit: 60, windowMs: 60_000, window: "minute" }],
+      honorRetryAfter: true,
+    },
+    5_000,
+  );
+  g.retryAfter("120");
+  g.clock.now = 250;
+  await assert.rejects(g.dispatch(), (error: AppError) => {
+    assert.equal(error.status, 503);
+    assert.equal(error.code, "upstream_rate_limited");
+    // 119.75 s are left; the copy names whole seconds rounded up.
+    assert.equal(
+      error.message,
+      "Test asked Velvarr to wait 120 more seconds. Velvarr paused new requests.",
+    );
+    return true;
+  });
+  assert.equal(g.ticks(), 0, "a provider-announced pause is never waited out");
+});
+
+test("a waited dispatch at the exact cooldown boundary waits out its budget", async () => {
+  const g = waitingLimiter(
+    {
+      name: "Test",
+      windows: [{ limit: 1, windowMs: 1_000_000, window: "long window" }],
+    },
+    5_000,
+  );
+  g.take();
+  // The cooldown ends exactly now; the full window keeps the wait alive.
+  g.state.cooldown.cooldownUntil = 10_000;
+  g.clock.now = 10_000;
+  await assert.rejects(g.dispatch(), (error: AppError) => {
+    assert.equal(
+      error.message,
+      "Test allows 1 requests per long window. Velvarr paused new requests. Try again shortly.",
+    );
+    return true;
+  });
+  assert.equal(g.ticks(), 20, "the expired cooldown bound no longer refuses");
+});
+
+test("admitWithin sleeps out the window, records no entry, and the dispatch then charges", async () => {
+  const g = waitingLimiter(
+    {
+      name: "Test",
+      windows: [{ limit: 1, windowMs: 10_000, window: "10 seconds" }],
+    },
+    30_000,
+  );
+  g.take();
+  await g.admitWithin(30_000);
+  // The peek waited out the window (40 ticks, not the 120 its deadline
+  // would cost), recorded no entry, and the expired start left at the
+  // boundary when its last check pruned the window.
+  assert.equal(g.ticks(), 40);
+  assert.deepEqual(g.state.starts[0], [], "the peek wait recorded no entry");
+  await g.dispatch();
+  assert.deepEqual(
+    g.state.starts[0],
+    [10_000],
+    "the dispatch charged the slot",
+  );
+});
+
+test("admitWithin returns at once on an armed cooldown and at its deadline", async () => {
+  const cooldown = waitingLimiter(
+    {
+      name: "Test",
+      windows: [{ limit: 60, windowMs: 60_000, window: "minute" }],
+      honorRetryAfter: true,
+    },
+    5_000,
+  );
+  cooldown.retryAfter("120");
+  await cooldown.admitWithin(5_000);
+  assert.equal(cooldown.ticks(), 0, "the cooldown exit slept no ticks");
+  assert.deepEqual(cooldown.state.starts[0], []);
+
+  const deadline = waitingLimiter(
+    {
+      name: "Test",
+      windows: [{ limit: 1, windowMs: 1_000_000, window: "long window" }],
+    },
+    5_000,
+  );
+  deadline.take();
+  await deadline.admitWithin(1_000);
+  assert.equal(deadline.ticks(), 4, "slept exactly to its deadline");
+  assert.deepEqual(
+    deadline.state.starts[0],
+    [0],
+    "no entry at the deadline exit",
+  );
+});
+
+test("admitWithin keeps waiting at the exact cooldown boundary", async () => {
+  const g = waitingLimiter(
+    {
+      name: "Test",
+      windows: [{ limit: 1, windowMs: 1_000_000, window: "long window" }],
+    },
+    30_000,
+  );
+  g.take();
+  // The cooldown ends exactly now; the full window keeps the wait alive.
+  g.state.cooldown.cooldownUntil = 10_000;
+  g.clock.now = 10_000;
+  await g.admitWithin(30_000);
+  assert.equal(
+    g.ticks(),
+    120,
+    "the expired cooldown no longer refuses, so the wait runs to its deadline",
+  );
+});
+
+// The production seam: with no injected sleep the wait sleeps real 250 ms
+// timer ticks, so this one waited dispatch runs against the wall clock.
+test("the default wait sleeps real timer ticks and admits at the boundary", async () => {
+  const state = {
+    starts: [[] as number[]],
+    cooldown: { cooldownUntil: -Infinity },
+  };
+  const slot = createProviderRateLimit(
+    {
+      name: "Test",
+      windows: [{ limit: 1, windowMs: 300, window: "300 ms" }],
+    },
+    ({ status, code, message }) => {
+      throw new AppError(status, code, message);
+    },
+    undefined,
+    () => WALL,
+    state,
+    { waitMs: 5_000 },
+  );
+  slot.take();
+  const start = performance.now();
+  await slot.dispatch();
+  const elapsed = performance.now() - start;
+  assert.ok(
+    elapsed >= 400,
+    `the wait slept real ticks, not microtasks (${elapsed} ms)`,
+  );
+  assert.ok(
+    elapsed < 4_000,
+    "the wait admitted, it did not ride to the deadline",
+  );
+  // The taken start left the 300 ms window at the boundary; the slot holds
+  // the waited dispatch alone.
+  assert.equal(state.starts[0]!.length, 1);
+});
+
 test("parseRetryAfter reads delay-seconds and HTTP-dates", () => {
   assert.equal(parseRetryAfter("5", WALL), 5_000);
   assert.equal(parseRetryAfter(" 120 ", WALL), 120_000);
