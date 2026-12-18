@@ -4621,6 +4621,125 @@ test("an already-followed counterpart adds no row, so the duplicate check wins o
   );
 });
 
+test("a counterpart already named by another follow refuses the pair as already_linked", () => {
+  freshDir();
+  const grant = storage.bootstrap(testConfig(), ownerUser(), "jf-owner-token");
+  // The published pair C→stashA, exactly as one Follow press stores it: the
+  // asked-for row names its counterpart, the counterpart row stands plain.
+  storage.followPerformerPair(
+    grant.account.id,
+    FOLLOW_TPDB_C,
+    "Fixture Performer",
+    null,
+    { reference: FOLLOW_STASH_A, name: "Fixture Performer", imageUrl: null },
+  );
+  // A second press whose published counterpart is the same stashA must
+  // refuse: one performer is one identity, so no second row may name her.
+  assert.throws(
+    () =>
+      storage.followPerformerPair(
+        grant.account.id,
+        FOLLOW_TPDB_A,
+        "Fixture Performer",
+        null,
+        {
+          reference: FOLLOW_STASH_A,
+          name: "Fixture Performer",
+          imageUrl: null,
+        },
+      ),
+    (e: { code: string }) => e.code === "already_linked",
+  );
+  // The refusal rolls the whole press back: no A row, and exactly one row
+  // (C's) still names stashA.
+  const tpdb = storage.listFollowsByProvider(grant.account.id, "tpdb", 10);
+  assert.deepEqual(
+    tpdb.map((f) => f.reference.id),
+    [FOLLOW_TPDB_C.id],
+  );
+  assert.deepEqual(
+    tpdb
+      .filter((f) => f.linked?.id === FOLLOW_STASH_A.id)
+      .map((f) => f.reference.id),
+    [FOLLOW_TPDB_C.id],
+  );
+});
+
+test("a counterpart that itself names another follow refuses the pair as already_linked", () => {
+  freshDir();
+  const grant = storage.bootstrap(testConfig(), ownerUser(), "jf-owner-token");
+  // B already names C through a user merge, so B is taken: a Follow press
+  // whose published counterpart is B must refuse instead of chaining
+  // A→B→C.
+  storage.followPerformer(
+    grant.account.id,
+    FOLLOW_TPDB_B,
+    "Fixture Performer",
+    null,
+  );
+  storage.followPerformer(
+    grant.account.id,
+    FOLLOW_TPDB_C,
+    "Fixture Performer",
+    null,
+  );
+  storage.mergePerformerFollows(
+    grant.account.id,
+    FOLLOW_TPDB_B,
+    FOLLOW_TPDB_C,
+    undefined,
+  );
+  assert.deepEqual(
+    storage
+      .listFollowsByProvider(grant.account.id, "tpdb", 10)
+      .find((f) => f.reference.id === FOLLOW_TPDB_B.id)?.linked,
+    { provider: "tpdb", kind: "performer", id: FOLLOW_TPDB_C.id },
+  );
+  assert.throws(
+    () =>
+      storage.followPerformerPair(
+        grant.account.id,
+        FOLLOW_TPDB_A,
+        "Fixture Performer",
+        null,
+        { reference: FOLLOW_TPDB_B, name: "Fixture Performer", imageUrl: null },
+      ),
+    (e: { code: string }) => e.code === "already_linked",
+  );
+  // The refusal changes nothing: no A row, and B still names C.
+  assert.equal(
+    storage
+      .listFollowsByProvider(grant.account.id, "tpdb", 10)
+      .some((f) => f.reference.id === FOLLOW_TPDB_A.id),
+    false,
+  );
+  assert.deepEqual(
+    storage
+      .listFollowsByProvider(grant.account.id, "tpdb", 10)
+      .find((f) => f.reference.id === FOLLOW_TPDB_B.id)?.linked,
+    { provider: "tpdb", kind: "performer", id: FOLLOW_TPDB_C.id },
+  );
+  // The row's own already-followed answer keeps precedence: a re-press on
+  // the followed A answers already_following, never already_linked.
+  storage.followPerformer(
+    grant.account.id,
+    FOLLOW_TPDB_A,
+    "Fixture Performer",
+    null,
+  );
+  assert.throws(
+    () =>
+      storage.followPerformerPair(
+        grant.account.id,
+        FOLLOW_TPDB_A,
+        "Fixture Performer",
+        null,
+        { reference: FOLLOW_TPDB_B, name: "Fixture Performer", imageUrl: null },
+      ),
+    (e: { code: string }) => e.code === "already_following",
+  );
+});
+
 test("listFollowsByProvider is provider-scoped, newest-first, and honours its limit", async () => {
   freshDir();
   const grant = storage.bootstrap(testConfig(), ownerUser(), "jf-owner-token");
