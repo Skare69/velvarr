@@ -305,12 +305,22 @@ const config = {
   // covers the emptied-while and `i--` loop mutants whose distinguishing
   // inputs hang the run instead of failing it.
   // and, from the VELV-357 coverage (2026-12-11): provider-gate.ts's
-  // validity-chain true-flips (an unknown month composes into the previous
-  // year and the hour/minute/second overflows roll the date, so the next
-  // conjunct rejects what the flipped one would accept), the parseRetryAfter
-  // boundary flips (0 falls through to Math.min(0, MAX_SAFE_INTEGER), a
-  // negative delay is refused by the delay > 0 gate) and the window-prune
-  // flips (an empty list stops on the undefined boundary either way), and
+  // validity-chain true-flips, parseRetryAfter boundary flips, the
+  // asctime probe flip and the retryAfter 0-delay gate flips are now
+  // disabled in source next to their lines (an unknown month composes
+  // into the previous year and the hour/minute/second overflows roll the
+  // date, so the neighbor conjunct rejects what the flipped one would
+  // accept; 0 falls through to Math.min(0, MAX_SAFE_INTEGER), and a
+  // 0-length cooldown at now refuses no dispatch), and the redundant
+  // window-prune length guard and the waitMs === 0 dispatch shortcut are
+  // deleted (an empty list stops on the undefined boundary either way,
+  // and with a 0 budget the wait deadline is now, so the first check
+  // charges or refuses in the same step take() would). VELV-398 killed
+  // the rest: the dispatch wait's waited path (sleep-tick pacing, both
+  // deadline exits at their exact boundaries, the armed-cooldown exits,
+  // the exact refusal copies) is pinned by the unit harness in
+  // tests/http.test.ts, and the provider-gate default sleep runs one
+  // real-timer dispatch. Still accepted:
   // tpdb-flaresolverr.ts's response-line flips (an empty response string
   // fails JSON.parse and falls through to the same reconstruct), the
   // cookies fallback (a seeded non-object cookie entry can never match

@@ -294,6 +294,43 @@ function takeN(take: () => void, n: number): void {
   for (let i = 0; i < n; i++) take();
 }
 
+// A limiter with the dispatch wait wired (waitMs > 0): the fake sleep
+// advances the same clock by the tick it was handed, so a waited dispatch
+// runs in no real time and the tick count pins the wait's pacing exactly.
+function waitingLimiter(budget: ProviderBudget, waitMs: number) {
+  const clock = { now: 0, wall: WALL };
+  const state = {
+    starts: budget.windows.map(() => [] as number[]),
+    cooldown: { cooldownUntil: -Infinity },
+  };
+  let ticks = 0;
+  const slot = createProviderRateLimit(
+    budget,
+    ({ status, code, message }) => {
+      throw new AppError(status, code, message);
+    },
+    () => clock.now,
+    () => clock.wall,
+    state,
+    {
+      waitMs,
+      sleep: async (ms) => {
+        clock.now += ms;
+        ticks += 1;
+      },
+    },
+  );
+  return {
+    clock,
+    state,
+    ticks: () => ticks,
+    take: () => slot.take(),
+    admitWithin: (maxWaitMs: number) => slot.admitWithin(maxWaitMs),
+    dispatch: () => slot.dispatch(),
+    retryAfter: (header: string | null) => slot.retryAfter(header),
+  };
+}
+
 test("StashDB budget releases each request only at its window boundary", () => {
   const { clock, take } = limiter(STASHDB_BUDGET);
   // StashDB has no short window: 30 in one instant pass.
@@ -751,7 +788,14 @@ test("parseHttpDate rejects dates that Date.parse accepts", () => {
     "Fri, 15 Jan 2027 08:00:30",
     "Fri Jan 15 08:00:30 2027 GMT",
     "Fri, 15 Jan 2027 24:00:30 GMT",
+    "Fri, 15 Jan 2027 08:60:30 GMT",
     "Fri, 15 Jan 2027 08:00:60 GMT",
+    // A day of 00 composes into the previous month. A 4-digit year names
+    // itself: 0027 never reads as the 1927 that Date.UTC would build, and
+    // the written weekday is the rolled date's (Saturday), so only the
+    // year conjunct can reject it.
+    "Fri, 00 Jan 2027 08:00:30 GMT",
+    "Sat, 15 Jan 0027 08:00:30 GMT",
     "Fri, 15 Foo 2027 08:00:30 GMT",
   ]) {
     assert.ok(Number.isNaN(parseHttpDate(text, WALL)), text);

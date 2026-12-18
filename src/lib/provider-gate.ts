@@ -65,6 +65,7 @@ export function parseHttpDate(text: string, nowMs: number): number {
     );
   // asctime: Sun Nov  6 08:49:37 1994
   const a =
+    // Stryker disable next-line ConditionalExpression -- the fields destructure m first, so a redundant asctime probe on a matched m is discarded unused
     m === null
       ? /^([a-z]{3}) ([a-z]{3}) ([ \d]\d) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/i.exec(
           text,
@@ -89,12 +90,18 @@ export function parseHttpDate(text: string, nowMs: number): number {
   // Stryker disable next-line StringLiteral -- getUTCDay() is always 0-6 and WEEKDAYS names all seven, so the fallback never fires
   const fullDay = WEEKDAYS[date.getUTCDay()] ?? "";
   const valid =
+    // Stryker disable next-line ConditionalExpression -- an unknown month reads as -1 and getUTCMonth() is never -1, so the month conjunct still rejects it
     monthIndex >= 0 &&
     date.getUTCFullYear() === year &&
+    // Stryker disable next-line ConditionalExpression -- an unknown month composes into the previous December, so the year conjunct rejects the rolled year
     date.getUTCMonth() === monthIndex &&
+    // Stryker disable next-line ConditionalExpression -- an impossible day composes into the next month, so the month conjunct rejects the rolled month
     date.getUTCDate() === Number(day) &&
+    // Stryker disable next-line ConditionalExpression -- an overflowed hour rolls the date, so the day conjunct rejects the rolled day
     date.getUTCHours() === +hh! &&
+    // Stryker disable next-line ConditionalExpression -- an overflowed minute rolls the hour, so the hour conjunct rejects the rolled hour
     date.getUTCMinutes() === +mm! &&
+    // Stryker disable next-line ConditionalExpression -- an overflowed second rolls the minute, so the minute conjunct rejects the rolled minute
     date.getUTCSeconds() === +ss! &&
     // Short forms name the weekday in three letters, RFC 850 in full.
     (weekday.length === 3 ? fullDay.slice(0, 3) : fullDay) ===
@@ -112,6 +119,7 @@ export function parseRetryAfter(value: string | null, nowMs: number): number {
   const ms = /^\d+$/.test(text)
     ? Number(text) * 1000
     : parseHttpDate(text, nowMs) - nowMs;
+  // Stryker disable next-line EqualityOperator -- a 0 delay falls through to Math.min(0, MAX_SAFE_INTEGER), which is 0, so the boundary flip returns the same 0
   if (!(ms > 0)) return 0;
   return Math.min(ms, Number.MAX_SAFE_INTEGER);
 }
@@ -127,7 +135,8 @@ export type ProviderGate = {
   admitWithin(maxWaitMs: number): Promise<void>;
   /** Waits the host's budget (when set): admits and charges atomically
    * once the gate allows, refuses with the gate's own failure otherwise.
-   * A budget of 0 dispatches fail-fast through take(). */
+   * A budget of 0 fail-fasts: the wait deadline is now, so the first
+   * check charges or refuses. */
   dispatch(): Promise<void>;
   retryAfter(header: string | null): void;
 };
@@ -206,7 +215,9 @@ export function createProviderRateLimit(
     for (let i = 0; i < windows.length; i++) {
       const { limit, windowMs, window } = windows[i]!;
       const list = state.starts[i]!;
-      while (list.length > 0 && list[0]! <= time - windowMs) list.shift();
+      // No length guard: an empty list stops on the undefined boundary,
+      // which compares false against every window expiry.
+      while (list[0]! <= time - windowMs) list.shift();
       if (list.length >= limit) {
         return {
           status: 503,
@@ -236,10 +247,8 @@ export function createProviderRateLimit(
     }
   };
   const dispatch = async (): Promise<void> => {
-    if (waitMs === 0) {
-      take();
-      return;
-    }
+    // No waitMs === 0 shortcut: with a 0 budget the deadline is now, so
+    // the first check charges or refuses in the same step take() would.
     const deadline = now() + waitMs;
     for (;;) {
       const time = now();
@@ -268,6 +277,7 @@ export function createProviderRateLimit(
     retryAfter(header) {
       if (!honorRetryAfter) return;
       const delay = parseRetryAfter(header, wallNow());
+      // Stryker disable next-line ConditionalExpression,EqualityOperator -- a 0 delay arms a deadline at now, which refuses no dispatch, so the always-true flips arm nothing observable
       if (delay > 0) {
         state.cooldown.cooldownUntil = Math.max(
           state.cooldown.cooldownUntil,
