@@ -4,7 +4,8 @@ Status: 2026-12-18. The authoritative open-alert listing (27 alerts: 26 high,
 1 medium, numbers 60-87) came from repo-admin `gh` on the host. Code state:
 `main` plus the artwork-gate fix on this branch (`c1250459`). This file
 replaces its first draft and the inferred 2026-12-15 mapping (VELV-368): most
-inferred sites were never flagged.
+inferred sites were never flagged. Alert 77 resolved the same day from the
+alert body: dismiss as false positive.
 
 Goal: zero open high code-scanning alerts before the next release review. The
 steps need repo-admin `gh` access; the worker gets `401` unauthenticated.
@@ -16,7 +17,7 @@ steps need repo-admin `gh` access; the worker gets `401` unauthenticated.
 | `js/file-system-race` | high | 18 | 14 test fixtures, 2 artwork-store cache reads, 2 dev scripts |
 | `js/incomplete-url-substring-sanitization` | high | 4 | 1 src gate (fixed, alert 62), 3 test fixtures |
 | `js/insufficient-password-hash` | high | 2 | the shared `credentialTag` helper |
-| `js/remote-property-injection` | high | 1 | `src/components/shared.tsx:1208` — body pending |
+| `js/remote-property-injection` | high | 1 | `src/components/shared.tsx:1208` — false positive (D9) |
 | `js/insecure-temporary-file` | high | 1 | `scripts/mutation-delta.mjs` |
 | `js/stack-trace-exposure` | medium | 1 | `tests/fixture.ts` |
 
@@ -53,7 +54,7 @@ alert location does not match the reason's site.
 | 71-76, 80-87 | test fixtures (`api.test.ts`, `providers.test.ts`, `backup-modes.test.ts`, `setup-script.test.ts`) | used in tests | D6 |
 | 63, 64, 65 | test fixtures (`discord-settings.test.ts:121`, `notify.test.ts:221`, `providers.test.ts:2435`) | used in tests | D7 |
 | 66 | `tests/fixture.ts:74` (the one medium) | used in tests | D8 |
-| 77 | `src/components/shared.tsx:1208` | pending | D9 |
+| 77 | `src/components/shared.tsx:1208` | false positive | D9 |
 
 Rationales:
 
@@ -90,11 +91,12 @@ Rationales:
 - **D8 (66):** Used in tests: the fixture server returns error details to
   the in-process test client only. Production error bodies use the
   `{ error: { code, message } }` envelope and never include a stack.
-- **D9 (77):** The listing's line resolves to `abort.abort()` in current
-  `main` and to a type comment in the pre-fix file — neither can carry
-  remote taint. Classify from the alert's own body before dismissing: open
-  the alert, read the rule message and the highlighted flow, then fix it if
-  it names a real remote-keyed write, or dismiss it with the body's facts.
+- **D9 (77):** False positive: the flagged line is the cleanup of a local
+  `AbortController` created inside the same callback
+  (`const abort = new AbortController()`); it cancels only the component's
+  own in-flight `api()` calls. No remote data is written into an object
+  property, and the request path encodes `media.id`. The alert anchor is
+  stale: the pre-fix file held a type comment at that line.
 
 ## Commands
 
@@ -126,13 +128,16 @@ for a in 67 68; do
 gh api -X PATCH repos/Skare69/velvarr/code-scanning/alerts/78 \
   -f state=dismissed -f reason=wont_fix \
   -F comment='Won'"'"'t fix: developer-only mutation-gate helper; throwaway config dir comes from fs.mkdtempSync and is removed after the run.'
+gh api -X PATCH repos/Skare69/velvarr/code-scanning/alerts/77 \
+  -f state=dismissed -f reason=false_positive \
+  -F comment='False positive: the flagged line is the cleanup of a local AbortController created in the same callback; it cancels only its own in-flight api() calls; no remote data is written into an object property.'
 for a in 63 64 65 66 71 72 73 74 75 76 80 81 82 83 84 85 86 87; do
   gh api -X PATCH repos/Skare69/velvarr/code-scanning/alerts/$a \
     -f state=dismissed -f reason=used_in_tests \
     -F comment='Used in tests: fixture code exercising refusal, freshness, race and error paths; no production code path runs this file.' ; done
 ```
 
-Alert 66 (medium) is in the last loop. Alert 77 waits for its body.
+Alert 66 (medium) is in the last loop.
 
 Verify zero open high alerts afterwards:
 
@@ -151,6 +156,6 @@ stays scanned).
 Verified: the listing numbers, rules and locations came from the
 authenticated API on the host; every src site was read at the current
 commit; the artwork-gate weakness was reproduced by a failing test and
-fixed; the scripts' `mkdtempSync` and refusal guards were read. Inferred:
-the rule model behind alert 77 (its body is not readable without a session);
-which two of the D2 lines each of alerts 69 and 70 names exactly.
+fixed; the scripts' `mkdtempSync` and refusal guards were read; alert 77's
+body came from the owner's alert view (stale anchor, local controller).
+Inferred: which two of the D2 lines each of alerts 69 and 70 names exactly.
