@@ -3622,3 +3622,141 @@ test("the engage warn carries the solver host, never its credentials", async (t)
     restore();
   }
 });
+
+// --- 24. body bound: the three hook reads are capped (VELV-384) ---
+//
+// The hook reads three bodies itself — the solver envelope, the challenged
+// first leg, and the challenged replay. Each read is bounded at the same
+// 2 MiB as http.ts, and a stream read past the cap is cancelled before its
+// end. The stubs deliver a body of a known size in 64 KiB chunks, so the
+// cancel callback and the served-byte count prove the cap held.
+
+const BODY_CHUNK = new Uint8Array(64 * 1024).fill(0x61);
+
+// A body of exactly totalBytes bytes. served counts the bytes the hook
+// pulled; wasCancelled reports a release before the body's end.
+function boundedStream(totalBytes: number): {
+  body: ReadableStream<Uint8Array>;
+  served: () => number;
+  wasCancelled: () => boolean;
+} {
+  let servedBytes = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (servedBytes >= totalBytes) {
+        controller.close();
+        return;
+      }
+      servedBytes += BODY_CHUNK.byteLength;
+      controller.enqueue(BODY_CHUNK);
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  return { body, served: () => servedBytes, wasCancelled: () => cancelled };
+}
+
+test("a 403 body past the 2 MiB cap is reconstructed without its tail", async (t) => {
+  resetTpdbChallengeState();
+  captureConsole(t);
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const total = 3 * 1024 * 1024;
+    const leg = boundedStream(total);
+    const direct = new Response(leg.body, {
+      status: 403,
+      headers: { "content-type": "text/html" },
+    });
+    const { fetchImpl } = recordingFetch();
+    const { f, replayExtras } = hookHarness(() => direct, noReplay);
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 403, "the hook still answers the 403");
+    assert.equal(
+      leg.wasCancelled(),
+      true,
+      "the oversize stream is cancelled at the cap",
+    );
+    assert.ok(leg.served() < total, "the whole oversize body is never read");
+    assert.equal(
+      (await result.text()).length,
+      2 * 1024 * 1024,
+      "the reconstructed body is the capped prefix",
+    );
+    assert.deepEqual(replayExtras, [], "no replay");
+  } finally {
+    restore();
+  }
+});
+
+test("an oversized solver envelope fails back with a named reason", async (t) => {
+  resetTpdbChallengeState();
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  const { warns } = captureConsole(t);
+  try {
+    const envelope = boundedStream(3 * 1024 * 1024);
+    let solverCalls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      solverCalls += 1;
+      return new Response(envelope.body, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const { f } = hookHarness(() => challengeResponse(), noReplay);
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(result.status, 403);
+    assert.equal(await result.text(), BLOCK_PAGE);
+    assert.equal(solverCalls, 1);
+    assert.equal(
+      envelope.wasCancelled(),
+      true,
+      "the envelope stream is cancelled at the cap",
+    );
+    assertWarned(warns, "flaresolverr returned an oversized envelope");
+  } finally {
+    restore();
+  }
+});
+
+test("an oversized replay body is capped and its stream released", async (t) => {
+  resetTpdbChallengeState();
+  captureConsole(t);
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://127.0.0.1:59999",
+  });
+  try {
+    const total = 3 * 1024 * 1024;
+    const replay = boundedStream(total);
+    const replayRes = new Response(replay.body, {
+      status: 403,
+      headers: { "content-type": "application/json" },
+    });
+    const { f } = hookHarness(
+      () => challengeResponse(),
+      () => replayRes,
+    );
+    const result = await tpdbChallengeFetch(f, {
+      fetchImpl: async () => solverEnvelope(solvedSolution()),
+    });
+    assert.equal(
+      result.status,
+      403,
+      "the capped JSON replay passes through, not the solver body",
+    );
+    assert.equal(
+      replay.wasCancelled(),
+      true,
+      "the replay stream is cancelled at the cap",
+    );
+    assert.ok(replay.served() < total, "the whole replay body is never read");
+    assert.equal((await result.text()).length, 2 * 1024 * 1024);
+  } finally {
+    restore();
+  }
+});
