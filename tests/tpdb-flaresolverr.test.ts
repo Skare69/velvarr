@@ -15,7 +15,13 @@ import {
 } from "../src/server/tpdb-flaresolverr.ts";
 import type * as ChallengeModule from "../src/server/tpdb-flaresolverr.ts";
 import { requestJsonBytes } from "../src/server/http.ts";
-import { appError, sendBytes, sendJson, startFixture } from "./fixture.ts";
+import {
+  appError,
+  assertNoHandlerErrors,
+  sendBytes,
+  sendJson,
+  startFixture,
+} from "./fixture.ts";
 
 const TARGET = "https://api.theporndb.net/movies";
 const WIRED_UA = "ChromeUA";
@@ -575,6 +581,7 @@ async function assertSolverFailure(
         "a failed solve is never negatively cached",
       );
     }
+    assertNoHandlerErrors(flare);
   } finally {
     restore();
     await flare.close();

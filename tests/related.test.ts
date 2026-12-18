@@ -23,6 +23,7 @@ import {
 } from "../src/server/related.ts";
 import {
   appError,
+  assertNoHandlerErrors,
   pathOf,
   queryOf,
   sendJson,
@@ -314,6 +315,7 @@ async function withFx(run: (fx: Fixture) => Promise<void>): Promise<void> {
   });
   try {
     await run(fx);
+    assertNoHandlerErrors(fx);
   } finally {
     restore();
     await fx.close();

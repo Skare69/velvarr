@@ -35,6 +35,7 @@ import {
 } from "../src/server/artwork-store.ts";
 
 import {
+  assertNoHandlerErrors,
   queryOf,
   sendBytes,
   sendJson,
@@ -2155,6 +2156,7 @@ test("tpdb 404 is authoritative absence; 401/500/network failures are distinct o
         return true;
       },
     );
+    assertNoHandlerErrors(fixture);
   } finally {
     await fixture.close();
     await dead.close();
@@ -4616,6 +4618,7 @@ test("studioCounterpart resolves one stashdb studio per exact url and rejects on
       `https://theporndb.net/studios/${TPDB_STUDIO_DOWN}`,
       `https://theporndb.net/studios/${TPDB_STUDIO_MALFORMED}`,
     ]);
+    assertNoHandlerErrors(fixture);
   } finally {
     await tpdbFixture.close();
     await fixture.close();
@@ -4678,6 +4681,7 @@ test("tagCounterpart pairs only exact normalized names and rejects on upstream f
       assertProviderError(err, 502, "upstream_unavailable", 500);
       return true;
     });
+    assertNoHandlerErrors(stashFixture);
   } finally {
     await stashFixture.close();
     restore();
@@ -7080,6 +7084,7 @@ test("an upstream outage returns the explicit unlinked reason unchanged, never t
       /no explicit StashDB performer URL on the TPDB performer record/,
     );
     assert.doesNotMatch(result.unlinkedReason ?? "", /shared profile link/);
+    assertNoHandlerErrors(outage);
   } finally {
     await outage.close();
     restore();

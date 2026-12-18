@@ -43,6 +43,11 @@ export type FixtureHandler = (
 export interface Fixture {
   origin: string;
   log: RecordedRequest[];
+  /** Exceptions a fixture handler threw mid-request. withFixture fails the
+   * case when this is non-empty; a direct startFixture user asserts it with
+   * assertNoHandlerErrors, so a handler bug never reads as the scripted
+   * upstream 500 the case was asserting on. */
+  handlerErrors: unknown[];
   close: () => Promise<void>;
 }
 
@@ -172,11 +177,14 @@ export function account(libraryIds: string[]): Account {
 }
 
 /** Port 0 so suites can run concurrently; every request is logged before the
- * handler sees it. A handler that throws returns a generic HTTP 500 response,
- * never exception details. */
+ * handler sees it. A handler that throws still answers a marked JSON 500 so
+ * the client never hangs and never sees exception details — and the throw is
+ * recorded, so withFixture (or assertNoHandlerErrors) fails the case instead
+ * of letting a handler bug pass as a scripted upstream 500. */
 export function startFixture(handler: FixtureHandler): Promise<Fixture> {
   const { promise, resolve, reject } = Promise.withResolvers<Fixture>();
   const log: RecordedRequest[] = [];
+  const handlerErrors: unknown[] = [];
   const server = http.createServer((req, res) => {
     res.on("error", () => {});
     const chunks: Buffer[] = [];
@@ -191,7 +199,8 @@ export function startFixture(handler: FixtureHandler): Promise<Fixture> {
       });
       try {
         handler(req, res, body);
-      } catch {
+      } catch (error) {
+        handlerErrors.push(error);
         sendJson(res, 500, { fixtureError: "Fixture handler failed" });
       }
     });
@@ -205,6 +214,7 @@ export function startFixture(handler: FixtureHandler): Promise<Fixture> {
     resolve({
       origin,
       log,
+      handlerErrors,
       close: () => {
         server.closeAllConnections();
         const done = Promise.withResolvers<void>();
@@ -216,8 +226,22 @@ export function startFixture(handler: FixtureHandler): Promise<Fixture> {
   return promise;
 }
 
+/** Fails the case when a fixture handler threw mid-request: the 500 the code
+ * under test saw was the fixture's marker, not the scripted upstream
+ * response. Suites that drive startFixture directly call this inside the
+ * try, before close, so a failing assertion can never leak the socket. */
+export function assertNoHandlerErrors(fx: Fixture): void {
+  if (fx.handlerErrors.length === 0) return;
+  throw new Error(
+    `fixture handler threw ${fx.handlerErrors.length} time(s); the 500 the code saw was the fixture's, not the upstream's`,
+    { cause: fx.handlerErrors[0] },
+  );
+}
+
 /** Closes the fixture even when the body throws, so one failing case cannot
- * leave a listening socket behind and cascade into the next. */
+ * leave a listening socket behind and cascade into the next. A handler that
+ * threw mid-request fails the case after close, so a fixture bug never
+ * reads as the scripted upstream 500 the case was asserting on. */
 export async function withFixture(
   handler: FixtureHandler,
   run: (fx: Fixture) => Promise<void>,
@@ -228,4 +252,5 @@ export async function withFixture(
   } finally {
     await fx.close();
   }
+  assertNoHandlerErrors(fx);
 }
