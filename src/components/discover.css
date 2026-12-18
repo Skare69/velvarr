@@ -267,14 +267,14 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .discovery-tile {
-    transition: opacity 0.18s ease;
+    transition: opacity var(--dur-fast) var(--ease-out);
   }
   .discovery-facet,
   .discovery-browse-icon {
     transition:
-      border-color 160ms,
-      background-color 160ms,
-      box-shadow 160ms;
+      border-color var(--dur-fast) var(--ease-out),
+      background-color var(--dur-fast) var(--ease-out),
+      box-shadow var(--dur-fast) var(--ease-out);
   }
 }
 
@@ -425,8 +425,8 @@
   text-align: left;
   box-shadow: 0 0 0 1px rgb(255 255 255 / 0.05);
   transition:
-    border-color 160ms,
-    box-shadow 160ms;
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
 }
 /* Hover is zoom + depth only, like every other rail: the accent ring read
    as a red outline on the library shelf. Keyboard focus keeps :focus-visible. */
@@ -602,9 +602,9 @@
 .discovery-art-card,
 .discovery-more {
   transition:
-    transform 180ms ease,
-    border-color 160ms,
-    box-shadow 160ms;
+    transform var(--dur-base) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
 }
 .discovery-request-card:hover,
 .discovery-facet:hover,

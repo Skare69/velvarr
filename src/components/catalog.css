@@ -386,10 +386,10 @@
 }
 @media (prefers-reduced-motion: no-preference) {
   .cat-drawer[open] {
-    animation: cat-drawer-in 160ms ease-out;
+    animation: cat-drawer-in var(--dur-fast) var(--ease-out);
   }
   .cat-drawer[open]::backdrop {
-    animation: cat-fade-in 160ms ease-out;
+    animation: cat-fade-in var(--dur-fast) var(--ease-out);
   }
 }
 @keyframes cat-drawer-in {
