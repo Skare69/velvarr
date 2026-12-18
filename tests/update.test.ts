@@ -265,6 +265,54 @@ test("a non-string html_url is an unexpected payload", async () => {
   }
 });
 
+test("a dot-segment html_url is an unexpected payload", async () => {
+  const realFetch = globalThis.fetch;
+  const warn = captureWarnings();
+  try {
+    globalThis.fetch = (async () =>
+      Response.json({
+        tag_name: "v9.9.9",
+        html_url:
+          "https://github.com/Skare69/velvarr/releases/x/../../../someorg/somerepo/releases/tag/v1",
+      })) as typeof fetch;
+    resetUpdateCache();
+    // The raw string passes the old prefix test, but the browser normalizes
+    // this navigation to someorg/somerepo — only a parsed compare rejects it.
+    assert.equal(await availableUpdate(), null);
+    assert.deepEqual(warn.lines, [
+      "[update] github check failed (unexpected github payload); retrying in 60s",
+    ]);
+  } finally {
+    warn.restore();
+    globalThis.fetch = realFetch;
+    resetUpdateCache();
+  }
+});
+
+test("an html_url on another origin is an unexpected payload", async () => {
+  const realFetch = globalThis.fetch;
+  const warn = captureWarnings();
+  try {
+    globalThis.fetch = (async () =>
+      Response.json({
+        tag_name: "v9.9.9",
+        html_url:
+          "https://github.com.evil.example/Skare69/velvarr/releases/tag/v9.9.9",
+      })) as typeof fetch;
+    resetUpdateCache();
+    // Pathname agrees with this repo's release pages, origin does not: the
+    // parsed compare must still reject it.
+    assert.equal(await availableUpdate(), null);
+    assert.deepEqual(warn.lines, [
+      "[update] github check failed (unexpected github payload); retrying in 60s",
+    ]);
+  } finally {
+    warn.restore();
+    globalThis.fetch = realFetch;
+    resetUpdateCache();
+  }
+});
+
 test("the failure window releases github again at exactly failUntil", async () => {
   const realFetch = globalThis.fetch;
   const realNow = Date.now;

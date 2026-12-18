@@ -103,9 +103,23 @@ async function checkRelease(): Promise<UpdateInfo | null> {
   if (
     !body ||
     typeof body.tag_name !== "string" ||
-    typeof body.html_url !== "string" ||
-    // html_url becomes the chip href; only this repo's release pages pass.
-    !body.html_url.startsWith("https://github.com/Skare69/velvarr/releases/")
+    typeof body.html_url !== "string"
+  )
+    return degrade("unexpected github payload", 0);
+  let url: URL;
+  try {
+    url = new URL(body.html_url);
+  } catch {
+    return degrade("unexpected github payload", 0);
+  }
+  // html_url becomes the chip href; only this repo's release pages pass.
+  // Compare the parsed URL, not a string prefix (CodeQL
+  // js/incomplete-url-substring-sanitization): a dot-segment payload such as
+  // .../releases/x/../../..<other repo> passes a prefix test while the
+  // browser normalizes the navigation to another repo.
+  if (
+    url.origin !== "https://github.com" ||
+    !url.pathname.startsWith("/Skare69/velvarr/releases/")
   )
     return degrade("unexpected github payload", 0);
   const latest = body.tag_name.replace(/^v/, "");
