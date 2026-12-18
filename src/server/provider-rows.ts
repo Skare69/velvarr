@@ -170,7 +170,15 @@ export function isProviderImageUrl(url: string): ImageUrlCheck {
   }
   // stashdb.org is also the StashDB API host, and /images/<uuid> is its only
   // artwork path, so no other stashdb.org path may be proxied (VELV-23).
-  if (u.hostname === "stashdb.org" && !u.pathname.startsWith("/images/")) {
+  // WHATWG parsing already folds literal dot segments, but encoded ones
+  // (%2e, %2f) survive it and decode on the upstream host: /images/%2e%2e/…
+  // walks out of /images/ server-side, so a percent-encoded pathname is
+  // refused outright (CodeQL js/incomplete-url-substring-sanitization,
+  // alert 62).
+  if (
+    u.hostname === "stashdb.org" &&
+    (!u.pathname.startsWith("/images/") || u.pathname.includes("%"))
+  ) {
     return { ok: false, reason: "stashdb.org artwork must be under /images/" };
   }
   return {

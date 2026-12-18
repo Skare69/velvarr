@@ -2624,6 +2624,20 @@ test("artwork URL gate: https + provider hosts only, derived from live records",
     isProviderImageUrl("https://stashdb.org/not-images/x.jpg").ok,
     false,
   );
+  // Encoded dot or slash segments survive WHATWG parsing and decode on the
+  // upstream host: /images/%2e%2e/… walks out of /images/ server-side, so a
+  // percent-encoded stashdb pathname is refused outright (alert 62).
+  assert.deepEqual(
+    isProviderImageUrl("https://stashdb.org/images/%2e%2e/graphql"),
+    {
+      ok: false,
+      reason: "stashdb.org artwork must be under /images/",
+    },
+  );
+  assert.equal(
+    isProviderImageUrl("https://stashdb.org/images/a%2fb.webp").ok,
+    false,
+  );
   assert.deepEqual(isProviderImageUrl("https://cdn.theporndb.net/x.jpg?n=1"), {
     ok: false,
     reason: "artwork URLs must not carry a query string",
