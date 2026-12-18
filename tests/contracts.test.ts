@@ -22,6 +22,7 @@ import {
   mergeTagCounts,
   performerTagJump,
   referrerIsSameOrigin,
+  backControlVisible,
 } from "../src/lib/contracts.ts";
 import { api } from "../src/lib/api.ts";
 
@@ -411,4 +412,37 @@ test("api() leaves a bodyless init untouched", async () => {
   const sent = new Request("https://velvarr.test/echo", seen[0]);
   assert.equal(sent.headers.get("x-probe"), "1");
   assert.equal(sent.headers.get("content-type"), null);
+});
+
+// --- backControlVisible: in-app navigation, not the load-time referrer ---
+
+test("backControlVisible: an in-app push offers Back even with an empty referrer", () => {
+  // The fixed bug: deep link into the app (empty referrer), then open a
+  // performer in-app. document.referrer still names the load-time document,
+  // so the referrer-only check hid a control whose history.back() worked.
+  assert.equal(backControlVisible(true, "", "https://app.example"), true);
+  // A foreign load-time referrer cannot unsay an in-app push: Back stays.
+  assert.equal(
+    backControlVisible(true, "https://other.example/", "https://app.example"),
+    true,
+  );
+});
+
+test("backControlVisible: no in-app push keeps the plain-load referrer rule", () => {
+  // Fresh load with no referrer: Back would leave the app.
+  assert.equal(backControlVisible(false, "", "https://app.example"), false);
+  // Fresh load from a foreign site: same.
+  assert.equal(
+    backControlVisible(false, "https://other.example/", "https://app.example"),
+    false,
+  );
+  // Plain load from this app itself (a reload mid-app): Back stays in it.
+  assert.equal(
+    backControlVisible(
+      false,
+      "https://app.example/?view=titles",
+      "https://app.example",
+    ),
+    true,
+  );
 });

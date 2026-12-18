@@ -13,7 +13,12 @@ import {
   type ReactNode,
 } from "react";
 import { useRouter } from "next/navigation";
-import { artSrcSet, imgSrc, isDeliverableMedia } from "../lib/contracts.ts";
+import {
+  artSrcSet,
+  imgSrc,
+  isDeliverableMedia,
+  markAppNavigation,
+} from "../lib/contracts.ts";
 import type {
   Account,
   BrowseEntity,
@@ -347,6 +352,7 @@ export function useParamsSetter() {
       const qs = next.toString();
       const href = qs ? `?${qs}` : window.location.pathname;
       if (options?.push) {
+        markAppNavigation();
         pushedFromY = window.scrollY;
         router.push(href, { scroll: false });
         window.scrollTo({ top: 0 });

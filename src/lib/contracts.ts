@@ -86,6 +86,37 @@ export function referrerIsSameOrigin(
   }
 }
 
+/** Whether this document has navigated in-app at least once. Set on every
+ * app-owned history push — useParamsSetter's push branch is the single
+ * funnel (detail opens, nav links, search, filter commits); replaces never
+ * set it, so a deep-link normalization still leaves Back to exit the app.
+ * document.referrer cannot serve this: it is written once per document and
+ * stays at the load-time value no matter how many router.push calls follow.
+ * A fresh document load resets it — the exact boundary the Back control
+ * needs, since only a fresh load can have an out-of-app history target. */
+let appNavigatedInDocument = false;
+
+export function markAppNavigation(): void {
+  appNavigatedInDocument = true;
+}
+
+export function appNavigated(): boolean {
+  return appNavigatedInDocument;
+}
+
+/** The Back control shows when an in-app back target plausibly exists: an
+ * in-app push in this document, or a plain load from a same-origin URL
+ * (a reload mid-app — referrer then names this app and Back stays in it).
+ * Pure so both halves stay testable; the live read is
+ * `backControlVisible(appNavigated(), document.referrer, location.origin)`. */
+export function backControlVisible(
+  appNav: boolean,
+  referrer: string,
+  origin: string,
+): boolean {
+  return appNav || referrerIsSameOrigin(referrer, origin);
+}
+
 /** Tags are labels, not entities: exact folded-label equality can pair them.
  * Never use this to infer performer or studio identity. */
 export function normalizeFacetName(value: string): string {

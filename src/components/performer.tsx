@@ -45,9 +45,10 @@ import type {
 import {
   imgSrc,
   isBrowseableTagSelection,
+  appNavigated,
+  backControlVisible,
   mergeTagCounts,
   performerTagJump,
-  referrerIsSameOrigin,
 } from "../lib/contracts";
 import { useBrowseTo } from "./catalog";
 import { browseFilterHref, type BrowseFilter } from "../lib/browse-url";
@@ -1585,13 +1586,18 @@ export function PerformerView({ reference }: { reference: CatalogReference }) {
       : undefined;
 
   // The performer page is entered with a pushed history entry, so Back returns
-  // to the results that led here. Shown only when this document was opened
-  // from a Velvarr URL — a deep link never offers a control that leaves the
-  // app, and history.length alone cannot tell those apart. referrerIsSameOrigin
-  // compares parsed origins, never a prefix substring.
+  // to the results that led here. Shown when this document navigated in-app
+  // at least once (the marker survives router.push, which document.referrer
+  // never sees), or when this document was plainly loaded from a Velvarr URL
+  // — a deep link never offers a control that leaves the app.
+  // referrerIsSameOrigin compares parsed origins, never a prefix substring.
   const canGoBack =
     typeof window !== "undefined" &&
-    referrerIsSameOrigin(document.referrer, window.location.origin);
+    backControlVisible(
+      appNavigated(),
+      document.referrer,
+      window.location.origin,
+    );
 
   return (
     <section aria-label="Performer">
