@@ -797,6 +797,10 @@ export async function findWhisparrItem(
 
 // --- observation ---
 
+/** Named reason for a failed queue read; last_error and the UI "last check"
+ * suffix both carry it (VELV-379). */
+const QUEUE_READ_FAILED = "Whisparr queue read failed";
+
 export type WhisparrObservation =
   | {
       found: true;
@@ -814,9 +818,10 @@ export type WhisparrObservation =
 
 /** Map a stored item to a persistable observation. Downloading is only
  * claimed when the item appears in the queue; a failed or unrecognized queue
- * read falls back to monitoring rather than inventing a failure. Upstream
- * outages on the identity read itself propagate as AppError so the workflow
- * records a failed check without touching recorded state. */
+ * read is a named failed check (queue_read_failed), never a fabricated
+ * monitoring state or absence — the workflow records the reason and keeps
+ * recorded state, the last observation, and the item facts. Upstream outages
+ * on the identity read itself propagate as AppError the same way. */
 export async function observeWhisparrItem(
   config: IntegrationConfig,
   ref: MediaReference,
@@ -825,19 +830,23 @@ export async function observeWhisparrItem(
   if (item === null) return { found: false };
   if (item.hasFile) return { found: true, state: "imported", item };
   const whisparr = requireWhisparr(config);
-  let records: QueueRecordDto[] = [];
+  let queue: QueuePageDto;
   try {
-    const queue = await requestJson<QueuePageDto>(
+    queue = await requestJson<QueuePageDto>(
       whisparr.url,
       "/api/v3/queue?page=1&pageSize=200",
       whisparr.apiKey,
       { service: "whisparr" },
     );
-    if (Array.isArray(queue?.records))
-      records = queue.records as QueueRecordDto[];
   } catch {
-    records = [];
+    // VELV-379: an unreadable queue is a failed check, not a clean empty
+    // queue — the caller records the named reason and keeps recorded state,
+    // so an outage never reads as "monitoring (this is not a failure)".
+    throw new AppError(502, "queue_read_failed", QUEUE_READ_FAILED);
   }
+  if (!Array.isArray(queue?.records))
+    throw new AppError(502, "queue_read_failed", QUEUE_READ_FAILED);
+  const records = queue.records as QueueRecordDto[];
   // First queue page only (pageSize=200): a known ceiling — a record that
   // scrolled past it reads as monitoring until the next recheck.
   const matched = records.find(

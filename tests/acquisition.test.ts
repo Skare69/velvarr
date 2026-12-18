@@ -24,6 +24,7 @@ import type {
   IntegrationConfig,
   MediaReference,
 } from "../src/lib/contracts.ts";
+import { acquisitionText } from "../src/lib/status.ts";
 // Imported after env setup because storage reads VELVARR_* at open time —
 // the same module-load boundary storage.test.ts exercises.
 process.env.VELVARR_SECRET_KEY = "33".repeat(32);
@@ -51,6 +52,7 @@ let knobs = {
   inQueue: false,
   lookupOk: true,
   downAll: false,
+  queueStatus: 0,
   addStatus: 201,
   failFindAfterAdd: false,
   failFindOnce: 0,
@@ -130,6 +132,8 @@ async function handle(
     return json(200, id !== null ? [dtoFor(id, 0)] : []);
   }
   if (req.method === "GET" && path.startsWith("/api/v3/queue")) {
+    if (knobs.queueStatus > 0)
+      return json(knobs.queueStatus, { message: "queue down" });
     return json(200, { records: knobs.inQueue ? [{ movieId: 1 }] : [] });
   }
   if (req.method === "POST" && path === "/api/v3/movie") {
@@ -199,6 +203,7 @@ function freshDb(): void {
     inQueue: false,
     lookupOk: true,
     downAll: false,
+    queueStatus: 0,
     addStatus: 201,
     failFindAfterAdd: false,
     failFindOnce: 0,
@@ -780,6 +785,49 @@ test("an outage records a failed check without touching recorded state", async (
   assert.equal(healed.state, "monitoring");
   assert.equal(healed.lastError, null);
   assert.ok(healed.lastObservedAt);
+});
+
+test("a queue-only outage keeps the in-flight state and names the failure", async () => {
+  const owner = boot();
+  approve(owner.id, MOVIE_A);
+  const id = workId(MOVIE_A);
+  await acquisition.runDueWork();
+  knobs.inQueue = true;
+  await acquisition.runDueWork(later());
+  const before = probe(id);
+  assert.equal(before.state, "downloading");
+
+  // The movie lookup answers while the queue read 500s: a named failed
+  // check — the row never silently reads as clean monitoring (VELV-379).
+  knobs.queueStatus = 500;
+  const summary = await acquisition.runDueWork(later());
+  assert.equal(summary.unavailable, 1);
+  const during = probe(id);
+  assert.equal(
+    during.state,
+    "downloading",
+    "queue outage never rewrites state",
+  );
+  assert.ok(during.lastError?.includes("Whisparr queue read failed"));
+  assert.equal(
+    during.lastObservedAt,
+    before.lastObservedAt,
+    "queue outage never overwrites the last successful observation",
+  );
+  assert.deepEqual(during.progress, before.progress);
+  assert.ok(during.dueAt, "the row stays scheduled for a recheck");
+  // The rendered acquisition line is degraded, never the "not a failure"
+  // monitoring copy.
+  assert.equal(
+    acquisitionText(during),
+    `Downloading — last check: ${during.lastError}`,
+  );
+
+  knobs.queueStatus = 0;
+  await acquisition.runDueWork(later());
+  const healed = probe(id);
+  assert.equal(healed.state, "downloading");
+  assert.equal(healed.lastError, null);
 });
 
 test("a revoked requester blocks dispatch; an eligible one proceeds", async () => {

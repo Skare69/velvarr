@@ -3290,7 +3290,8 @@ test("observeWhisparrItem maps monitoring, downloading, and imported from real f
       );
     },
   );
-  // An unreadable queue falls back to monitoring, never a fabricated failure.
+  // An unreadable queue is a named failed check, never a clean monitoring
+  // state and never a fabricated absence (VELV-379).
   await withFixture(
     (req, res) => {
       const p = pathOf(req.url ?? "");
@@ -3299,12 +3300,25 @@ test("observeWhisparrItem maps monitoring, downloading, and imported from real f
       sendJson(res, 404, {});
     },
     async (fx) => {
-      const degraded = await observeWhisparrItem(
-        deliveryConfig(fx.origin, DELIVERY),
-        movieRef,
+      await assert.rejects(
+        observeWhisparrItem(deliveryConfig(fx.origin, DELIVERY), movieRef),
+        appError(502, "queue_read_failed"),
       );
-      assert.equal(degraded.found && degraded.state, "monitoring");
-      assert.equal(degraded.found ? (degraded.progress ?? null) : null, null);
+    },
+  );
+  // A 200 without a records array is also a failed read, not an empty queue.
+  await withFixture(
+    (req, res) => {
+      const p = pathOf(req.url ?? "");
+      if (p === "/api/v3/movie") return sendJson(res, 200, [storedMovie()]);
+      if (p === "/api/v3/queue") return sendJson(res, 200, {});
+      sendJson(res, 404, {});
+    },
+    async (fx) => {
+      await assert.rejects(
+        observeWhisparrItem(deliveryConfig(fx.origin, DELIVERY), movieRef),
+        appError(502, "queue_read_failed"),
+      );
     },
   );
 });
