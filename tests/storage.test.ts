@@ -4621,7 +4621,7 @@ test("an already-followed counterpart adds no row, so the duplicate check wins o
   );
 });
 
-test("a counterpart already named by another follow refuses the pair as already_linked", () => {
+test("a counterpart already named by another follow refuses the pair as already_linked", async () => {
   freshDir();
   const grant = storage.bootstrap(testConfig(), ownerUser(), "jf-owner-token");
   // The published pair C→stashA, exactly as one Follow press stores it: the
@@ -4633,6 +4633,13 @@ test("a counterpart already named by another follow refuses the pair as already_
     null,
     { reference: FOLLOW_STASH_A, name: "Fixture Performer", imageUrl: null },
   );
+  // The stamp is read inside storage from the real clock — no seam for fake
+  // timers — so a genuine spacing is the only way to order the inserts: the
+  // refused press's own fresh row must be strictly newer than C's naming
+  // row, and the guard must not lean on same-millisecond tie order.
+  const spaced = Promise.withResolvers<void>();
+  setTimeout(spaced.resolve, 20);
+  await spaced.promise;
   // A second press whose published counterpart is the same stashA must
   // refuse: one performer is one identity, so no second row may name her.
   assert.throws(
@@ -4665,7 +4672,7 @@ test("a counterpart already named by another follow refuses the pair as already_
   );
 });
 
-test("a counterpart that itself names another follow refuses the pair as already_linked", () => {
+test("a counterpart that itself names another follow refuses the pair as already_linked", async () => {
   freshDir();
   const grant = storage.bootstrap(testConfig(), ownerUser(), "jf-owner-token");
   // B already names C through a user merge, so B is taken: a Follow press
@@ -4695,6 +4702,12 @@ test("a counterpart that itself names another follow refuses the pair as already
       .find((f) => f.reference.id === FOLLOW_TPDB_B.id)?.linked,
     { provider: "tpdb", kind: "performer", id: FOLLOW_TPDB_C.id },
   );
+  // The stamp is read inside storage from the real clock — no seam for fake
+  // timers — so a genuine spacing is the only way to order the inserts; the
+  // refused press never leans on same-millisecond tie order.
+  const spaced = Promise.withResolvers<void>();
+  setTimeout(spaced.resolve, 20);
+  await spaced.promise;
   assert.throws(
     () =>
       storage.followPerformerPair(

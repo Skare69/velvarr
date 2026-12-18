@@ -2201,8 +2201,8 @@ function insertFollowRow(
 
 /** One performer is one identity: her own row must not already name a
  * counterpart, and no second row may already name her. The shared guard
- * every link writer answers to — the merge writer and both follow writers
- * call it inside their transaction, so a refusal rolls the whole press
+ * the link writers answer to — the merge writer and the pair press call
+ * it inside their transaction, so a refusal rolls the whole press
  * back and leaves no half-recorded pair. `except` names the row the
  * caller is itself writing with this link (the pair press's primary row,
  * inserted before the guard): that hit is the press's own link, not a
@@ -2217,17 +2217,24 @@ function assertPerformerUnlinked(
     reference.provider,
     reference.id,
   ) as PerformerFollowRow | undefined;
-  const named = S().getPerformerFollowLinkedTo.get(
+  // The linked-to statement has no ORDER BY, and the plan serves the newest
+  // row first — on a pair press that is the row the press itself just
+  // wrote, never an older one. Read every naming row and exempt only the
+  // caller's own, so an older row naming the same performer is never
+  // missed.
+  const named = S().getPerformerFollowLinkedTo.all(
     accountId,
     reference.provider,
     reference.id,
-  ) as PerformerFollowRow | undefined;
+  ) as PerformerFollowRow[];
   if (
     row?.linked_provider != null ||
-    (named != null &&
-      (except == null ||
-        named.provider !== except.provider ||
-        named.external_id !== except.id))
+    named.some(
+      (n) =>
+        except == null ||
+        n.provider !== except.provider ||
+        n.external_id !== except.id,
+    )
   ) {
     throw new AppError(
       409,
@@ -2260,12 +2267,11 @@ export function followPerformer(
     throw new AppError(400, "invalid_field", "performer name is required");
   }
   const d = open();
-  return inTransaction(d, () => {
-    if (linked) assertPerformerUnlinked(accountId, linked);
-    return rowToPerformerFollow(
+  return inTransaction(d, () =>
+    rowToPerformerFollow(
       insertFollowRow(accountId, reference, trimmed, imageUrl, linked),
-    );
-  });
+    ),
+  );
 }
 
 /** One Follow press records the pair: the asked-for row naming its
