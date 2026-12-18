@@ -495,7 +495,17 @@ export function RequestsView() {
             </Link>
           </>
         ) : (
-          "You have not requested anything yet. Find something in the catalog and request it."
+          <>
+            You have not requested anything yet. Find something in the catalog
+            and request it.{" "}
+            <Link
+              href="/?view=titles"
+              prefetch={false}
+              className="text-accent underline"
+            >
+              Browse titles
+            </Link>
+          </>
         )}
       </div>
     );

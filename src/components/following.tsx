@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
+import Link from "next/link";
 import type { CatalogReference, PerformerFollow } from "../lib/contracts.ts";
 import { artSrcSet, imgSrc } from "../lib/contracts.ts";
 import {
@@ -136,7 +137,14 @@ export function FollowingView() {
       ) : follows.length === 0 ? (
         <div className="panel p-8 text-center text-sm text-muted">
           You are not following anyone yet. Open a performer and press Follow —
-          the star on their page — and they will appear here.
+          the star on their page — and they will appear here.{" "}
+          <Link
+            href="/?view=titles"
+            prefetch={false}
+            className="text-accent underline"
+          >
+            Browse titles
+          </Link>
         </div>
       ) : (
         // The same tile as every other performer (PerformerCard): 2:3 art,
