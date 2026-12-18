@@ -51,6 +51,7 @@ import {
 import { importAccounts, recordMovieMerge } from "../src/server/storage.ts";
 import {
   ARTWORK_FETCH_CONCURRENCY,
+  ARTWORK_PENDING_MAX,
   credentialFingerprint,
   expandCatalogTagTerm,
   fetchProviderArtwork,
@@ -2997,6 +2998,91 @@ test("artwork fetch: a global slot cap bounds upstream fetches in flight", async
     assert.ok(
       maxActive <= ARTWORK_FETCH_CONCURRENCY,
       `fixture saw ${maxActive} concurrent artwork fetches, cap is ${ARTWORK_FETCH_CONCURRENCY}`,
+    );
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("artwork fetch: pending gate+slot waiters are capped; overflow refuses with artwork_overloaded", async () => {
+  // VELV-389: while a slow host holds every slot, each new distinct miss
+  // parks a live client request in the waiters queue. The pending bound
+  // sheds the overflow with a named 503 so the browser keeps its stale
+  // image; the admitted misses still all complete once the host recovers.
+  let release = false;
+  let upstreamCount = 0;
+  const fixture = await startFixture((_req, res) => {
+    upstreamCount++;
+    // Hold the first responses open: no slot turns over, so every later
+    // distinct miss stays in the pending queue for the whole test.
+    if (!release) return;
+    sendBytes(res, 200, PNG_BYTES, "image/png");
+  });
+  try {
+    // One synchronous launch round: every call takes its pending seat
+    // before its first await and no microtask runs mid-loop, so the 16
+    // holders still sit on their seats when the queued batch fires. The
+    // bound admits 64 pending misses (holders + queue), the rest refuse.
+    const holders = Array.from(
+      { length: ARTWORK_FETCH_CONCURRENCY },
+      (_, i) => {
+        const p = fetchProviderArtwork(`${fixture.origin}/held/${i}`);
+        p.catch(() => {}); // red-run cleanup: a discarded fetch must not crash the file
+        return p;
+      },
+    );
+    const queued = Array.from(
+      { length: ARTWORK_PENDING_MAX - ARTWORK_FETCH_CONCURRENCY },
+      (_, i) => {
+        const p = fetchProviderArtwork(`${fixture.origin}/held/q/${i}`);
+        p.catch(() => {});
+        return p;
+      },
+    );
+    const overflow = Array.from({ length: 8 }, (_, i) =>
+      fetchProviderArtwork(`${fixture.origin}/held/x/${i}`).then(
+        (entry) => ({ ok: true as const, entry }),
+        (err: unknown) => ({ ok: false as const, err }),
+      ),
+    );
+    // Red-run guard: unfixed code leaves the overflow queued forever with no
+    // failure signal to await, so only wall clock can prove the refusal.
+    // The green path settles first; unref keeps the idle timer from holding
+    // the event loop open after the test ends.
+    const { promise: guard, reject: failOverflow } =
+      Promise.withResolvers<never>();
+    const timer = setTimeout(
+      () =>
+        failOverflow(new Error("overflow calls neither completed nor refused")),
+      4000,
+    );
+    timer.unref();
+    const settled = await Promise.race([Promise.all(overflow), guard]);
+    const refused = settled.filter((s) => !s.ok);
+    assert.equal(
+      refused.length,
+      8,
+      "every call beyond the pending bound must be refused",
+    );
+    for (const s of refused) {
+      assertProviderError(s.err, 503, "artwork_overloaded");
+    }
+    assert.ok(
+      upstreamCount <= ARTWORK_FETCH_CONCURRENCY,
+      `refused calls must not dispatch upstream (saw ${upstreamCount})`,
+    );
+
+    // Drain: the held slots and the queued misses all complete in order.
+    release = true;
+    const drained = await Promise.all([...holders, ...queued]);
+    assert.ok(
+      drained.every((e) => e.contentType === "image/png"),
+      "every admitted fetch must complete with the image",
+    );
+    assert.equal(
+      upstreamCount,
+      ARTWORK_PENDING_MAX,
+      "the queue must drain through upstream, not shed admitted waiters",
     );
   } finally {
     await fixture.close();

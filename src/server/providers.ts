@@ -165,12 +165,25 @@ const artworkInFlight = new Map<
 // deployment shows a host starving another.
 export const ARTWORK_FETCH_CONCURRENCY = 16;
 const artworkSlots = { active: 0, waiters: [] as (() => void)[] };
-async function withArtworkSlot<T>(run: () => Promise<T>): Promise<T> {
+// Pending bound for the queue those slots back (VELV-389): while a slow CDN
+// host holds the slots, every new distinct miss parks a live client request
+// in artworkSlots.waiters (gated hosts first in the dispatch wait), and the
+// per-account miss lane bounds arrivals, not stack depth — several accounts
+// plus hovering can pile up hundreds of waiters during a provider slowdown.
+// The bound counts pure queue: the seat is taken at gate entry and released
+// at slot admission, so in-flight fetches never hold one.
+export const ARTWORK_PENDING_MAX = 64;
+let artworkPending = 0;
+async function withArtworkSlot<T>(
+  run: () => Promise<T>,
+  onAdmitted?: () => void,
+): Promise<T> {
   while (artworkSlots.active >= ARTWORK_FETCH_CONCURRENCY) {
     const { promise, resolve } = Promise.withResolvers<void>();
     artworkSlots.waiters.push(resolve);
     await promise;
   }
+  onAdmitted?.();
   artworkSlots.active += 1;
   try {
     return await run();
@@ -183,13 +196,31 @@ async function withArtworkSlot<T>(run: () => Promise<T>): Promise<T> {
 // Runs run() after the origin's bounded dispatch wait (gated hosts only;
 // ungated hosts resolve at once), so the wait holds no artwork slot
 // (VELV-369): a TPDB poster burst queues on its own provider gate while
-// another provider's artwork keeps its slots.
+// another provider's artwork keeps its slots. The pending seat covers both
+// waits and is taken before the first await, so admission is exact under
+// the single-threaded event loop.
 async function withArtworkGate<T>(
   origin: string,
   run: () => Promise<T>,
 ): Promise<T> {
-  await waitForProviderDispatch(origin);
-  return withArtworkSlot(run);
+  if (artworkPending >= ARTWORK_PENDING_MAX) {
+    throw new AppError(
+      503,
+      "artwork_overloaded",
+      "Too many artwork fetches are pending; retry shortly.",
+    );
+  }
+  artworkPending += 1;
+  let seated = true;
+  try {
+    await waitForProviderDispatch(origin);
+    return await withArtworkSlot(run, () => {
+      seated = false;
+      artworkPending -= 1;
+    });
+  } finally {
+    if (seated) artworkPending -= 1;
+  }
 }
 
 /** Test seam: the suite reuses one fixture upstream per file; tests reset
