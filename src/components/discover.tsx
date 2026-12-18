@@ -365,7 +365,7 @@ function MoreTile({ shelf }: { shelf: Shelf }) {
           <span className="discovery-more-go">
             <Icon name="arrow-right" />
           </span>
-          <span className="discovery-more-label">See More</span>
+          <span className="discovery-more-label">See more</span>
         </span>
       </Link>
     </div>
