@@ -42,8 +42,8 @@ export function settingsSectionForHash(hash: string): SettingsSection {
   return "connections";
 }
 
-export const CREDENTIAL_SAVED_NOTICE = "Credential saved.";
-export const CREDENTIAL_CLEARED_NOTICE =
+const CREDENTIAL_SAVED_NOTICE = "Credential saved.";
+const CREDENTIAL_CLEARED_NOTICE =
   "Stored credential cleared. Environment settings apply.";
 
 /** What one Save click on a credential editor does, decided before any
@@ -59,7 +59,7 @@ export const CREDENTIAL_CLEARED_NOTICE =
  * - with nothing configured the blank editor is the setup path, so the
  *   decision is "ask": the editor stays open and the message names the
  *   missing field. */
-export type CredentialSaveDecision =
+type CredentialSaveDecision =
   | { action: "save"; value: string; notice: string }
   | { action: "cancel" }
   | { action: "ask"; message: string };

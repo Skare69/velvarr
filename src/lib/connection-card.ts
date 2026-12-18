@@ -22,7 +22,7 @@ export type ConnectionStatus = {
   error?: { code: string; message: string };
 };
 
-export type ConnectionCardState = {
+type ConnectionCardState = {
   status: ConnectionStatus | null;
   checking: boolean;
   checkError: string | null;

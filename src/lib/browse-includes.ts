@@ -203,7 +203,7 @@ export function resolveIncludeCriteria(
  * inline plan objects). `localInclude` carries only the free-text terms
  * that re-check locally: uuid-less anchored chips and every other local
  * filter keep the hard 422, so they never enter it. */
-export type SoftCeilingPlan = {
+type SoftCeilingPlan = {
   localInclude: readonly unknown[];
   freeTextNative: boolean;
   /** True when the stream fans out one all-of criterion per fanout id: the

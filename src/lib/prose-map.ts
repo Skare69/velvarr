@@ -31,7 +31,7 @@ import {
   type SortKey,
 } from "./sorts.ts";
 
-export type ProseNoteCode =
+type ProseNoteCode =
   | "not_in_text"
   | "not_a_filter"
   | "unclear"

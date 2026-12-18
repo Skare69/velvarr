@@ -38,7 +38,7 @@ export function judgmentEditorSettings(
   };
 }
 
-export type JudgmentCheck =
+type JudgmentCheck =
   | { state: "checking" }
   | { state: "connected"; provider: JudgmentProvider }
   | { state: "failed"; message: string };
@@ -76,9 +76,9 @@ export type JudgmentEditorAction =
           };
     };
 
-export const SAVED_NOTICE = "Settings saved.";
+const SAVED_NOTICE = "Settings saved.";
 /** The save notice when the effective provider is "none": no probe runs. */
-export const SAVED_OFF_NOTICE = "Settings saved. Exact names only is active.";
+const SAVED_OFF_NOTICE = "Settings saved. Exact names only is active.";
 
 export function initJudgmentEditor(): JudgmentEditor {
   const settings: JudgmentSettings = {
