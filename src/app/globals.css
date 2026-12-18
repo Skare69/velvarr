@@ -8,15 +8,21 @@
  * Key colour: #ef3483 = oklch(63.7% 0.226 1.08). Measured WCAG ratios:
  *   ink/canvas 17.3   muted/canvas 10.2   accent-text/canvas 10.0
  *   accent/canvas 5.0 (shape, needs 3)    accent-ink/accent 4.8 (text, needs 4.5)
+ *   edge/canvas 3.9 (shape, needs 3)      edge/raised 3.0 (shape, needs 3)
  *
  * The neutrals sit at hue 325, rotated off the key hue: at the key's own hue a
  * dark neutral reads brown rather than plum. Chroma stays under 0.04 so
- * artwork, not the chrome, carries the colour. */
+ * artwork, not the chrome, carries the colour.
+ *
+ * The edge tone is a floor, not a taste pick: 55% is the first tone whose
+ * 1px hairline holds WCAG 1.4.11's 3:1 against both neighbours, the canvas
+ * and a raised control. Hover mixes it toward ink; focus switches to the
+ * accent. */
 @theme {
   --color-canvas: oklch(17% 0.022 325);
   --color-panel: oklch(22.5% 0.028 325);
   --color-raised: oklch(27.5% 0.034 325);
-  --color-edge: oklch(38% 0.04 325);
+  --color-edge: oklch(55% 0.04 325);
   --color-ink: oklch(96.5% 0.006 325);
   --color-muted: oklch(80% 0.022 325);
 

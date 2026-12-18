@@ -10,7 +10,7 @@ colors:
   plum-canvas: "oklch(17% 0.022 325)"
   plum-panel: "oklch(22.5% 0.028 325)"
   plum-raised: "oklch(27.5% 0.034 325)"
-  plum-edge: "oklch(38% 0.04 325)"
+  plum-edge: "oklch(55% 0.04 325)"
   parchment-ink: "oklch(96.5% 0.006 325)"
   plum-muted: "oklch(80% 0.022 325)"
   mint-result: "oklch(86% 0.14 159.2)"
@@ -86,12 +86,12 @@ components:
 
 **Creative North Star: "The Midnight Lobby."** Velvarr is a plum-dark room where the only light comes from the artwork on the walls. The magenta marquee marks every action; UI is architecture — quiet panels, measured tones, nothing brighter than the posters. Chrome chroma stays under 0.04 on hue 325 so artwork, not the interface, carries the color.
 
-The system is Material-3 in its science and Seerr in its grammar: every color is a tone of one key color (`#ef3483` = oklch(63.7% 0.226 1.08)), lightness distances are the contrast mechanism (tone gap 50 for small text, 40 for large), and every pair is measured against WCAG (ink/canvas 17.3:1, muted/canvas 10.2:1, accent-text/canvas 10.0:1, accent/canvas 5.0:1 as shape, accent-ink/accent 4.8:1 as text). Neutrals rotate off the key hue to 325 because at the key's own hue a dark neutral reads brown, not plum.
+The system is Material-3 in its science and Seerr in its grammar: every color is a tone of one key color (`#ef3483` = oklch(63.7% 0.226 1.08)), lightness distances are the contrast mechanism (tone gap 50 for small text, 40 for large), and every pair is measured against WCAG (ink/canvas 17.3:1, muted/canvas 10.2:1, accent-text/canvas 10.0:1, accent/canvas 5.0:1 as shape, accent-ink/accent 4.8:1 as text, edge/canvas 3.9:1 and edge/raised 3.0:1 as the control-edge hairline at the WCAG 1.4.11 shape floor). Neutrals rotate off the key hue to 325 because at the key's own hue a dark neutral reads brown, not plum.
 
 ## Colors
 
 - **Marquee Magenta** `{colors.marquee-magenta}` — the one voice. Intent only: primary actions, focus rings, hover borders, selection. Its family: hover (lighter tone), ink (text on the fill), text (magenta for small text on dark, since the raw key is 4.1:1 — fine for shapes, short of text), soft (tinted surface).
-- **Plum ramp** `{colors.plum-canvas}` → `{colors.plum-panel}` → `{colors.plum-raised}` → `{colors.plum-edge}` — the architecture: page, surface, raised control, 1px edge. Separation is tone distance plus the edge hairline, never shadow.
+- **Plum ramp** `{colors.plum-canvas}` → `{colors.plum-panel}` → `{colors.plum-raised}` → `{colors.plum-edge}` — the architecture: page, surface, raised control, 1px edge. Separation is tone distance plus the edge hairline, never shadow. The edge tone is a floor, not a taste pick: 55% is the first lightness whose hairline holds WCAG 1.4.11's 3:1 against both neighbours, the canvas (3.9:1) and a raised control (3.0:1).
 - **Parchment Ink** `{colors.parchment-ink}` / **Plum Muted** `{colors.plum-muted}` — text and secondary text.
 - Status hues, spoken only by status: **Mint Result** (`ok`, availability/approval, with darker `ok-fill`), **Signal Info** (`info`, work in flight), **Ember Danger** (`danger`). Request statuses (requested/approved/available/declined/processing/paused) derive from these families so the poster badge and the request chip can never drift apart.
 
