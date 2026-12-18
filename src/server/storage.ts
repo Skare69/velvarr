@@ -1,7 +1,7 @@
 import {
   createCipheriv,
   createDecipheriv,
-  createHash,
+  createHmac,
   randomBytes,
   randomUUID,
 } from "node:crypto";
@@ -1101,8 +1101,12 @@ function decryptString(key: Buffer, blob: Buffer): string {
   }
 }
 
+// Keyed with VELVARR_SECRET_KEY (CodeQL js/insufficient-password-hash): the
+// raw token is 256 bits of randomBytes output, so a salt would add nothing;
+// the key instead removes the offline-verify path for a database-only leak.
+// Rotating the key therefore invalidates every issued session (re-login).
 function hashToken(raw: string): string {
-  return createHash("sha256").update(raw, "utf8").digest("hex");
+  return createHmac("sha256", loadKey()).update(raw, "utf8").digest("hex");
 }
 
 function rowToAccount(row: AccountRow): Account {

@@ -3,7 +3,7 @@ import test, { after } from "node:test";
 import fc from "fast-check";
 import {
   createCipheriv,
-  createHash,
+  createHmac,
   randomBytes,
   randomUUID,
 } from "node:crypto";
@@ -259,7 +259,13 @@ test("sessions survive restart encrypted; wrong key refuses without data loss; r
     () => storage.getConfig(),
     (e: { code: string }) => e.code === "secret_key_mismatch",
   );
-  assert.throws(() => storage.getSession(userGrant.token));
+  // The token hash is keyed, so under another key the row itself no longer
+  // resolves: the session reads as gone instead of failing at decrypt.
+  assert.equal(
+    storage.getSession(userGrant.token),
+    null,
+    "a session issued under another key must not resolve after a key change",
+  );
 
   process.env.VELVARR_SECRET_KEY = KEY_A;
   assert.equal(
@@ -1207,9 +1213,14 @@ function encryptForTest(plaintext: string): Buffer {
   return Buffer.concat([iv, cipher.getAuthTag(), ct]);
 }
 
-/** Mirrors storage's hashToken, to fabricate and inspect session rows. */
+/** Mirrors storage's hashToken (keyed), to fabricate and inspect session rows. */
 function tokenHash(raw: string): string {
-  return createHash("sha256").update(raw, "utf8").digest("hex");
+  return createHmac(
+    "sha256",
+    Buffer.from(process.env.VELVARR_SECRET_KEY ?? "", "hex"),
+  )
+    .update(raw, "utf8")
+    .digest("hex");
 }
 
 function movieDetail(overrides?: Partial<CatalogDetail>): CatalogDetail {
