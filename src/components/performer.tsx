@@ -19,6 +19,7 @@ import {
   ClampedText,
   Icon,
   ItemImage,
+  focusOnMount,
   messageOf,
   MovieCard,
   PerformerCard,
@@ -1660,7 +1661,14 @@ export function PerformerView({ reference }: { reference: CatalogReference }) {
                   sizes="(max-width: 639px) 160px, 192px"
                 />
                 <div className="min-w-0">
-                  <h2 className="page-title performer-title">
+                  {/* Focus lands here when the page mounts (focusOnMount):
+                    the pushed link that opened her unmounted with the focus
+                    on it, and the heading announces the new context. */}
+                  <h2
+                    ref={focusOnMount}
+                    tabIndex={-1}
+                    className="page-title performer-title"
+                  >
                     {d.title}
                     <GenderMark gender={d.person?.gender} />
                   </h2>

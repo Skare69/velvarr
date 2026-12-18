@@ -1123,6 +1123,17 @@ export function detailHref(media: CatalogReference): string {
   return `/?${qs}`;
 }
 
+/** A ref callback that takes keyboard focus when the element mounts. A detail
+ * page opened from a pushed link replaces the focused link, so focus would
+ * fall back to document.body and Tab would restart from the page top; the
+ * focused heading announces the new context and gives Tab a sensible origin.
+ * Pair it with tabIndex={-1} so the heading stays out of the Tab order.
+ * (CatalogDetailView does the same for movie/scene pages by focusing its
+ * container, so it can also restore focus on close.) */
+export function focusOnMount<T extends HTMLElement>(el: T | null): void {
+  el?.focus();
+}
+
 /** A surface change that first clears every existing param, then applies
  * `updates` — the search and view-switch contract, written once. */
 export function setParamsClearing(
