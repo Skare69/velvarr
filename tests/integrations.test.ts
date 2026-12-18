@@ -33,6 +33,7 @@ import {
   adminWhisparr,
   providerCheckFailure,
 } from "../src/app/api/[...path]/routes/admin.ts";
+import { verifySetupSelection } from "../src/app/api/[...path]/routes/auth.ts";
 import type { AuthContext } from "../src/app/api/[...path]/admission.ts";
 import { getWhisparrStatus } from "../src/server/whisparr.ts";
 import type { IntegrationConfig, LibraryItem } from "../src/lib/contracts.ts";
@@ -700,6 +701,26 @@ test("listUsers uses the integration key and skips malformed rows", async () => 
   );
 });
 
+test("listUsers rejects a non-array user list instead of reading it as empty", async () => {
+  await withFixture(
+    (req, res) => {
+      if (pathOf(req.url ?? "") === "/users")
+        return sendJson(res, 200, { Users: [], TotalRecordCount: 0 });
+      sendJson(res, 404, {});
+    },
+    async (fx) => {
+      await assert.rejects(
+        listUsers(jellyfinConfig(fx.origin, [])),
+        (err) =>
+          err instanceof AppError &&
+          err.status === 502 &&
+          err.code === "upstream_bad_response" &&
+          err.message === "Jellyfin returned an unexpected user/library list.",
+      );
+    },
+  );
+});
+
 // --- libraries and items ---
 
 test("listLibraries keeps only movie/video/mixed views with canonical ids", async () => {
@@ -749,6 +770,56 @@ test("listLibraries never turns an upstream outage into an empty library", async
       await assert.rejects(
         listLibraries(jellyfinConfig(fx.origin, []), TOKEN),
         appError(502, "upstream_unavailable"),
+      );
+    },
+  );
+});
+
+test("listLibraries rejects a Views payload without an Items list", async () => {
+  await withFixture(
+    (req, res) => {
+      const path = pathOf(req.url ?? "");
+      if (path === "/users/me") return sendJson(res, 200, ME);
+      if (path === `/users/${ME_ID}/views`)
+        return sendJson(res, 200, { TotalRecordCount: 3 });
+      sendJson(res, 404, {});
+    },
+    async (fx) => {
+      await assert.rejects(
+        listLibraries(jellyfinConfig(fx.origin, []), TOKEN),
+        appError(502, "upstream_bad_response"),
+      );
+    },
+  );
+});
+
+// A malformed /Users answer must surface as an upstream fault at setup,
+// not as identity_mismatch: authentication succeeded, so the selected
+// user was found — the inventory itself was unparseable.
+test("setup reports an unparseable user list as upstream_bad_response, not identity_mismatch", async () => {
+  await withFixture(
+    (req, res) => {
+      const path = pathOf(req.url ?? "");
+      if (req.method === "POST" && path === "/users/authenticatebyname")
+        return sendJson(res, 200, { User: ME, AccessToken: TOKEN });
+      if (path === "/system/info/public")
+        return sendJson(res, 200, {
+          Id: dashed(SERVER_ID),
+          ServerName: "jax",
+        });
+      if (path === "/users") return sendJson(res, 200, {});
+      sendJson(res, 404, {});
+    },
+    async (fx) => {
+      await assert.rejects(
+        verifySetupSelection({
+          username: "bob",
+          password: "secret",
+          jellyfinUrl: fx.origin,
+          jellyfinExternalUrl: `${fx.origin}/jf`,
+          jellyfinApiKey: ADMIN_KEY,
+        }),
+        appError(502, "upstream_bad_response"),
       );
     },
   );

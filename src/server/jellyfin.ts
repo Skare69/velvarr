@@ -291,8 +291,18 @@ export async function listUsers(
       service: "jellyfin",
     },
   );
+  // A non-array body is an unparseable inventory, not an empty one:
+  // presenting it as [] turns the fault into a misleading
+  // identity_mismatch at setup.
+  if (!Array.isArray(users)) {
+    throw new AppError(
+      502,
+      "upstream_bad_response",
+      "Jellyfin returned an unexpected user/library list.",
+    );
+  }
   const out: ExternalUser[] = [];
-  for (const dto of Array.isArray(users) ? users : []) {
+  for (const dto of users) {
     try {
       out.push(mapUser(dto));
     } catch {
@@ -317,9 +327,16 @@ export async function listLibraries(
       service: "jellyfin",
     },
   );
+  if (!Array.isArray(views?.Items)) {
+    throw new AppError(
+      502,
+      "upstream_bad_response",
+      "Jellyfin returned an unexpected user/library list.",
+    );
+  }
   const seen = new Set<string>();
   const out: Library[] = [];
-  for (const dto of views?.Items ?? []) {
+  for (const dto of views.Items) {
     const collectionType = dto?.CollectionType ?? "";
     if (collectionType && LIBRARY_COLLECTION_TYPES[collectionType] !== true)
       continue;
