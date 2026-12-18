@@ -2199,6 +2199,44 @@ function insertFollowRow(
   return S().getPerformerFollow.get(id) as PerformerFollowRow;
 }
 
+/** One performer is one identity: her own row must not already name a
+ * counterpart, and no second row may already name her. The shared guard
+ * every link writer answers to — the merge writer and both follow writers
+ * call it inside their transaction, so a refusal rolls the whole press
+ * back and leaves no half-recorded pair. `except` names the row the
+ * caller is itself writing with this link (the pair press's primary row,
+ * inserted before the guard): that hit is the press's own link, not a
+ * second identity, so it does not fire the guard. */
+function assertPerformerUnlinked(
+  accountId: string,
+  reference: CatalogReference,
+  except?: CatalogReference,
+): void {
+  const row = S().getPerformerFollowByRef.get(
+    accountId,
+    reference.provider,
+    reference.id,
+  ) as PerformerFollowRow | undefined;
+  const named = S().getPerformerFollowLinkedTo.get(
+    accountId,
+    reference.provider,
+    reference.id,
+  ) as PerformerFollowRow | undefined;
+  if (
+    row?.linked_provider != null ||
+    (named != null &&
+      (except == null ||
+        named.provider !== except.provider ||
+        named.external_id !== except.id))
+  ) {
+    throw new AppError(
+      409,
+      "already_linked",
+      "one of these entries is already merged with another performer",
+    );
+  }
+}
+
 /** Records one account's performer follow. Admission is read from the current
  * stored account, never from a caller-supplied stale Account. `linked` is the
  * same performer on the other provider, resolved by the caller from published
@@ -2222,11 +2260,12 @@ export function followPerformer(
     throw new AppError(400, "invalid_field", "performer name is required");
   }
   const d = open();
-  return inTransaction(d, () =>
-    rowToPerformerFollow(
+  return inTransaction(d, () => {
+    if (linked) assertPerformerUnlinked(accountId, linked);
+    return rowToPerformerFollow(
       insertFollowRow(accountId, reference, trimmed, imageUrl, linked),
-    ),
-  );
+    );
+  });
 }
 
 /** One Follow press records the pair: the asked-for row naming its
@@ -2271,6 +2310,13 @@ export function followPerformerPair(
       ),
     );
     if (counterpart) {
+      // One identity, one link: a counterpart already named by another row,
+      // or already naming one, must not take this press's link too. The
+      // refusal rolls the row written above back inside this transaction,
+      // so the route's error is honest and a retry starts clean. It sits
+      // after the primary insert, so a re-press on the followed performer
+      // keeps its already_following answer.
+      assertPerformerUnlinked(accountId, counterpart.reference, reference);
       try {
         insertFollowRow(
           accountId,
@@ -2535,36 +2581,10 @@ export function mergePerformerFollows(
     }
     // One row, one identity: a side already merged away, or already named by
     // a third row, must not be silently rewritten into a second identity.
-    if (
-      survivorRow.linked_provider != null ||
-      absorbedRow.linked_provider != null
-    ) {
-      throw new AppError(
-        409,
-        "already_linked",
-        "one of these entries is already merged with another performer",
-      );
-    }
-    // By the check above neither row of the pair links out, so any hit here
-    // is a genuine third row naming one of them.
-    if (
-      S().getPerformerFollowLinkedTo.get(
-        accountId,
-        survivor.provider,
-        survivor.id,
-      ) ||
-      S().getPerformerFollowLinkedTo.get(
-        accountId,
-        absorbed.provider,
-        absorbed.id,
-      )
-    ) {
-      throw new AppError(
-        409,
-        "already_linked",
-        "one of these entries is already merged with another performer",
-      );
-    }
+    // The shared guard fires on either side; the auto-followed rows above
+    // roll back with the 409.
+    assertPerformerUnlinked(accountId, survivor);
+    assertPerformerUnlinked(accountId, absorbed);
     S().updatePerformerFollowLink.run(
       absorbed.provider,
       absorbed.id,
