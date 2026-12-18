@@ -23,6 +23,7 @@ import {
   performerTagJump,
   referrerIsSameOrigin,
 } from "../src/lib/contracts.ts";
+import { api } from "../src/lib/api.ts";
 
 const PAGE_TPDB: CatalogReference = {
   provider: "tpdb",
@@ -362,4 +363,52 @@ test("referrerIsSameOrigin accepts only same-origin referrers", () => {
     false,
   );
   assert.equal(referrerIsSameOrigin("not a url", "https://app.example"), false);
+});
+
+// --- api(): a body keeps the caller's headers beside the JSON default ---
+
+// Stubbed global fetch: records the outgoing init, answers 200 with JSON so
+// api() takes the success path (no 401 event, no window access).
+function stubFetch(seen: RequestInit[]): typeof fetch {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    seen.push(init ?? {});
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  return original;
+}
+
+test("api() sends caller headers beside content-type when a body is present", async () => {
+  const seen: RequestInit[] = [];
+  const original = stubFetch(seen);
+  try {
+    const out = await api("/echo", {
+      method: "POST",
+      body: JSON.stringify({ ok: true }),
+      headers: { "if-match": "v7", authorization: "Bearer t" },
+    });
+    assert.deepEqual(out, { ok: true });
+  } finally {
+    globalThis.fetch = original;
+  }
+  const sent = new Request("https://velvarr.test/echo", seen[0]);
+  assert.equal(sent.headers.get("if-match"), "v7");
+  assert.equal(sent.headers.get("authorization"), "Bearer t");
+  assert.equal(sent.headers.get("content-type"), "application/json");
+});
+
+test("api() leaves a bodyless init untouched", async () => {
+  const seen: RequestInit[] = [];
+  const original = stubFetch(seen);
+  try {
+    await api("/echo", { method: "GET", headers: { "x-probe": "1" } });
+  } finally {
+    globalThis.fetch = original;
+  }
+  const sent = new Request("https://velvarr.test/echo", seen[0]);
+  assert.equal(sent.headers.get("x-probe"), "1");
+  assert.equal(sent.headers.get("content-type"), null);
 });

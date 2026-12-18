@@ -30,69 +30,18 @@ import type {
   UpdateInfo,
 } from "../lib/contracts.ts";
 import { REQUESTS_CHANGED } from "../lib/approvals.ts";
-import { ApiGetCache, logApiFailure } from "../lib/api-get.ts";
+import { ApiGetCache } from "../lib/api-get.ts";
+import { ApiError, api, messageOf } from "../lib/api.ts";
 import packageJson from "../../package.json" with { type: "json" };
 
 const { version } = packageJson;
 
 /* ---------- API helper ---------- */
 
-export class ApiError extends Error {
-  readonly status: number;
-  readonly code: string;
-
-  constructor(status: number, code: string, message: string) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-    this.code = code;
-  }
-}
-
-export function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : "Something went wrong.";
-}
-
-export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  let res: Response;
-  try {
-    res = await fetch(
-      path,
-      init?.body
-        ? { ...init, headers: { "content-type": "application/json" } }
-        : init,
-    );
-  } catch {
-    throw new ApiError(0, "network", "Cannot reach the Velvarr server.");
-  }
-  const data: unknown =
-    res.status === 204 ? null : await res.json().catch(() => null);
-  if (!res.ok) {
-    const err = (
-      data as {
-        error?: { code?: string; message?: string; details?: unknown };
-      } | null
-    )?.error;
-    const code = err?.code ?? "error";
-    const message = err?.message ?? `Request failed (${res.status}).`;
-    // 401 is the signed-out flow: the event below drives the redirect and
-    // /api/me answers it on every anonymous load, so it logs nothing. Every
-    // other rejection logs its diagnosis (VELV-167): request, status, code.
-    if (res.status !== 401)
-      logApiFailure(
-        init?.method ?? "GET",
-        path,
-        res.status,
-        code,
-        message,
-        err?.details,
-      );
-    if (res.status === 401)
-      window.dispatchEvent(new Event("velvarr:unauthorized"));
-    throw new ApiError(res.status, code, message);
-  }
-  return data as T;
-}
+// The fetch wrapper lives in src/lib/api.ts so the contract is testable
+// without a React harness (Node type stripping cannot load .tsx; the pin is
+// tests/contracts.test.ts). Components keep importing the names from here.
+export { ApiError, api, messageOf } from "../lib/api.ts";
 
 /* ---------- One GET of server state ---------- */
 
