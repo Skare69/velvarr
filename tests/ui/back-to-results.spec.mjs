@@ -120,9 +120,53 @@ scenario(
     await expect(
       page.getByRole("heading", { name: "Performers", exact: true }),
     ).toBeVisible();
-    await expect(
-      page.getByRole("link", { name: "Jane Doe", exact: true }),
-    ).toBeVisible();
+    await expect(page.getByRole("link", { name: "Jane Doe" })).toBeVisible();
     await shot(page, "back-returned.png");
+  },
+);
+
+scenario(
+  "The browser's own Back to the deep-linked first entry leaves no control",
+  async ({ page }) => {
+    await fakePerformerApi(page);
+    // Deep link straight to the performer: first entry of this document.
+    await page.goto(performerPage);
+    await expect(
+      page.getByRole("heading", { name: "Jane Doe", exact: true }),
+    ).toBeVisible();
+    // Push in-app (sidebar to the Performers list), then the browser's
+    // own Back returns to that first entry — a control there would leave
+    // the app, so it must not appear even though this document pushed.
+    await page
+      .getByRole("navigation", { name: "Main", exact: true })
+      .getByRole("link", { name: "Performers" })
+      .click();
+    await expect(page).toHaveURL(followList);
+    await page.goBack();
+    await expect(page).toHaveURL(performerPage);
+    await expect(
+      page.getByRole("heading", { name: "Jane Doe", exact: true }),
+    ).toBeVisible();
+    await expect(back(page)).toHaveCount(0);
+    await shot(page, "back-first-entry.png");
+  },
+);
+
+scenario(
+  "A reload of an in-app-opened performer keeps the Back control",
+  async ({ page }) => {
+    await fakePerformerApi(page);
+    // Deep link into the app, open the performer in-app, then reload:
+    // the session entries survive the reload, so Back must survive it.
+    await page.goto(followList);
+    await page.getByRole("link", { name: "Jane Doe" }).click();
+    await expect(back(page)).toBeVisible();
+    await page.reload();
+    await expect(page).toHaveURL(performerPage);
+    await expect(
+      page.getByRole("heading", { name: "Jane Doe", exact: true }),
+    ).toBeVisible();
+    await expect(back(page)).toBeVisible();
+    await shot(page, "back-reloaded.png");
   },
 );

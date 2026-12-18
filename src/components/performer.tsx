@@ -48,6 +48,7 @@ import {
   appNavigated,
   backControlVisible,
   mergeTagCounts,
+  navigationBackEvidence,
   performerTagJump,
 } from "../lib/contracts";
 import { useBrowseTo } from "./catalog";
@@ -1585,15 +1586,16 @@ export function PerformerView({ reference }: { reference: CatalogReference }) {
       ? d.sourceUrl
       : undefined;
 
-  // The performer page is entered with a pushed history entry, so Back returns
-  // to the results that led here. Shown when this document navigated in-app
-  // at least once (the marker survives router.push, which document.referrer
-  // never sees), or when this document was plainly loaded from a Velvarr URL
-  // — a deep link never offers a control that leaves the app.
-  // referrerIsSameOrigin compares parsed origins, never a prefix substring.
+  // Position evidence decides when the Navigation API answers: Back follows
+  // the history position (the document entry before this one), which the
+  // document-wide push flag cannot see. The flag applies only on browsers
+  // without the API; its limits (position-blind, reload-reset) live on its
+  // own comment. referrerIsSameOrigin compares parsed origins, never a
+  // prefix substring.
   const canGoBack =
     typeof window !== "undefined" &&
     backControlVisible(
+      navigationBackEvidence(),
       appNavigated(),
       document.referrer,
       window.location.origin,

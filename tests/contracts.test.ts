@@ -22,6 +22,7 @@ import {
   mergeTagCounts,
   performerTagJump,
   referrerIsSameOrigin,
+  navigationBackEvidence,
   backControlVisible,
 } from "../src/lib/contracts.ts";
 import { api } from "../src/lib/api.ts";
@@ -414,35 +415,97 @@ test("api() leaves a bodyless init untouched", async () => {
   assert.equal(sent.headers.get("content-type"), null);
 });
 
-// --- backControlVisible: in-app navigation, not the load-time referrer ---
+// --- backControlVisible: position evidence, fallback flag, load referrer ---
 
-test("backControlVisible: an in-app push offers Back even with an empty referrer", () => {
-  // The fixed bug: deep link into the app (empty referrer), then open a
-  // performer in-app. document.referrer still names the load-time document,
-  // so the referrer-only check hid a control whose history.back() worked.
-  assert.equal(backControlVisible(true, "", "https://app.example"), true);
-  // A foreign load-time referrer cannot unsay an in-app push: Back stays.
+test("backControlVisible: Navigation API present decides by position, reload-safe", () => {
+  // The fixed bug: deep link into the app, then open a performer in-app.
+  // The entry before this one belongs to this document, so Back shows.
   assert.equal(
-    backControlVisible(true, "https://other.example/", "https://app.example"),
+    backControlVisible(
+      { available: true, previousSameDocument: true },
+      false,
+      "",
+      "https://app.example",
+    ),
     true,
+  );
+  // Position beats the flag: back() from the initial deep-linked entry
+  // would leave the app, so no control — the flag says true but cannot
+  // know the position, and the API answered.
+  assert.equal(
+    backControlVisible(
+      { available: true, previousSameDocument: false },
+      true,
+      "",
+      "https://app.example",
+    ),
+    false,
   );
 });
 
-test("backControlVisible: no in-app push keeps the plain-load referrer rule", () => {
-  // Fresh load with no referrer: Back would leave the app.
-  assert.equal(backControlVisible(false, "", "https://app.example"), false);
-  // Fresh load from a foreign site: same.
-  assert.equal(
-    backControlVisible(false, "https://other.example/", "https://app.example"),
-    false,
-  );
-  // Plain load from this app itself (a reload mid-app): Back stays in it.
+test("backControlVisible: with the API present, the plain-load referrer branch still applies", () => {
+  // First entry of the document, loaded through a full-page navigation
+  // from the app itself (load-time referrer): back() returns to the app.
   assert.equal(
     backControlVisible(
+      { available: true, previousSameDocument: false },
       false,
       "https://app.example/?view=titles",
       "https://app.example",
     ),
     true,
   );
+  // Deep link: first entry, empty referrer — no control, flag or not.
+  assert.equal(
+    backControlVisible(
+      { available: true, previousSameDocument: false },
+      true,
+      "",
+      "https://app.example",
+    ),
+    false,
+  );
+  // A foreign load-time referrer cannot unsay an in-app push whose
+  // previous entry is in this document (precedence, other direction).
+  assert.equal(
+    backControlVisible(
+      { available: true, previousSameDocument: true },
+      false,
+      "https://other.example/",
+      "https://app.example",
+    ),
+    true,
+  );
+});
+
+test("backControlVisible: without the Navigation API, the flag is the fallback with its limits", () => {
+  // An in-app push offers Back even with an empty referrer.
+  assert.equal(
+    backControlVisible({ available: false }, true, "", "https://app.example"),
+    true,
+  );
+  // No in-app push and a foreign referrer: Back would leave the app.
+  assert.equal(
+    backControlVisible(
+      { available: false },
+      false,
+      "https://other.example/",
+      "https://app.example",
+    ),
+    false,
+  );
+  // No in-app push, plain load from this app: Back stays in it.
+  assert.equal(
+    backControlVisible(
+      { available: false },
+      false,
+      "https://app.example/?view=titles",
+      "https://app.example",
+    ),
+    true,
+  );
+});
+
+test("navigationBackEvidence answers unavailable without a window (SSR guard)", () => {
+  assert.equal(navigationBackEvidence().available, false);
 });
