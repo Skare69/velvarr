@@ -104,11 +104,50 @@ export function appNavigated(): boolean {
   return appNavigatedInDocument;
 }
 
-/** The Back control shows when an in-app back target plausibly exists: an
- * in-app push in this document, or a plain load from a same-origin URL
- * (a reload mid-app — referrer then names this app and Back stays in it).
- * Pure so both halves stay testable; the live read is
- * `backControlVisible(appNavigated(), document.referrer, location.origin)`. */
+/** Position evidence for the Back control, read from the Navigation API.
+ * `previousSameDocument` answers the real question — does history.back()
+ * reach an entry of this app document? — per history position, and it
+ * survives a reload (session entries persist across one). `available: true`
+ * means the API answered, even when no earlier entry exists; only then may
+ * the caller trust the answer over the fallback flag. Structural types: the
+ * DOM lib here may not carry the Navigation API. */
+export type NavigationBackEvidence =
+  { available: true; previousSameDocument: boolean } | { available: false };
+
+export function navigationBackEvidence(): NavigationBackEvidence {
+  if (typeof window === "undefined") return { available: false };
+  // Structural cast, named: this DOM lib may not declare the Navigation API.
+  const nav = (
+    window as {
+      navigation?: {
+        currentEntry?: { index?: number };
+        entries?: () => { sameDocument?: boolean }[];
+      };
+    }
+  ).navigation;
+  if (!nav || typeof nav.entries !== "function" || !nav.currentEntry)
+    return { available: false };
+  const index = nav.currentEntry.index;
+  const previous =
+    typeof index === "number" && index > 0
+      ? nav.entries()[index - 1]
+      : undefined;
+  return {
+    available: true,
+    previousSameDocument: previous?.sameDocument === true,
+  };
+}
+
+/** The Back control shows when history.back() plausibly stays in the app:
+ * the previous session entry belongs to this document (position-aware,
+ * reload-safe), or this document was plainly loaded from a same-origin URL
+ * (a full-page navigation from the app itself — the load-time referrer;
+ * a reload only repeats the load-time referrer, so a deep-linked session's
+ * reload never qualifies through it). Where the Navigation API is absent,
+ * fall back to the in-app push flag, whose two limits (position-blind,
+ * reload-reset) the flag's own comment names. Pure so every branch stays
+ * testable; the live read is
+ * `backControlVisible(navigationBackEvidence(), appNavigated(), document.referrer, location.origin)`. */
 export function backControlVisible(
   navigation: NavigationBackEvidence,
   inAppPushed: boolean,
