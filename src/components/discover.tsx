@@ -31,10 +31,12 @@ import {
   type CardStatusKind,
   CardTypeBadge,
   detailParams,
+  EmptyPanel,
   ErrorPanel,
   Icon,
   ItemImage,
   MovieCard,
+  OPEN_PREFERENCES,
   PerformerCard,
   SceneCard,
   PREFERENCES_CHANGED,
@@ -75,6 +77,71 @@ function browseHref(shelf: Pick<Shelf, "browse">): string {
 }
 
 const NOT_CONFIGURED_CODES = ["provider_not_configured", "not_configured"];
+
+/** "A and B" for the searched-provider labels; one label passes through.
+ * At most two providers back a rail today — the join stays honest if a
+ * third ever lands. */
+function providerNames(shelf: Shelf): string {
+  const labels = (shelf.providers ?? []).map(sourceLabel);
+  if (labels.length === 0) return sourceLabel(shelf.source);
+  if (labels.length === 1) return labels[0]!;
+  return `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}`;
+}
+
+/** An empty rail names its cause and the matching next step, never a bare
+ * "Nothing here yet": the source's empty answer names the provider, active
+ * personal hidden tags name the filter and offer the review, a local
+ * surface (requests) says what will fill it. */
+function ShelfEmpty({ shelf }: { shelf: Shelf }) {
+  const role = useSession().account.role;
+  const isStaff = role === "admin" || role === "moderator";
+  if (shelf.kind === "requests") {
+    return (
+      <EmptyPanel
+        message={
+          isStaff
+            ? "No one has requested anything yet."
+            : "You have not requested anything yet — titles you request will appear here."
+        }
+        action={
+          <Link
+            href="/?view=titles"
+            prefetch={false}
+            className="text-accent underline"
+          >
+            Browse titles
+          </Link>
+        }
+      />
+    );
+  }
+  if (shelf.kind === "library") {
+    const label = sourceLabel(shelf.source);
+    return (
+      <EmptyPanel
+        message={`${label} returned no recently added titles — new titles appear here once they are added to your ${label} library.`}
+      />
+    );
+  }
+  const names = providerNames(shelf);
+  if ((shelf.hiddenTagCount ?? 0) > 0) {
+    return (
+      <EmptyPanel
+        message={`Nothing to show — ${names} returned nothing, or your personal hidden tags removed every match.`}
+        action={
+          <button
+            type="button"
+            className="btn"
+            onClick={() => window.dispatchEvent(new Event(OPEN_PREFERENCES))}
+          >
+            Review hidden tags
+          </button>
+        }
+      />
+    );
+  }
+  return <EmptyPanel message={`${names} returned nothing yet.`} />;
+}
 
 /** Where each source is fixed in Settings; Velvarr itself has no card. */
 function settingsAnchor(
@@ -659,11 +726,7 @@ function ShelfSection({
       );
     }
   } else if (!shelf.items || shelf.items.length === 0) {
-    body = (
-      <div className="discovery-shelf-body panel p-4 text-sm text-muted">
-        Nothing here yet.
-      </div>
-    );
+    body = <ShelfEmpty shelf={shelf} />;
   } else {
     const tiles: ReactNode[] = [];
     if (shelf.kind === "facets") {

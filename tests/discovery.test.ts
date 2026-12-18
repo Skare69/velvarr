@@ -1029,6 +1029,10 @@ test("a clean facet build writes the documented facets key", async () => {
           shelves.map((s) => s.items!.map((t) => (t as FacetItem).name)),
           [["Clean Probe Studios"], ["Probe Genre"]],
         );
+        // Both sides of the shared page were searched: an empty facet rail
+        // names both providers, never "Velvarr".
+        for (const shelf of shelves)
+          assert.deepEqual(shelf.providers, ["tpdb", "stashdb"], shelf.id);
         assert.ok(
           getDiscoverCache(
             facetsCacheKey(

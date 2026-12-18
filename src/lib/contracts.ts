@@ -705,6 +705,14 @@ export interface Shelf {
   browse?: { view: string; params: Record<string, string> };
   kind: "catalog" | "library" | "requests" | "facets";
   items?: CatalogDetail[] | LibraryItem[] | RequestListItem[] | FacetItem[];
+  /** The providers whose answers this rail merges — the honest "who was
+   * searched" for an empty rail. Velvarr-sourced merged rails name both
+   * providers, never "Velvarr"; local surfaces (requests) omit it. */
+  providers?: Shelf["source"][];
+  /** The account's personal hidden-tag count shaping this rail. Attached
+   * only to the kinds hidden tags filter (catalog, facets): an empty rail
+   * with active hidden tags may be the filter, not the source. */
+  hiddenTagCount?: number;
   /** Per-source partial-failure evidence; items may coexist with it. */
   errors?: SourceError[];
   /** Pics of the next entries past `items` (≤4) for the rail's See More

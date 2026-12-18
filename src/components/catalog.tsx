@@ -28,6 +28,7 @@ import {
   ItemImage,
   messageOf,
   MovieCard,
+  EmptyPanel,
   OPEN_PREFERENCES,
   providerLabel,
   SceneCard,
@@ -2095,13 +2096,57 @@ export function TitlesView() {
                   {/* Empty is only claimed when no source failed and the
                       merge walk was not capped: the truncation note above
                       is the truth there, and the two claims contradict. */}
-                  {acc.errors.length === 0 && !acc.mergeWalkCapped && (
-                    <div className="panel p-8 text-center text-sm text-muted">
-                      {filterCount > 0
-                        ? "No titles match your filters. Remove a filter, or check excluded and personal hidden tags."
-                        : "Nothing here yet."}
-                    </div>
-                  )}
+                  {acc.errors.length === 0 &&
+                    !acc.mergeWalkCapped &&
+                    // Cause-specific empty states (rule 27): filters active
+                    // name themselves and offer the clear; with no URL
+                    // filters the searched providers are named, and active
+                    // personal hidden tags are said beside them because the
+                    // wire cannot separate "nothing returned" from "all
+                    // matches hidden".
+                    (filterCount > 0 ? (
+                      <EmptyPanel
+                        message="No titles match your filters. Remove a filter, or check excluded and personal hidden tags."
+                        action={
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={clearFilters}
+                          >
+                            Clear filters
+                          </button>
+                        }
+                      />
+                    ) : (
+                      <EmptyPanel
+                        message={`${
+                          type === "movie"
+                            ? providerLabel("tpdb")
+                            : type === "scene"
+                              ? providerLabel("stashdb")
+                              : `${providerLabel("tpdb")} and ${providerLabel("stashdb")}`
+                        } returned no titles.${
+                          hiddenCount > 0
+                            ? " Your personal hidden tags may also be removing matches."
+                            : ""
+                        }`}
+                        action={
+                          hiddenCount > 0 ? (
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() =>
+                                window.dispatchEvent(
+                                  new Event(OPEN_PREFERENCES),
+                                )
+                              }
+                            >
+                              Review hidden tags
+                            </button>
+                          ) : undefined
+                        }
+                      />
+                    ))}
                 </>
               ) : (
                 <>

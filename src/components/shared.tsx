@@ -654,6 +654,25 @@ export function ErrorPanel({
   );
 }
 
+/** One empty state: the shared panel pattern with the cause-specific
+ * message and the optional next-step action. Callers differentiate the
+ * cause (filters active, source empty, nothing yet); the layout stays
+ * one shared shape. */
+export function EmptyPanel({
+  message,
+  action,
+}: {
+  message: ReactNode;
+  action?: ReactNode;
+}) {
+  return (
+    <div className="panel p-8 text-center text-sm text-muted">
+      <p className="m-0">{message}</p>
+      {action !== undefined && <div className="mt-4">{action}</div>}
+    </div>
+  );
+}
+
 export function ForbiddenPanel() {
   return (
     <div className="panel panel-error p-6" role="alert">

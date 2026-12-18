@@ -511,6 +511,9 @@ export async function facetShelf(
     title: shelf === "studios" ? "Studios" : "Genres",
     source: "velvarr",
     kind: "facets",
+    // Both sides of the shared page were searched, whatever each side
+    // returned — the honest "who was searched" for an empty rail.
+    providers: ["tpdb", "stashdb"],
     ...railOf(items, facetPreview),
     browse: { view: "facets", params: { kind: shelf } },
     ...(errors.length > 0 ? { errors } : {}),
@@ -672,7 +675,7 @@ export async function discoveryFacets(
 // { shelf: Shelf | null }; null only for followed-titles with nothing to
 // show. Unknown or not-present ids fail with 404 unknown_shelf.
 type ShelfStub = Pick<Shelf, "id" | "title" | "source" | "kind"> &
-  Partial<Pick<Shelf, "description" | "browse">>;
+  Partial<Pick<Shelf, "description" | "browse" | "providers">>;
 
 export async function discover(ctx: AuthContext): Promise<Response> {
   const stubs = await shelfStubs(ctx);
@@ -703,6 +706,7 @@ function shelfBases(
       description: "Newest TPDB movies and StashDB scenes",
       source: "velvarr",
       kind: "catalog",
+      providers: ["tpdb", "stashdb"],
       browse: {
         view: "titles",
         params: {
@@ -720,6 +724,7 @@ function shelfBases(
       description: "Scene trends from StashDB",
       source: "stashdb",
       kind: "catalog",
+      providers: ["stashdb"],
       browse: {
         view: "titles",
         params: { type: "scene", sort: "trending", direction: "desc" },
@@ -730,6 +735,7 @@ function shelfBases(
       title: "Recently added",
       source: "jellyfin",
       kind: "library",
+      providers: ["jellyfin"],
       browse: { view: "library", params: { sort: "dateAdded" } },
     },
     "velvarr-requests": {
@@ -888,8 +894,16 @@ export async function discoverShelf(
   }
   const prefs = getContentPreferences(ctx.account.id);
   const today = new Date().toISOString().slice(0, 10);
+  const shelf = await buildShelf(id as DiscoverShelfId, ctx, prefs, today);
+  if (shelf === null) return json({ shelf: null });
+  // Hidden tags shape every provider-backed rail, so an empty one may be
+  // the filter rather than the source — the UI needs the count to say so
+  // honestly. Local surfaces (library, requests) never hidden-filter.
   return json({
-    shelf: await buildShelf(id as DiscoverShelfId, ctx, prefs, today),
+    shelf:
+      shelf.kind === "catalog" || shelf.kind === "facets"
+        ? { ...shelf, hiddenTagCount: prefs.hiddenTags.length }
+        : shelf,
   });
 }
 

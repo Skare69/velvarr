@@ -10811,6 +10811,11 @@ interface FixtureShelf {
   /** Per-source partial-failure evidence; coexists with items. */
   errors?: { provider: string; code: string; message: string }[];
   error?: { code: string; message: string };
+  /** Providers whose answers the rail merges — the empty-rail "who was
+   * searched". */
+  providers?: string[];
+  /** The account's hidden-tag count on hidden-filtered kinds. */
+  hiddenTagCount?: number;
   /** See More previews: the next entries past the rail, not loaded. */
   more?: {
     name?: string;
@@ -10947,6 +10952,19 @@ test("discover: mixed new releases, honest trending, facets, grants, not-configu
     assert.ok((shelf.items?.length ?? 0) > 0, `${shelf.id} carries items`);
   }
 
+  // Empty rails name the searched providers (a velvarr-sourced merged rail
+  // names both providers, never "Velvarr"), and only the kinds hidden tags
+  // filter carry the account's hidden-tag count — an empty rail must be
+  // able to name the filter, and a local surface must not imply one.
+  assert.deepEqual(newReleases?.providers, ["tpdb", "stashdb"]);
+  assert.deepEqual(trending?.providers, ["stashdb"]);
+  assert.deepEqual(library?.providers, ["jellyfin"]);
+  assert.deepEqual(requests?.providers, undefined);
+  assert.equal(library?.hiddenTagCount, undefined);
+  assert.equal(requests?.hiddenTagCount, undefined);
+  assert.equal(typeof newReleases?.hiddenTagCount, "number");
+  assert.equal(typeof trending?.hiddenTagCount, "number");
+
   // New releases is genuinely mixed: TPDB movies and StashDB scenes in one
   // velvarr-sourced rail. Membership, not merge order, is the contract.
   assert.equal(newReleases?.source, "velvarr");
@@ -10997,6 +11015,10 @@ test("discover: mixed new releases, honest trending, facets, grants, not-configu
   for (const shelf of [studiosShelf, genresShelf]) {
     assert.equal(shelf?.kind, "facets", String(shelf?.id));
     assert.equal(shelf?.source, "velvarr", String(shelf?.id));
+    // Both sides of the shared page were searched, so an empty facet rail
+    // can name both providers and the account's hidden-tag count.
+    assert.deepEqual(shelf?.providers, ["tpdb", "stashdb"], String(shelf?.id));
+    assert.equal(typeof shelf?.hiddenTagCount, "number", String(shelf?.id));
     // The headline arrows lead to the facet directory overview.
     assert.deepEqual(shelf?.browse, {
       view: "facets",
