@@ -37,7 +37,7 @@ docker compose up -d
 
 On the first visit, enter `VELVARR_SETUP_SECRET` as the setup secret to create the owner account.
 
-**Upgrade:** set the new image tag in `compose.yaml`, then run `docker compose pull && docker compose up -d`.
+**Upgrade:** set the new image tag in `compose.yaml`, then run `docker compose pull && docker compose up -d`. Upgrading to v0.47.0 signs out every account once; sign in again.
 
 **Health:** the container health check reads `/api/status`. If the container is `unhealthy`, `/api/status` failed: Velvarr cannot open `/data`, or the database file is not a Velvarr database or was written by a newer version. Run `docker compose logs velvarr` to see the cause.
 
