@@ -627,7 +627,17 @@ async function requestBounded(
           );
     // Every 429 surfaces here: a direct call, a replay, or the one the
     // solver reported. It arms the host's shared cooldown either way.
-    if (res.status === 429) gate?.retryAfter(res.headers.get("retry-after"));
+    if (res.status === 429) {
+      const retryAfter = res.headers.get("retry-after");
+      console.warn(
+        `[${service}] upstream HTTP 429${
+          retryAfter
+            ? `; retry-after: ${retryAfter}`
+            : "; no retry-after header"
+        }`,
+      );
+      gate?.retryAfter(retryAfter);
+    }
     await requireSuccess(res, service);
     const contentType = (res.headers.get("content-type") ?? "").trim();
     if (
