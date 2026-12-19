@@ -99,6 +99,31 @@ scenario(
 );
 
 scenario(
+  "A slow indexer search counts elapsed seconds, then shows its results",
+  async ({ page, control }) => {
+    // holdReleases parks the /api/releases response, so the section waits
+    // like it does on a slow Prowlarr fan-out. The counter stays hidden for
+    // the first seconds (ELAPSED_SHOWN_FROM_S in src/components/releases.tsx),
+    // then appears and keeps counting; once the response lands, the line is
+    // gone. Regression for a003dda.
+    await openSearch(page, control, { holdReleases: true });
+    const line = releasesSection(page).getByRole("status");
+    await expect(line).toHaveText("Searching your indexers…", {
+      timeout: 2000,
+    });
+    await expect(line).toContainText(/Searching your indexers… \d+ s$/, {
+      timeout: 15000,
+    });
+    // The interval drives the count: the line must keep changing.
+    const counted = await line.textContent();
+    await expect(line).not.toHaveText(counted, { timeout: 5000 });
+    await control({ holdReleases: false });
+    await expect(releasesSection(page).getByRole("status")).toHaveCount(0);
+    await expect(releasesSection(page).locator(".panel")).toHaveCount(2);
+  },
+);
+
+scenario(
   "Grab confirms and sends the release to Whisparr",
   async ({ page, control }) => {
     await openSearch(page, control, {

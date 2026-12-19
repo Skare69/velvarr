@@ -107,7 +107,8 @@ const updateDiscord = () => {
 const heldConfig = new Set(),
   heldPatch = new Set(),
   heldProbe = new Set(),
-  heldBrowse = new Set();
+  heldBrowse = new Set(),
+  heldReleases = new Set();
 // One synthetic TPDB movie row for the browse grid and its card check.
 const browseDetail = (t) => ({
   reference: { provider: "tpdb", kind: "movie", id: t.id },
@@ -210,6 +211,7 @@ const server = http.createServer(async (req, res) => {
         release(heldPatch);
         release(heldProbe);
         release(heldBrowse);
+        release(heldReleases);
       }
       if (update.config) config = update.config;
       Object.assign(mode, update);
@@ -233,6 +235,7 @@ const server = http.createServer(async (req, res) => {
       if (!mode.holdPatch) release(heldPatch);
       if (!mode.holdProbe) release(heldProbe);
       if (!mode.holdBrowseMore) release(heldBrowse);
+      if (!mode.holdReleases) release(heldReleases);
     }
     return json(res, 200, { mode, config, requests, releaseRows });
   }
@@ -354,6 +357,9 @@ const server = http.createServer(async (req, res) => {
     if (path === "/api/releases") {
       const query =
         new URL(req.url, "http://127.0.0.1").searchParams.get("q") ?? "";
+      // holdReleases parks the search response, like a slow Prowlarr
+      // fan-out, until a control call releases it.
+      if (mode.holdReleases) await hold(heldReleases);
       return json(res, 200, releaseSearch(query));
     }
     if (path === "/api/releases/requests" && req.method === "POST") {
