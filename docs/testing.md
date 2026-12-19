@@ -112,6 +112,11 @@ base is the newest release tag and the diff runs against the working tree. With
 a base and an optional head commit the diff runs over that range instead. The
 command prints its chosen base before the run.
 
+The delta run is a review instrument, not a merge bar: it reports the diff's
+score and prints every survivor, and it does not enforce the break threshold,
+because a release diff can carry accepted survivors that only the full gate's
+whole denominator prices in.
+
 Each run creates one unique temporary parent outside the repository. It contains
 the Stryker sandbox and test data. Each test process creates its own subtree.
 Suites that pin a database directory use `testTempDir(prefix)` inside that subtree.

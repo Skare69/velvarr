@@ -15,6 +15,20 @@ Checks before a commit:
 bun run format && bun run check && bun run test && bun run build
 ```
 
+## Commits and release notes
+
+Release notes come from the Conventional Commits since the last tag: `feat`
+gives a New features bullet, `fix` gives a Bug fixes bullet, and `perf`,
+`refactor` and `revert` go under Changes. Every other type stays out of the
+notes. Notes describe the app, never the landing page (`docs(site)`,
+`ci(pages)`).
+
+A change that only a contributor can observe — build, test and mutation
+tooling, CI, contributor docs — uses `chore`, `docs`, `test` or `ci`, so it
+stays out of the notes. When a commit replaces an earlier commit's change
+instead of fixing it, its body carries a `Supersedes: <sha>` line; the notes
+then drop the replaced commit's bullet.
+
 [`docs/how-it-works.md`](how-it-works.md) explains how the code is
 put together: the architecture map, the request-to-playback flow, and
 the acquisition life cycle, each tied to its source paths.
