@@ -906,6 +906,14 @@ export type IntegrationConfig = {
    * Prowlarr's own download links carry the key, so the admin wire only ever
    * says whether a key is set (apiKeyConfigured), never the key itself. */
   prowlarr?: { url: string; apiKey: string };
+  /** Optional direct grab target (VELV-413). The password stays server-side:
+   * responses only say whether one is set (passwordConfigured). */
+  transmission?: {
+    url: string;
+    username?: string;
+    password?: string;
+    downloadDir: string;
+  };
   /** Stored metadata-provider credentials (admin UI). Absent or empty
    * fields fall back to the environment variables. */
   providers?: {

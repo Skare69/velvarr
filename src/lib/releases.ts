@@ -35,6 +35,28 @@ export const RELEASE_ACTIVE_STATUSES = [
 export const RELEASE_QUERY_MIN = 2;
 export const RELEASE_QUERY_MAX = 200;
 
+/** Transmission's torrent states, as Velvarr records them on a grabbed
+ * release (VELV-413). */
+export const RELEASE_TRANSFER_STATES = [
+  "queued",
+  "checking",
+  "downloading",
+  "seeding",
+  "stopped",
+  "error",
+] as const;
+
+export type ReleaseTransferState = (typeof RELEASE_TRANSFER_STATES)[number];
+
+/** Transmission's last recorded live state of one grabbed release. */
+export type ReleaseTransfer = {
+  state: ReleaseTransferState;
+  /** 0–100, rounded. */
+  percent: number;
+  /** Transmission's own error words, present only when state is "error". */
+  error?: string;
+};
+
 /** One release row on the wire. `size`, `seeders`, `leechers`,
  * `publishDate`, and `infoUrl` are null when the source gave nothing usable
  * — never a faked 0 or a guessed date. */
@@ -74,6 +96,15 @@ export type ReleaseRequestView = {
   autoApproved: boolean;
   createdAt: number;
   decidedAt: number | null;
+  /** The delivery this row's send was claimed for. Absent on rows that were
+   * never claimed (pending, approved, declined, cancelled) and on rows
+   * decided before this field existed; settled rows without it keep the
+   * Whisparr wording. */
+  target?: "whisparr" | "transmission";
+  /** Transmission's last recorded live state for this row. Present only
+   * when one was recorded; a row Transmission no longer holds keeps its
+   * last recorded state. */
+  transfer?: ReleaseTransfer;
   requestedBy?: string;
   requestedById?: string;
 };

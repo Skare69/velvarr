@@ -42,6 +42,7 @@ import {
   type SettingsOperations,
 } from "./settings-service.tsx";
 import { DiscordSettings } from "./discord-settings.tsx";
+import { TransmissionSettings } from "./transmission-settings.tsx";
 
 type SaveConnection = (body: ConnectionPatch) => Promise<ConnectionsInfo>;
 export function ConnectionsSettings({
@@ -52,6 +53,7 @@ export function ConnectionsSettings({
   const [jellyfinEditing, setJellyfinEditing] = useState(false);
   const [whisparrEditing, setWhisparrEditing] = useState(false);
   const [prowlarrEditing, setProwlarrEditing] = useState(false);
+  const [transmissionEditing, setTransmissionEditing] = useState(false);
   const { info, loadError, load, save, unavailable } =
     useSettingsConfiguration<ConnectionsInfo>({ runOperation, onForbidden });
 
@@ -71,8 +73,8 @@ export function ConnectionsSettings({
           primaryAction={
             service === "jellyfin" ||
             (service === "whisparr"
-              ? !jellyfinEditing
-              : !jellyfinEditing && !whisparrEditing)
+              ? !jellyfinEditing && !transmissionEditing
+              : !jellyfinEditing && !whisparrEditing && !transmissionEditing)
           }
           onEditingChange={
             service === "jellyfin"
@@ -89,11 +91,23 @@ export function ConnectionsSettings({
           onForbidden={onForbidden}
         />
       ))}
+      <TransmissionSettings
+        saving={saving}
+        runOperation={runOperation}
+        onForbidden={onForbidden}
+        onEditingChange={setTransmissionEditing}
+        primaryAction={!jellyfinEditing && !whisparrEditing && !prowlarrEditing}
+      />
       <DiscordSettings
         saving={saving}
         runOperation={runOperation}
         onForbidden={onForbidden}
-        primaryAction={!jellyfinEditing && !whisparrEditing && !prowlarrEditing}
+        primaryAction={
+          !jellyfinEditing &&
+          !whisparrEditing &&
+          !prowlarrEditing &&
+          !transmissionEditing
+        }
       />
     </>
   );

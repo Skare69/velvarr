@@ -63,6 +63,7 @@ import {
 } from "../../../../server/prose-chat.ts";
 import { getWhisparrStatus } from "../../../../server/whisparr.ts";
 import { getProwlarrStatus } from "../../../../server/prowlarr.ts";
+import { transmissionStatus } from "../../../../server/transmission.ts";
 import {
   discordConfiguration,
   parseDiscordWebhook,
@@ -91,6 +92,14 @@ export function integrationsShape(config: IntegrationConfig) {
       ? {
           url: config.prowlarr.url,
           apiKeyConfigured: config.prowlarr.apiKey.length > 0,
+        }
+      : null,
+    transmission: config.transmission
+      ? {
+          url: config.transmission.url,
+          username: config.transmission.username ?? null,
+          downloadDir: config.transmission.downloadDir,
+          passwordConfigured: (config.transmission.password ?? "").length > 0,
         }
       : null,
     judgment: judgmentConfiguration(config.providers),
@@ -674,6 +683,149 @@ export function nextProwlarr(
   return { url: validateBaseUrl(url), apiKey: validateToken(apiKey.trim()) };
 }
 
+const TRANSMISSION_FIELDS = [
+  "transmissionUrl",
+  "transmissionUsername",
+  "transmissionPassword",
+  "transmissionDownloadDir",
+];
+
+// Control characters never belong in a path the OS must resolve; the same
+// class isProseChatModel rejects.
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+const PRINTABLE_ASCII_RE = /^[\x21-\x7E]+$/;
+
+/** The effective username and password of one Transmission save or draft,
+ * shared so the two can never drift. Username: omitted keeps the stored
+ * one, "" clears it, and a non-empty one must be printable ASCII. Password:
+ * a supplied non-empty one wins; a blank or omitted one reuses the stored
+ * password only when the URL's origin AND the effective username match the
+ * stored pair — the stored password never reaches another origin or another
+ * username. A save refuses (400) when the change would silently drop a
+ * stored password, because it can never be read back; a draft answers by
+ * sending no auth. */
+function transmissionCredentials(input: {
+  url: string;
+  saved: IntegrationConfig["transmission"] | undefined;
+  suppliedUsername: string | undefined;
+  suppliedPassword: string | undefined;
+  forSave: boolean;
+}): { username?: string; password?: string } {
+  const { saved, suppliedPassword, forSave } = input;
+  const username =
+    input.suppliedUsername === undefined
+      ? saved?.username
+      : input.suppliedUsername === ""
+        ? undefined
+        : input.suppliedUsername;
+  if (username !== undefined && !PRINTABLE_ASCII_RE.test(username))
+    throw new AppError(
+      400,
+      "invalid_field",
+      "The Transmission username must be printable ASCII without spaces.",
+    );
+  if (
+    suppliedPassword !== undefined &&
+    suppliedPassword !== "" &&
+    !PRINTABLE_ASCII_RE.test(suppliedPassword)
+  )
+    throw new AppError(
+      400,
+      "invalid_field",
+      "The Transmission password must be printable ASCII without spaces.",
+    );
+  let password: string | undefined;
+  if (suppliedPassword !== undefined && suppliedPassword !== "") {
+    password = suppliedPassword;
+  } else {
+    const sameOrigin =
+      saved !== undefined &&
+      new URL(input.url).origin === new URL(saved.url).origin;
+    const sameUser = (saved?.username ?? undefined) === username;
+    if (sameOrigin && sameUser) password = saved?.password;
+    else if (forSave && saved?.password)
+      throw new AppError(
+        400,
+        "invalid_field",
+        "The Transmission password is required when the URL origin or the username changes.",
+      );
+  }
+  return {
+    ...(username !== undefined ? { username } : {}),
+    ...(password !== undefined ? { password } : {}),
+  };
+}
+
+/** The download directory of one Transmission save or draft: required
+ * whenever a URL is present, non-empty, within 1024 characters, and free of
+ * control characters. Shared so the two paths cannot drift. */
+function transmissionDownloadDir(
+  body: Record<string, unknown>,
+  key: string,
+): string {
+  const dir = optionalText(body, key, 1024);
+  if (dir === undefined || dir.trim() === "")
+    throw new AppError(
+      400,
+      "invalid_field",
+      "A Transmission download directory is required with a Transmission URL.",
+    );
+  if (CONTROL_CHARS_RE.test(dir))
+    throw new AppError(
+      400,
+      "invalid_field",
+      "The Transmission download directory cannot contain control characters.",
+    );
+  return dir;
+}
+
+/** Transmission patch: the Prowlarr rules — a blank URL removes the
+ * connection and a lone password with no URL is refused — plus the download
+ * directory, required whenever a URL is set. The credential rule is
+ * stricter than the API-key rule: the stored password follows its URL only
+ * within one origin AND the same effective username
+ * (see transmissionCredentials). */
+export function nextTransmission(
+  current: IntegrationConfig["transmission"],
+  body: Record<string, unknown>,
+): IntegrationConfig["transmission"] {
+  const url = optionalText(body, "transmissionUrl", 2048);
+  const suppliedPassword = optionalText(body, "transmissionPassword", 512);
+  if (url === undefined) {
+    if (suppliedPassword !== undefined)
+      throw new AppError(
+        400,
+        "invalid_field",
+        "A Transmission password requires a Transmission URL.",
+      );
+    return current;
+  }
+  if (url === "") {
+    if (suppliedPassword !== undefined)
+      throw new AppError(
+        400,
+        "invalid_field",
+        "A Transmission password requires a Transmission URL; clear the password to remove Transmission.",
+      );
+    return undefined;
+  }
+  const downloadDir = transmissionDownloadDir(body, "transmissionDownloadDir");
+  const validatedUrl = validateBaseUrl(url);
+  const { username, password } = transmissionCredentials({
+    url: validatedUrl,
+    saved: current,
+    suppliedUsername: optionalText(body, "transmissionUsername", 128),
+    suppliedPassword,
+    forSave: true,
+  });
+  return {
+    url: validatedUrl,
+    downloadDir,
+    ...(username !== undefined ? { username } : {}),
+    ...(password !== undefined ? { password } : {}),
+  };
+}
+
 /** Provider-card PATCH fields: the credential/judgment values plus the
  * rejected-key clear guards. A guarded clear must stay on the
  * provider-only path — that path writes synchronously, so the
@@ -830,6 +982,7 @@ export async function adminUpdateIntegrations(
       jellyfin: current.jellyfin,
       ...(current.whisparr ? { whisparr: current.whisparr } : {}),
       ...(current.prowlarr ? { prowlarr: current.prowlarr } : {}),
+      ...(current.transmission ? { transmission: current.transmission } : {}),
       ...(providers ? { providers } : {}),
       ...(discord ? { discord } : {}),
     };
@@ -851,6 +1004,7 @@ export async function adminUpdateIntegrations(
       jellyfin: current.jellyfin,
       ...(whisparr ? { whisparr } : {}),
       ...(current.prowlarr ? { prowlarr: current.prowlarr } : {}),
+      ...(current.transmission ? { transmission: current.transmission } : {}),
       ...(current.providers ? { providers: current.providers } : {}),
       ...(discord ? { discord } : {}),
     };
@@ -870,6 +1024,27 @@ export async function adminUpdateIntegrations(
       jellyfin: current.jellyfin,
       ...(current.whisparr ? { whisparr: current.whisparr } : {}),
       ...(prowlarr ? { prowlarr } : {}),
+      ...(current.transmission ? { transmission: current.transmission } : {}),
+      ...(current.providers ? { providers: current.providers } : {}),
+      ...(discord ? { discord } : {}),
+    };
+    saveConfig(patched);
+    return json(integrationsShape(patched));
+  }
+  // Transmission-only saves follow Prowlarr's card isolation: the card
+  // sends just its fields and stays editable while Jellyfin, Whisparr or
+  // Prowlarr is briefly down. nextTransmission preserves a Transmission the
+  // body omits, so any other card's body needs no branch here.
+  if (
+    bodyKeys.length > 0 &&
+    bodyKeys.every((k) => TRANSMISSION_FIELDS.includes(k))
+  ) {
+    const transmission = nextTransmission(current.transmission, body);
+    const patched: IntegrationConfig = {
+      jellyfin: current.jellyfin,
+      ...(current.whisparr ? { whisparr: current.whisparr } : {}),
+      ...(current.prowlarr ? { prowlarr: current.prowlarr } : {}),
+      ...(transmission ? { transmission } : {}),
       ...(current.providers ? { providers: current.providers } : {}),
       ...(discord ? { discord } : {}),
     };
@@ -887,6 +1062,7 @@ export async function adminUpdateIntegrations(
   // No await separates this read from the save. Omitted fields stay current.
   const whisparr = nextWhisparr(current.whisparr, body);
   const prowlarr = nextProwlarr(current.prowlarr, body);
+  const transmission = nextTransmission(current.transmission, body);
   const providers = nextProviderCredentials(current.providers, body);
   discord = nextDiscord(current.discord, body);
   const config: IntegrationConfig = {
@@ -894,6 +1070,7 @@ export async function adminUpdateIntegrations(
     jellyfin: { ...jellyfin, libraryIds: current.jellyfin.libraryIds },
     ...(whisparr ? { whisparr } : {}),
     ...(prowlarr ? { prowlarr } : {}),
+    ...(transmission ? { transmission } : {}),
     ...(providers ? { providers } : {}),
     ...(discord ? { discord } : {}),
   };
@@ -924,6 +1101,10 @@ export async function adminJellyfin(ctx: AuthContext): Promise<Response> {
 }
 export async function adminProwlarr(ctx: AuthContext): Promise<Response> {
   return json(await upstreamAsStatus(() => getProwlarrStatus(ctx.config)));
+}
+
+export async function adminTransmission(ctx: AuthContext): Promise<Response> {
+  return json(await upstreamAsStatus(() => transmissionStatus(ctx.config)));
 }
 
 export async function adminProviders(_ctx: AuthContext): Promise<Response> {
@@ -1159,6 +1340,55 @@ export async function adminProwlarrTest(
   );
 }
 
+/** Transmission draft test: validated like the save path through the shared
+ * helpers, persisted nowhere. A blank URL answers as unconfigured, like a
+ * save with a blank URL would remove it; a blank password without a stored
+ * match sends no auth — never a stored credential to a foreign origin or
+ * username. */
+export async function adminTransmissionTest(
+  request: Request,
+  ctx: AuthContext,
+): Promise<Response> {
+  const body = await readAdminJson(request, ctx);
+  const rawUrl = optionalText(body, "url", 2048);
+  const suppliedPassword = optionalText(body, "password", 512);
+  // The save path's rule: a password without a URL is a malformed draft.
+  if (
+    (rawUrl === undefined || rawUrl.trim() === "") &&
+    suppliedPassword !== undefined &&
+    suppliedPassword.trim() !== ""
+  ) {
+    throw new AppError(
+      400,
+      "invalid_field",
+      "A Transmission password requires a Transmission URL.",
+    );
+  }
+  if (rawUrl === undefined || rawUrl.trim() === "") {
+    return json({ configured: false });
+  }
+  const url = validateBaseUrl(rawUrl);
+  const downloadDir = transmissionDownloadDir(body, "downloadDir");
+  const { username, password } = transmissionCredentials({
+    url,
+    saved: ctx.config.transmission,
+    suppliedUsername: optionalText(body, "username", 128),
+    suppliedPassword,
+    forSave: false,
+  });
+  const transmission = {
+    url,
+    downloadDir,
+    ...(username !== undefined ? { username } : {}),
+    ...(password !== undefined ? { password } : {}),
+  };
+  return json(
+    await upstreamAsStatus(() =>
+      transmissionStatus({ ...ctx.config, transmission }),
+    ),
+  );
+}
+
 import type { RouteDef } from "../admission.ts";
 
 export const routes: RouteDef[] = [
@@ -1294,6 +1524,18 @@ export const routes: RouteDef[] = [
     segments: ["admin", "prowlarr", "test"],
     auth: "admin",
     run: async (ctx, request) => adminProwlarrTest(request, ctx),
+  },
+  {
+    method: "GET",
+    segments: ["admin", "transmission"],
+    auth: "admin",
+    run: async (ctx) => adminTransmission(ctx),
+  },
+  {
+    method: "POST",
+    segments: ["admin", "transmission", "test"],
+    auth: "admin",
+    run: async (ctx, request) => adminTransmissionTest(request, ctx),
   },
   {
     method: "POST",

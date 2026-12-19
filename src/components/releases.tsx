@@ -23,6 +23,8 @@ import {
   type ReleaseRequestStatus,
   type ReleaseRequestView,
   type ReleaseSearchResponse,
+  type ReleaseTransfer,
+  type ReleaseTransferState,
   type ReleaseView,
 } from "../lib/releases.ts";
 
@@ -94,6 +96,77 @@ const RELEASE_STATUS_LINES: Record<ReleaseRequestStatus, string> = {
   declined: "A moderator declined this request.",
   cancelled: "You cancelled this request.",
 };
+
+/* The same states worded for their target. Rows claimed for Transmission
+   carry target "transmission"; absent target keeps the Whisparr wording
+   (rows decided before the target existed). `rejected` means Whisparr
+   refused, so only Whisparr rows ever show it. */
+const RELEASE_STATUS_BADGE_TRANSMISSION: Partial<
+  Record<ReleaseRequestStatus, { state: string; label: string }>
+> = {
+  pending: { state: "requested", label: "Awaiting approval" },
+  approved: { state: "approved", label: "Approved" },
+  grabbing: { state: "processing", label: "Sending" },
+  grabbed: { state: "approved", label: "Sent to Transmission" },
+  failed: { state: "declined", label: "Failed" },
+  unknown: { state: "paused", label: "Outcome unknown" },
+  declined: { state: "declined", label: "Declined" },
+  cancelled: { state: "cancelled", label: "Cancelled" },
+};
+
+function releaseStatusLabel(
+  status: ReleaseRequestStatus,
+  target: ReleaseRequestView["target"],
+): { state: string; label: string } {
+  if (target === "transmission") {
+    const override = RELEASE_STATUS_BADGE_TRANSMISSION[status];
+    if (override) return override;
+  }
+  return RELEASE_STATUS_BADGE[status];
+}
+
+const RELEASE_STATUS_LINES_TRANSMISSION: Partial<
+  Record<ReleaseRequestStatus, string>
+> = {
+  pending: "A moderator has to approve it before it is grabbed.",
+  approved: "Approved. It is being grabbed.",
+  grabbing: "Grabbing the release…",
+  grabbed:
+    "Sent to Transmission. The download runs in your download directory.",
+  failed: "The send failed before Transmission received it.",
+  unknown: "The outcome is unknown. Transmission may still have received it.",
+};
+
+function releaseStatusLine(
+  status: ReleaseRequestStatus,
+  target: ReleaseRequestView["target"],
+): string {
+  if (target === "transmission") {
+    const override = RELEASE_STATUS_LINES_TRANSMISSION[status];
+    if (override !== undefined) return override;
+  }
+  return RELEASE_STATUS_LINES[status];
+}
+
+/* The one live transfer line: Transmission's own view of the download, as
+   recorded by listing. Present only when the server observed the torrent. */
+const RELEASE_TRANSFER_TEXT: Record<
+  Exclude<ReleaseTransferState, "downloading" | "error">,
+  string
+> = {
+  queued: "Queued",
+  checking: "Checking…",
+  seeding: "Seeding",
+  stopped: "Stopped",
+};
+
+function releaseTransferLine(transfer: ReleaseTransfer): string {
+  if (transfer.state === "downloading")
+    return `Downloading · ${transfer.percent}%`;
+  if (transfer.state === "error")
+    return `Transmission error: ${transfer.error ?? "reported an error"}`;
+  return RELEASE_TRANSFER_TEXT[transfer.state];
+}
 
 /* Shared PATCH error wording lives in lib/decisions; this adds the ApiError
  * fallback for the codes it does not name. */
@@ -204,9 +277,11 @@ function ReleaseRow({
           {request !== null && (
             <span
               className="chip state-badge"
-              data-state={RELEASE_STATUS_BADGE[request.status].state}
+              data-state={
+                releaseStatusLabel(request.status, request.target).state
+              }
             >
-              {RELEASE_STATUS_BADGE[request.status].label}
+              {releaseStatusLabel(request.status, request.target).label}
             </span>
           )}
           {!held && (
@@ -227,8 +302,13 @@ function ReleaseRow({
             <p className="mt-2 text-sm text-muted">{request.detail}</p>
           ) : null}
           <p className="mt-2 text-sm text-muted" role="status">
-            {RELEASE_STATUS_LINES[request.status]}
+            {releaseStatusLine(request.status, request.target)}
           </p>
+          {request.transfer && (
+            <p className="mt-2 text-sm text-muted" role="status">
+              {releaseTransferLine(request.transfer)}
+            </p>
+          )}
           {request.status === "unknown" && (
             <button
               type="button"
@@ -254,8 +334,8 @@ function ReleaseRow({
           <p className="mt-2 text-sm">{release.title}</p>
           <p className="mt-2 text-sm text-muted">
             {instant
-              ? "It is sent to Whisparr now. Whisparr may still refuse it if no matching title is in its library."
-              : "A moderator has to approve it before it is sent to Whisparr."}
+              ? "The release is grabbed as soon as you confirm."
+              : "A moderator has to approve it before it is grabbed."}
           </p>
           <div className="mt-4 flex justify-end gap-2">
             <button
@@ -363,8 +443,9 @@ export function ReleasesSection({ query }: { query: string }) {
       </h3>
       <p className="mt-1 text-xs text-muted">
         Torrent and usenet results from Prowlarr — separate from the catalogs
-        above. Whisparr accepts a grab only when the release title matches a
-        movie already in its library.
+        above. A grab goes to Transmission when it is configured; otherwise it
+        is sent to Whisparr, which accepts only releases matching a movie
+        already in its library.
       </p>
       {search.error !== null ? (
         <ErrorPanel
@@ -381,8 +462,8 @@ export function ReleasesSection({ query }: { query: string }) {
         <>
           {!grabEnabled && (
             <p className="mt-3 text-sm text-muted" role="note">
-              Whisparr is not set up to receive releases, so Grab is off. An
-              administrator can enable delivery in Settings.
+              No grab target is set up, so Grab is off. An administrator can
+              configure Transmission or Whisparr delivery in Settings.
             </p>
           )}
           {releases.length === 0 ? (
@@ -439,7 +520,7 @@ function ReleaseRequestRow({
 }) {
   const cancelRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
-  const badge = RELEASE_STATUS_BADGE[r.status];
+  const badge = releaseStatusLabel(r.status, r.target);
   const facts = [
     r.indexer,
     formatSize(r.size),
@@ -469,6 +550,11 @@ function ReleaseRequestRow({
       {r.detail && r.status !== "grabbed" ? (
         <p className="mt-2 text-sm text-muted">{r.detail}</p>
       ) : null}
+      {r.transfer && (
+        <p className="mt-2 text-sm text-muted" role="status">
+          {releaseTransferLine(r.transfer)}
+        </p>
+      )}
       {(canDecide || canCancel || canCheck) && (
         <div className="mt-3 flex flex-wrap gap-2">
           {staff && r.status === "pending" && (
@@ -535,7 +621,7 @@ function ReleaseRequestRow({
                 Cancel “{r.title}”?
               </h3>
               <p className="mt-2 text-sm text-muted">
-                Cancelling withdraws this request. A release Whisparr already
+                Cancelling withdraws this request. A release the target already
                 received is not taken back.
               </p>
               <div className="mt-4 flex justify-end gap-2">
@@ -639,7 +725,8 @@ export function ReleaseRequestsPanel() {
         Release requests
       </h2>
       <p className="mt-1 text-xs text-muted">
-        Prowlarr releases sent to Whisparr. Separate from title requests above.
+        Prowlarr releases sent to their configured target. Separate from title
+        requests above.
       </p>
       {list.error !== null ? (
         <ErrorPanel

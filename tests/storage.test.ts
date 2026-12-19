@@ -1457,7 +1457,8 @@ test("v1 database migrates in place preserving config, accounts, sessions, and g
   raw.close();
   // Schema 21 joins release requests (Prowlarr releases); schema 16 folded
   // stored provider ids to lowercase.
-  assert.equal(version, 21, "v1 database must migrate to the current schema");
+  // VELV-413: migration 22 adds the release-transfer columns.
+  assert.equal(version, 22, "v1 database must migrate to the current schema");
   assert.equal(owner.proseSearch, false, "migrated accounts start ungranted");
   // A v1 database never contained the removal tables (current migration 5
   // creates none), so nothing here can assert about them; the schema-10 test
@@ -1685,7 +1686,8 @@ test("a schema-10 database migrates to 11: every removal object is dropped, rows
   );
   assert.equal(
     versionRow.user_version,
-    21,
+    // VELV-413: migration 22 adds the release-transfer columns.
+    22,
     "schema 10 database must migrate to the current schema",
   );
   assert.ok(
@@ -2160,7 +2162,7 @@ test("migration 16 keeps every row: the contacted acquisition and both shadows s
     user_version: number;
   };
   check.close();
-  assert.equal(versionRow.user_version, 21);
+  assert.equal(versionRow.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
   assert.equal(
     mixed.n,
     2,
@@ -2310,7 +2312,7 @@ test("migration 20 adds the canonical pair key: single rows backfill, a raced tw
     const version = check.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 21);
+    assert.equal(version.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
     // A pair with one row backfills its pair key; a pair the old race
     // doubled backfills nothing, so the UNIQUE index still builds and the
     // frozen rows keep the either-direction read as their only lock.
@@ -4116,7 +4118,7 @@ test("migration 13 admits failed_permanent and preserves acquisition rows", () =
     const versionRow = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(versionRow.user_version, 21);
+    assert.equal(versionRow.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
     // The fabricated row survives the rebuild intact.
     const row = raw
       .prepare(
@@ -5832,7 +5834,7 @@ test("migration 14 adds the request indexes to a schema 13 database and keeps ev
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 21);
+    assert.equal(version.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
     const present = (
       raw
         .prepare(
@@ -5879,7 +5881,7 @@ test("migration 15 adds the natural-language search grant to a schema 14 databas
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 21);
+    assert.equal(version.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
     const column = (
       raw.prepare("PRAGMA table_info(accounts)").all() as {
         name: string;
@@ -5939,7 +5941,7 @@ test("migration 17 adds the merge grant and movie merge links to a schema 16 dat
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 21);
+    assert.equal(version.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
     const column = (
       raw.prepare("PRAGMA table_info(accounts)").all() as {
         name: string;
@@ -6012,7 +6014,7 @@ test("migration 18 adds TPDB merge submissions to a schema 17 database; a pair r
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 21);
+    assert.equal(version.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
   } finally {
     raw.close();
   }
@@ -6066,12 +6068,14 @@ test("migration 21 adds release requests: the table, both hold indexes, and the 
       user_version: number;
     };
     // The pin moved to 21 because release requests joined the schema.
-    assert.equal(version.user_version, 21);
+    assert.equal(version.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
     const columns = (
       raw.prepare("PRAGMA table_info(release_requests)").all() as {
         name: string;
       }[]
     ).map((c) => c.name);
+    // Migration 22 appended the five release-transfer columns; ALTER TABLE
+    // only adds at the end, so they follow the migration-21 set in order.
     assert.deepEqual(columns, [
       "id",
       "account_id",
@@ -6089,6 +6093,11 @@ test("migration 21 adds release requests: the table, both hold indexes, and the 
       "decided_at",
       "attempt_at",
       "updated_at",
+      "info_hash",
+      "target",
+      "transfer_state",
+      "transfer_percent",
+      "transfer_error",
     ]);
 
     const indexSql = new Map(

@@ -63,7 +63,7 @@ import { parseDiscordWebhook } from "../lib/discord-settings.ts";
 
 // Schema identity: application_id spells 'VLVR', user_version is the schema version.
 const APP_ID = 0x564c5652;
-const SCHEMA_VERSION = 21;
+const SCHEMA_VERSION = 22;
 // ponytail: fixed 7-day session TTL; make it an env knob only if an operator asks.
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const BUSY_TIMEOUT_MS = 5000;
@@ -630,6 +630,23 @@ const MIGRATIONS: Record<number, string> = {
       ON release_requests (account_id, created_at);
     CREATE INDEX release_requests_status_created
       ON release_requests (status, created_at);
+  `,
+  22: `
+    -- Additive: release-grab facts for the Transmission target (VELV-413).
+    -- info_hash is the torrent's identity, recorded before the add is sent,
+    -- so an add whose outcome Transmission did not prove settles by asking
+    -- about the hash alone, and a cancelled row never records one. target
+    -- names the send's grab target ('whisparr' | 'transmission') so wording
+    -- and unknown resolution follow it; rows decided before this change
+    -- keep null and their Whisparr meaning. transfer_state/percent/error
+    -- carry the live transfer state last observed on a listing — the last
+    -- recorded state stands whenever Transmission stops answering. All
+    -- nullable: no table rebuild, no data rewrite, no hard stop.
+    ALTER TABLE release_requests ADD COLUMN info_hash TEXT;
+    ALTER TABLE release_requests ADD COLUMN target TEXT;
+    ALTER TABLE release_requests ADD COLUMN transfer_state TEXT;
+    ALTER TABLE release_requests ADD COLUMN transfer_percent INTEGER;
+    ALTER TABLE release_requests ADD COLUMN transfer_error TEXT;
   `,
 };
 
@@ -1360,6 +1377,37 @@ function assertConfigShape(config: IntegrationConfig): void {
         400,
         "invalid_config",
         "Prowlarr configuration is incomplete",
+      );
+    }
+  }
+  if (config.transmission !== undefined) {
+    const t = config.transmission;
+    // The URL is validated as a base URL when it is saved (routes/admin.ts);
+    // storage checks only the stored shape. Credentials are printable ASCII
+    // without spaces, like every stored secret.
+    if (
+      typeof t !== "object" ||
+      t === null ||
+      Array.isArray(t) ||
+      typeof t.url !== "string" ||
+      !t.url ||
+      typeof t.downloadDir !== "string" ||
+      !t.downloadDir ||
+      t.downloadDir.length > 1024 ||
+      /[\u0000-\u001f\u007f]/.test(t.downloadDir) ||
+      (t.username !== undefined &&
+        (typeof t.username !== "string" ||
+          t.username.length > 128 ||
+          !/^[\x21-\x7E]*$/.test(t.username))) ||
+      (t.password !== undefined &&
+        (typeof t.password !== "string" ||
+          t.password.length > 512 ||
+          !/^[\x21-\x7E]*$/.test(t.password)))
+    ) {
+      throw new AppError(
+        400,
+        "invalid_config",
+        "Transmission configuration is incomplete",
       );
     }
   }

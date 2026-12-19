@@ -7,6 +7,7 @@ import {
   validQuery,
 } from "../../../../server/prowlarr.ts";
 import { releasePushReady } from "../../../../server/whisparr.ts";
+import { transmissionConfigured } from "../../../../server/transmission.ts";
 import {
   cancelReleaseRequest,
   checkUnknownRelease,
@@ -36,7 +37,10 @@ export async function searchReleasesRoute(
   const { releases, truncated } = await searchReleases(ctx.config, query);
   return json({
     configured: true,
-    grabEnabled: releasePushReady(ctx.config),
+    // Either target enables grabs: Transmission takes every grab when it is
+    // configured, otherwise Whisparr's push must be ready.
+    grabEnabled:
+      transmissionConfigured(ctx.config) || releasePushReady(ctx.config),
     query,
     releases,
     truncated,
@@ -53,7 +57,7 @@ export async function listReleaseRequestsRoute(
   if (scope !== "mine" && scope !== "all" && scope !== "pending") {
     throw new AppError(400, "invalid_field", "Invalid scope.");
   }
-  return json(listReleaseRequests(ctx.account, scope));
+  return json(await listReleaseRequests(ctx.config, ctx.account, scope));
 }
 
 // Files one release request from an opaque release key. The key is resolved
@@ -104,8 +108,9 @@ export async function decideReleaseRequestRoute(
   );
 }
 
-// Settles an `unknown` grab outcome against Whisparr's history; the
-// lifecycle module owns the too-soon and hold rules.
+// Settles an `unknown` grab outcome against the claimed target —
+// Transmission's torrent list when the row was claimed for it, else
+// Whisparr's history; the lifecycle module owns the too-soon and hold rules.
 export async function checkReleaseRequestRoute(
   ctx: AuthContext,
   id: string,

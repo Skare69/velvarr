@@ -7,7 +7,8 @@
 
 import assert from "node:assert/strict";
 import { test, before, after, beforeEach } from "node:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import fc from "fast-check";
 import type { AuthContext } from "../src/app/api/[...path]/admission.ts";
 import type {
   Account,
@@ -49,6 +50,7 @@ const LIB_A = "aa11".repeat(8);
 // ESM specifier.
 const storage = await import("../src/server/storage.ts");
 const prowlarr = await import("../src/server/prowlarr.ts");
+const transmission = await import("../src/server/transmission.ts");
 const releaseLib = await import("../src/lib/releases.ts");
 const releaseRequests = await import("../src/server/release-requests.ts");
 const whisparr = await import("../src/server/whisparr.ts");
@@ -56,7 +58,7 @@ const releaseRoutes =
   await import("../src/app/api/[...path]/routes/releases.ts");
 const adminRoutes = await import("../src/app/api/[...path]/routes/admin.ts");
 const registry = await import("../src/app/api/[...path]/registry.ts");
-const { appError, pathOf, queryOf, sendJson, startFixture } =
+const { appError, pathOf, queryOf, sendBytes, sendJson, startFixture } =
   await import("./fixture.ts");
 
 // --- the loopback upstream pair ---
@@ -79,11 +81,110 @@ const upstream = {
     | "garbage"
     | "hang",
   history: [] as { sourceTitle: string; date: string }[],
+  // How the /dl/ torrent endpoint answers: the real bytes, a magnet
+  // redirect, a 404, or 200 bytes that are not bencode.
+  downloadMode: "ok" as "ok" | "magnet-redirect" | "notfound" | "garbage",
+  // The Transmission RPC surface (VELV-413): a real 409 session handshake
+  // and scripted add/progress answers. calls and sessionHeaders record
+  // every RPC POST, the handshake attempt included.
+  transmission: {
+    rpcMode: "ok" as
+      "ok" | "garbage" | "hang" | "server-error" | "unauthorized",
+    session: "FIXTURE-SESSION-0",
+    addMode: "added" as "added" | "duplicate" | "refused",
+    refusedResult: "unrecognized info",
+    // Overrides the hashString the torrent-add answer names; the fixture
+    // cannot decode metainfo, so it answers the identity the test pins.
+    addHash: undefined as string | undefined,
+    torrents: new Map<
+      string,
+      {
+        percentDone: number;
+        status: number;
+        error: number;
+        errorString?: string;
+      }
+    >(),
+    adds: [] as { method: string; args: Record<string, unknown> }[],
+    gets: [] as { method: string; args: Record<string, unknown> }[],
+    calls: [] as string[],
+    sessionHeaders: [] as (string | null)[],
+  },
 };
 
 const seenProwlarrKeys = new Set<string>();
 const seenWhisparrKeys = new Set<string>();
 const pushes: Record<string, unknown>[] = [];
+
+// --- bencode: the fixture's torrent builder and the property oracle ---
+
+type BencodeValue = number | string | BencodeList | BencodeDict;
+// Deferred through interfaces: a recursive type alias circularly references
+// itself here; interfaces do not.
+interface BencodeList extends Array<BencodeValue> {}
+interface BencodeDict {
+  [key: string]: BencodeValue;
+}
+
+/** Minimal bencode encoder: dict/list/int/bytes with byte-wise sorted dict
+ * keys, so the encoding is canonical. The fixture serves torrents built with
+ * it, and the hash properties compare `torrentInfoHash` against SHA-1 over
+ * exactly the bytes it produces. */
+function be(value: BencodeValue): Uint8Array {
+  const parts: Buffer[] = [];
+  const encode = (v: BencodeValue): void => {
+    if (typeof v === "number") {
+      parts.push(Buffer.from(`i${v}e`, "latin1"));
+      return;
+    }
+    if (typeof v === "string") {
+      const bytes = Buffer.from(v, "utf8");
+      parts.push(Buffer.from(`${bytes.length}:`, "latin1"), bytes);
+      return;
+    }
+    if (Array.isArray(v)) {
+      parts.push(Buffer.from("l", "latin1"));
+      for (const entry of v) encode(entry);
+      parts.push(Buffer.from("e", "latin1"));
+      return;
+    }
+    const keys = Object.keys(v).sort((a, b) =>
+      Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")),
+    );
+    parts.push(Buffer.from("d", "latin1"));
+    for (const key of keys) {
+      encode(key);
+      encode(v[key]!);
+    }
+    parts.push(Buffer.from("e", "latin1"));
+  };
+  encode(value);
+  return new Uint8Array(Buffer.concat(parts));
+}
+
+/** The one torrent the fixture serves from /dl/: well-formed, so a grab
+ * fetches real bytes whose info hash the tests compute independently. */
+const TORRENT_A = {
+  announce: "http://fixture.invalid/announce",
+  comment: "velvarr fixture torrent",
+  info: {
+    name: "Fixture Torrent A",
+    "piece length": 16384,
+    // One 20-byte piece digest: shape, not content.
+    pieces: "0123456789abcdefghij",
+    length: 1_234_567,
+  },
+};
+const TORRENT_A_BYTES = be(TORRENT_A);
+/** TORRENT_A's info hash — the identity every BitTorrent client keys it by. */
+const HASH_A = createHash("sha1").update(be(TORRENT_A.info)).digest("hex");
+/** A second identity for magnet-only cases: a torrent this fixture never
+ * holds as a file, so a magnet fallback proves itself by this hash alone. */
+const HASH_B = "beef".repeat(10);
+
+// Tests register special bytes per guid; an unregistered guid serves
+// TORRENT_A — the default every search row's download link points at.
+const torrentFiles = new Map<string, Uint8Array>();
 
 const upstreamHandler: FixtureHandler = (req, res, body) => {
   const path = pathOf(req.url ?? "");
@@ -174,6 +275,128 @@ const upstreamHandler: FixtureHandler = (req, res, body) => {
       pageSize: 200,
     });
   }
+  if (path === "/transmission/rpc") {
+    const t = upstream.transmission;
+    let method = "unknown";
+    let args: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(body) as Record<string, unknown>;
+      if (typeof parsed.method === "string") method = parsed.method;
+      if (
+        typeof parsed.arguments === "object" &&
+        parsed.arguments !== null &&
+        !Array.isArray(parsed.arguments)
+      ) {
+        args = parsed.arguments as Record<string, unknown>;
+      }
+    } catch {
+      // A body that is not JSON names no RPC this fixture can script.
+    }
+    t.calls.push(method);
+    const header = req.headers["x-transmission-session-id"];
+    const carried = typeof header === "string" ? header : null;
+    t.sessionHeaders.push(carried);
+    const answer = (): void => {
+      if (t.rpcMode === "unauthorized") {
+        return sendJson(res, 401, {
+          message: `Transmission auth refused ${PW_KEY}`,
+        });
+      }
+      if (t.rpcMode === "server-error") {
+        return sendJson(res, 500, { message: `Transmission broke ${PW_KEY}` });
+      }
+      if (t.rpcMode === "garbage") return sendJson(res, 200, { nope: true });
+      // The real handshake: a request without the current session id draws
+      // 409 plus the id, and the client must repeat the call carrying it.
+      if (carried !== t.session) {
+        res.statusCode = 409;
+        res.setHeader("X-Transmission-Session-Id", t.session);
+        res.end();
+        return;
+      }
+      switch (method) {
+        case "session-get":
+          return sendJson(res, 200, {
+            result: "success",
+            arguments: { version: "4.0.6" },
+          });
+        case "torrent-add": {
+          t.adds.push({ method, args });
+          if (t.addMode === "refused") {
+            // Transmission's own refusal words, verbatim.
+            return sendJson(res, 200, { result: t.refusedResult });
+          }
+          const key =
+            t.addMode === "duplicate" ? "torrent-duplicate" : "torrent-added";
+          return sendJson(res, 200, {
+            result: "success",
+            arguments: { [key]: { hashString: t.addHash ?? HASH_A } },
+          });
+        }
+        case "torrent-get": {
+          t.gets.push({ method, args });
+          const ids = Array.isArray(args.ids)
+            ? args.ids.map(String).map((id) => id.toLowerCase())
+            : [];
+          const torrents = [...t.torrents.entries()]
+            .filter(([hash]) => ids.includes(hash.toLowerCase()))
+            .map(([hashString, spec]) => ({
+              hashString,
+              percentDone: spec.percentDone,
+              status: spec.status,
+              error: spec.error,
+              ...(spec.errorString === undefined
+                ? {}
+                : { errorString: spec.errorString }),
+            }));
+          return sendJson(res, 200, {
+            result: "success",
+            arguments: { torrents },
+          });
+        }
+        default:
+          return sendJson(res, 200, { result: "success", arguments: {} });
+      }
+    };
+    if (t.rpcMode === "hang") {
+      // Withhold like a stuck upstream: the client's own timeout is the
+      // thing under test, so the fixture must truly not answer in time.
+      setTimeout(() => {
+        try {
+          answer();
+        } catch {
+          // The client gave up first.
+        }
+      }, 400);
+      return;
+    }
+    answer();
+    return;
+  }
+  if (path.startsWith("/dl/")) {
+    const guid = path.slice("/dl/".length);
+    switch (upstream.downloadMode) {
+      case "notfound":
+        return sendJson(res, 404, { message: `no such file ${PW_KEY}` });
+      case "garbage":
+        // An HTML error page answering 200: bencode validation must refuse
+        // it before the bytes reach Transmission.
+        return sendBytes(res, 200, "<html>no torrent here</html>", "text/html");
+      case "magnet-redirect":
+        // Prowlarr hands back a magnet pointer for this release.
+        res.statusCode = 302;
+        res.setHeader("Location", `magnet:?xt=urn:btih:${HASH_B}&dn=x`);
+        res.end();
+        return;
+      default:
+        return sendBytes(
+          res,
+          200,
+          torrentFiles.get(guid) ?? TORRENT_A_BYTES,
+          "application/x-bittorrent",
+        );
+    }
+  }
   sendJson(res, 404, { unknown: path });
 };
 
@@ -215,6 +438,23 @@ function baseConfig(): IntegrationConfig {
     },
     prowlarr: { url: origin, apiKey: PW_KEY },
   };
+}
+
+const TRANSMISSION_PASSWORD = "t".repeat(16);
+
+/** The fixture's Transmission connection on the same loopback origin. */
+function cfgWithTransmission(
+  overrides: Partial<NonNullable<IntegrationConfig["transmission"]>> = {},
+): IntegrationConfig {
+  const config = baseConfig();
+  config.transmission = {
+    url: origin,
+    username: "admin",
+    password: TRANSMISSION_PASSWORD,
+    downloadDir: "/downloads/velvarr",
+    ...overrides,
+  };
+  return config;
 }
 
 function cfg(): IntegrationConfig {
@@ -297,6 +537,20 @@ beforeEach(() => {
   seenProwlarrKeys.clear();
   seenWhisparrKeys.clear();
   pushes.length = 0;
+  upstream.downloadMode = "ok";
+  upstream.transmission.rpcMode = "ok";
+  upstream.transmission.addMode = "added";
+  upstream.transmission.refusedResult = "unrecognized info";
+  upstream.transmission.addHash = undefined;
+  upstream.transmission.torrents.clear();
+  upstream.transmission.adds = [];
+  upstream.transmission.gets = [];
+  upstream.transmission.calls = [];
+  upstream.transmission.sessionHeaders = [];
+  torrentFiles.clear();
+  // Session ids are module memory: forgetting them makes every test
+  // exercise the 409 handshake from scratch.
+  transmission.resetTransmissionSessions();
   prowlarr.resetReleaseCache();
   // Every test starts with no release requests, so listing assertions read
   // only what the test itself filed.
@@ -421,16 +675,25 @@ function backdateAttempt(id: string, minusMs: number): void {
     .run(Date.now() - minusMs, id);
 }
 
-function rowStatus(id: string): ReleaseRequestView {
-  const row = releaseRequests
-    .listReleaseRequests(acct(REQ1_ID), "mine")
-    .requests.find((entry) => entry.id === id);
+async function rowStatus(id: string): Promise<ReleaseRequestView> {
+  const row = (
+    await releaseRequests.listReleaseRequests(cfg(), acct(REQ1_ID), "mine")
+  ).requests.find((entry) => entry.id === id);
   assert.ok(row, "request row must exist on the owner's list");
   return row;
 }
 
 function scrubProof(text: string): void {
   assert.ok(!text.includes(PW_KEY), "text carries the Prowlarr key");
+}
+
+/** The Transmission password is a stored secret like the Prowlarr key: no
+ * surface may echo it. */
+function scrubProofPassword(text: string): void {
+  assert.ok(
+    !text.includes(TRANSMISSION_PASSWORD),
+    "text carries the Transmission password",
+  );
 }
 
 /** Pins status AND code, and proves the failure message stays key-free. */
@@ -855,6 +1118,158 @@ test("a blank URL PATCH removes Prowlarr from the config and the shape", async (
   assert.equal(cfg().prowlarr, undefined);
 });
 
+// --- Transmission connection (VELV-413): save, credential retention, status ---
+
+test("the Transmission card saves credentials and the shape never echoes the password", async () => {
+  const res = await adminRoutes.adminUpdateIntegrations(
+    req("PATCH", "/api/admin/integrations", {
+      transmissionUrl: `${origin}/`,
+      transmissionUsername: "admin",
+      transmissionPassword: TRANSMISSION_PASSWORD,
+      transmissionDownloadDir: "/downloads/velvarr",
+    }),
+    adminCtx(),
+  );
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  const body = JSON.parse(text) as {
+    transmission: {
+      url: string;
+      username: string | null;
+      downloadDir: string;
+      passwordConfigured: boolean;
+    } | null;
+  };
+  assert.deepEqual(body.transmission, {
+    url: origin,
+    username: "admin",
+    downloadDir: "/downloads/velvarr",
+    passwordConfigured: true,
+  });
+  scrubProof(text);
+  scrubProofPassword(text);
+  assert.deepEqual(cfg().transmission, {
+    url: origin,
+    username: "admin",
+    password: TRANSMISSION_PASSWORD,
+    downloadDir: "/downloads/velvarr",
+  });
+
+  // A blank-password save on the same origin and username keeps the stored
+  // password: it can never be read back, so retention is the only way.
+  const kept = await adminRoutes.adminUpdateIntegrations(
+    req("PATCH", "/api/admin/integrations", {
+      transmissionUrl: origin,
+      transmissionUsername: "admin",
+      transmissionPassword: "",
+      transmissionDownloadDir: "/downloads/velvarr",
+    }),
+    adminCtx(),
+  );
+  const keptBody = (await kept.json()) as {
+    transmission: { passwordConfigured: boolean };
+  };
+  assert.equal(keptBody.transmission.passwordConfigured, true);
+  assert.equal(cfg().transmission?.password, TRANSMISSION_PASSWORD);
+
+  // A username change without a password would silently drop the stored
+  // one: refused, because it can never be recovered.
+  await assert.rejects(
+    adminRoutes.adminUpdateIntegrations(
+      req("PATCH", "/api/admin/integrations", {
+        transmissionUrl: origin,
+        transmissionUsername: "other",
+        transmissionDownloadDir: "/downloads/velvarr",
+      }),
+      adminCtx(),
+    ),
+    appError(400, "invalid_field"),
+  );
+
+  // An origin move without a password is refused the same way.
+  await assert.rejects(
+    adminRoutes.adminUpdateIntegrations(
+      req("PATCH", "/api/admin/integrations", {
+        transmissionUrl: "http://127.0.0.1:9091",
+        transmissionDownloadDir: "/downloads/velvarr",
+      }),
+      adminCtx(),
+    ),
+    appError(400, "invalid_field"),
+  );
+  // Both refusals happened before any write: the save stands.
+  assert.equal(cfg().transmission?.username, "admin");
+
+  // A blank URL removes the connection; the shape answers null.
+  const removed = await adminRoutes.adminUpdateIntegrations(
+    req("PATCH", "/api/admin/integrations", { transmissionUrl: "" }),
+    adminCtx(),
+  );
+  const removedBody = (await removed.json()) as { transmission: unknown };
+  assert.equal(removedBody.transmission, null);
+  assert.equal(cfg().transmission, undefined);
+});
+
+test("the Transmission status routes probe over the real 409 handshake", async () => {
+  await adminRoutes.adminUpdateIntegrations(
+    req("PATCH", "/api/admin/integrations", {
+      transmissionUrl: origin,
+      transmissionUsername: "admin",
+      transmissionPassword: TRANSMISSION_PASSWORD,
+      transmissionDownloadDir: "/downloads/velvarr",
+    }),
+    adminCtx(),
+  );
+  const res = await adminRoutes.adminTransmission(adminCtx());
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.deepEqual(JSON.parse(text), {
+    configured: true,
+    appName: "Transmission",
+    version: "4.0.6",
+  });
+  scrubProof(text);
+  scrubProofPassword(text);
+  // The handshake ran for real: the first attempt carried no session id and
+  // drew the 409, and the retry carried the id the fixture handed out.
+  assert.deepEqual(upstream.transmission.calls, ["session-get", "session-get"]);
+  assert.equal(upstream.transmission.sessionHeaders[0], null);
+  assert.equal(upstream.transmission.sessionHeaders[1], "FIXTURE-SESSION-0");
+
+  // A draft test probes the same way and persists nothing: storage still
+  // holds the saved credentials.
+  const before = JSON.stringify(cfg().transmission);
+  const draft = await adminRoutes.adminTransmissionTest(
+    req("POST", "/api/admin/transmission/test", {
+      url: origin,
+      username: "admin",
+      password: TRANSMISSION_PASSWORD,
+      downloadDir: "/downloads/velvarr",
+    }),
+    adminCtx(),
+  );
+  assert.equal(draft.status, 200);
+  const draftText = await draft.text();
+  assert.deepEqual(JSON.parse(draftText), {
+    configured: true,
+    appName: "Transmission",
+    version: "4.0.6",
+  });
+  scrubProof(draftText);
+  scrubProofPassword(draftText);
+  assert.equal(JSON.stringify(cfg().transmission), before);
+
+  // A blank draft URL answers unconfigured and touches no upstream.
+  upstream.transmission.calls = [];
+  upstream.transmission.sessionHeaders = [];
+  const blank = await adminRoutes.adminTransmissionTest(
+    req("POST", "/api/admin/transmission/test", { url: "" }),
+    adminCtx(),
+  );
+  assert.deepEqual(await blank.json(), { configured: false });
+  assert.equal(upstream.transmission.calls.length, 0);
+});
+
 // --- routes ---
 
 test("release and admin-prowlarr routes declare the pinned admission", () => {
@@ -881,6 +1296,19 @@ test("release and admin-prowlarr routes declare the pinned admission", () => {
       def.method === "POST" && def.segments.join("/") === "admin/prowlarr/test",
   );
   assert.equal(prowlarrTest?.auth, "admin");
+  // VELV-413: the Transmission status and draft-test routes pin the same
+  // admin admission.
+  const transmissionStatus = table.find(
+    (def) =>
+      def.method === "GET" && def.segments.join("/") === "admin/transmission",
+  );
+  assert.equal(transmissionStatus?.auth, "admin");
+  const transmissionTest = table.find(
+    (def) =>
+      def.method === "POST" &&
+      def.segments.join("/") === "admin/transmission/test",
+  );
+  assert.equal(transmissionTest?.auth, "admin");
 });
 
 test("release request bodies are validated before any release is touched", async () => {
@@ -972,7 +1400,7 @@ test("only staff or the own-row grant can decide; nobody else can", async () => 
     appError(403, "forbidden"),
   );
   assert.equal(pushes.length, 0);
-  assert.equal(rowStatus(request.id).status, "pending");
+  assert.equal((await rowStatus(request.id)).status, "pending");
 });
 
 test("staff approval grabs exactly once through Whisparr; a second decision is refused", async () => {
@@ -1067,7 +1495,8 @@ test("a release the server never returned cannot be filed, and a lost cache expi
   );
   await assert.rejects(fileRelease("abc"), appError(400, "invalid_field"));
   assert.equal(
-    releaseRequests.listReleaseRequests(acct(REQ1_ID), "mine").requests.length,
+    (await releaseRequests.listReleaseRequests(cfg(), acct(REQ1_ID), "mine"))
+      .requests.length,
     0,
   );
 
@@ -1075,7 +1504,8 @@ test("a release the server never returned cannot be filed, and a lost cache expi
   prowlarr.resetReleaseCache();
   await assert.rejects(fileRelease(key), appError(409, "release_expired"));
   assert.equal(
-    releaseRequests.listReleaseRequests(acct(REQ1_ID), "mine").requests.length,
+    (await releaseRequests.listReleaseRequests(cfg(), acct(REQ1_ID), "mine"))
+      .requests.length,
     0,
   );
 });
@@ -1085,9 +1515,17 @@ test("delivery off refuses filings before any row exists", async () => {
   const paused = baseConfig();
   delete paused.whisparr!.delivery;
   storage.saveConfig(paused);
-  await assert.rejects(fileRelease(key), appError(409, "delivery_disabled"));
+  await assert.rejects(fileRelease(key), (err) => {
+    assert.ok(appError(409, "delivery_disabled")(err), String(err));
+    // Contract move (VELV-413): the gate is the combined one — either
+    // grab target enables delivery — so the message names the missing
+    // target, not Whisparr's delivery settings alone.
+    assert.match((err as Error).message, /No grab target is configured/);
+    return true;
+  });
   assert.equal(
-    releaseRequests.listReleaseRequests(acct(REQ1_ID), "mine").requests.length,
+    (await releaseRequests.listReleaseRequests(cfg(), acct(REQ1_ID), "mine"))
+      .requests.length,
     0,
   );
 });
@@ -1268,7 +1706,7 @@ test("boot recovery converts an interrupted send to unknown and keeps the hold u
     )
     .run(Date.now() - 180_000, Date.now() - 180_000, request.id);
   assert.ok(releaseRequests.recoverReleaseGrabs() >= 1);
-  assert.equal(rowStatus(request.id).status, "unknown");
+  assert.equal((await rowStatus(request.id)).status, "unknown");
   // The unknown hold still blocks a resubmit.
   await assert.rejects(fileRelease(key), appError(409, "request_exists"));
   // And the settled check still works on the recovered row.
@@ -1289,7 +1727,11 @@ test("listing scopes keep own rows private and widen for staff with names", asyn
   const one = await fileRelease(key1);
   const two = await fileRelease(key2, REQ2_ID);
 
-  const mine = releaseRequests.listReleaseRequests(acct(REQ1_ID), "mine");
+  const mine = await releaseRequests.listReleaseRequests(
+    cfg(),
+    acct(REQ1_ID),
+    "mine",
+  );
   assert.ok(
     mine.requests.some((entry) => entry.id === one.request.id),
     "mine shows the own row",
@@ -1302,16 +1744,20 @@ test("listing scopes keep own rows private and widen for staff with names", asyn
   assert.ok(!mineText.includes("requestedBy"));
   assert.equal(mine.pendingApprovals, 0);
 
-  assert.throws(
-    () => releaseRequests.listReleaseRequests(acct(REQ1_ID), "all"),
+  await assert.rejects(
+    releaseRequests.listReleaseRequests(cfg(), acct(REQ1_ID), "all"),
     appError(403, "forbidden"),
   );
-  assert.throws(
-    () => releaseRequests.listReleaseRequests(acct(REQ1_ID), "pending"),
+  await assert.rejects(
+    releaseRequests.listReleaseRequests(cfg(), acct(REQ1_ID), "pending"),
     appError(403, "forbidden"),
   );
 
-  const all = releaseRequests.listReleaseRequests(acct(MOD_ID), "all");
+  const all = await releaseRequests.listReleaseRequests(
+    cfg(),
+    acct(MOD_ID),
+    "all",
+  );
   const pairs = all.requests.map(
     (entry) => `${entry.requestedById}:${entry.requestedBy}`,
   );
@@ -1320,7 +1766,11 @@ test("listing scopes keep own rows private and widen for staff with names", asyn
 
   // A declined row leaves the pending scope but stays on the full one.
   await decide(MOD_ID, one.request.id, "declined");
-  const pending = releaseRequests.listReleaseRequests(acct(MOD_ID), "pending");
+  const pending = await releaseRequests.listReleaseRequests(
+    cfg(),
+    acct(MOD_ID),
+    "pending",
+  );
   assert.ok(pending.requests.some((entry) => entry.id === two.request.id));
   assert.ok(!pending.requests.some((entry) => entry.id === one.request.id));
 });
@@ -1348,4 +1798,607 @@ test("two approvers racing one approval produce exactly one push", async () => {
     }
   }
   assert.equal(grabbedViews, 1);
+});
+
+// --- lifecycle: the Transmission grab target (VELV-413) ---
+
+test("a Transmission grab sends the file, records the info hash, and never pushes Whisparr", async () => {
+  storage.saveConfig(cfgWithTransmission());
+  const { key, title } = await searchOne({ guid: "tx-1", title: "TX One" });
+  const { request } = await fileRelease(key);
+  const view = await decide(MOD_ID, request.id, "approved");
+  assert.equal(view.status, "grabbed");
+  assert.equal(view.detail, "Sent to Transmission.");
+  assert.equal(view.target, "transmission");
+  assert.equal(view.title, title);
+  // Transmission wins the send: Whisparr never sees this release.
+  assert.equal(pushes.length, 0);
+  // One torrent-add over the real handshake, with the configured download
+  // dir and the fetched file's bytes as metainfo.
+  assert.deepEqual(upstream.transmission.calls, ["torrent-add", "torrent-add"]);
+  assert.equal(upstream.transmission.sessionHeaders[0], null);
+  assert.equal(upstream.transmission.sessionHeaders[1], "FIXTURE-SESSION-0");
+  const add = upstream.transmission.adds[0]!;
+  assert.equal(add.method, "torrent-add");
+  assert.equal(add.args["download-dir"], "/downloads/velvarr");
+  assert.equal(add.args.paused, false);
+  assert.deepEqual(
+    Buffer.from(String(add.args.metainfo), "base64"),
+    Buffer.from(TORRENT_A_BYTES),
+  );
+  // The stored identity is the file's own info hash — SHA-1 over the exact
+  // info dict bytes, computed here the way a BitTorrent client computes it.
+  const stored = storage
+    .database()
+    .prepare("SELECT info_hash, target FROM release_requests WHERE id = ?")
+    .get(request.id) as { info_hash: string | null; target: string | null };
+  assert.equal(stored.target, "transmission");
+  assert.equal(
+    stored.info_hash,
+    createHash("sha1").update(be(TORRENT_A.info)).digest("hex"),
+  );
+});
+
+test("a duplicate add counts as grabbed: Transmission already had this torrent", async () => {
+  storage.saveConfig(cfgWithTransmission());
+  const { key } = await searchOne({ guid: "tx-dup-1" });
+  const { request } = await fileRelease(key);
+  upstream.transmission.addMode = "duplicate";
+  const view = await decide(MOD_ID, request.id, "approved");
+  assert.equal(view.status, "grabbed");
+  assert.equal(view.detail, "Transmission already had this torrent.");
+  assert.equal(view.target, "transmission");
+  assert.equal(pushes.length, 0);
+});
+
+test("a proven refusal marks the row failed with Transmission's words", async () => {
+  storage.saveConfig(cfgWithTransmission());
+  const { key } = await searchOne({ guid: "tx-refused-1" });
+  const { request } = await fileRelease(key);
+  upstream.transmission.addMode = "refused";
+  const view = await decide(MOD_ID, request.id, "approved");
+  assert.equal(view.status, "failed");
+  assert.match(view.detail ?? "", /unrecognized info/);
+  scrubProof(view.detail ?? "");
+  scrubProofPassword(view.detail ?? "");
+  assert.equal(pushes.length, 0);
+  // failed is settled: the same account may file the release again.
+  const retry = await fileRelease(key);
+  assert.equal(retry.request.status, "pending");
+});
+
+test("a lost add settles by the recorded hash, or frees the release as a proven non-send", async () => {
+  storage.saveConfig(cfgWithTransmission());
+  const { key } = await searchOne({ guid: "tx-settle-1" });
+  const { request } = await fileRelease(key);
+  // The add's answer never arrives: the client's own 50 ms deadline makes
+  // the outcome honestly unknown.
+  upstream.transmission.rpcMode = "hang";
+  try {
+    transmission.setTransmissionTimeoutForTest(50);
+    const view = await decide(MOD_ID, request.id, "approved");
+    assert.equal(view.status, "unknown");
+    assert.match(view.detail ?? "", /not known/);
+    assert.equal(pushes.length, 0);
+  } finally {
+    transmission.setTransmissionTimeoutForTest(undefined);
+    upstream.transmission.rpcMode = "ok";
+  }
+  // The hash was recorded before the add was sent: even with the add's
+  // outcome lost, the row carries the identity Check status settles by.
+  const stored = storage
+    .database()
+    .prepare("SELECT info_hash, target FROM release_requests WHERE id = ?")
+    .get(request.id) as { info_hash: string | null; target: string | null };
+  assert.equal(stored.info_hash, HASH_A);
+  assert.equal(stored.target, "transmission");
+  await assert.rejects(fileRelease(key), appError(409, "request_exists"));
+
+  // Transmission holds the torrent: Check status settles grabbed by the
+  // hash alone, with one torrent-get for exactly that identity.
+  backdateAttempt(request.id, 3 * 60_000);
+  upstream.transmission.torrents.set(HASH_A, {
+    status: 4,
+    percentDone: 0.42,
+    error: 0,
+  });
+  const grabbed = await releaseRequests.checkUnknownRelease(
+    cfg(),
+    acct(REQ1_ID),
+    request.id,
+  );
+  assert.equal(grabbed.status, "grabbed");
+  assert.equal(grabbed.detail, "Transmission has this torrent.");
+  assert.equal(upstream.transmission.gets.length, 1);
+  assert.deepEqual(upstream.transmission.gets[0]!.args.ids, [HASH_A]);
+
+  // A second lost add Transmission does NOT hold settles failed and frees
+  // the release for a retry.
+  const second = await searchOne({ guid: "tx-settle-2" });
+  const filed = await fileRelease(second.key);
+  upstream.transmission.rpcMode = "hang";
+  try {
+    transmission.setTransmissionTimeoutForTest(50);
+    const unknownView = await decide(MOD_ID, filed.request.id, "approved");
+    assert.equal(unknownView.status, "unknown");
+  } finally {
+    transmission.setTransmissionTimeoutForTest(undefined);
+    upstream.transmission.rpcMode = "ok";
+  }
+  backdateAttempt(filed.request.id, 3 * 60_000);
+  // Transmission's answer this time: an empty torrent list, so the stored
+  // hash proves nothing was ever taken.
+  upstream.transmission.torrents.clear();
+  const failed = await releaseRequests.checkUnknownRelease(
+    cfg(),
+    acct(REQ1_ID),
+    filed.request.id,
+  );
+  assert.equal(failed.status, "failed");
+  assert.equal(
+    failed.detail,
+    "Transmission does not have this torrent, so it is safe to request again.",
+  );
+  const retry = await fileRelease(second.key);
+  assert.equal(retry.request.status, "pending");
+});
+
+test("an unknown row without a recorded hash settles failed without any RPC", async () => {
+  storage.saveConfig(cfgWithTransmission());
+  const { key } = await searchOne({ guid: "tx-neversent-1" });
+  const { request } = await fileRelease(key);
+  // A crash between the claim and the hash write: the row was claimed for
+  // Transmission, then the process died before anything was sent — and
+  // before the identity that would prove a send existed.
+  storage
+    .database()
+    .prepare(
+      "UPDATE release_requests SET status = 'unknown', target = 'transmission', attempt_at = ? WHERE id = ?",
+    )
+    .run(Date.now() - 3 * 60_000, request.id);
+  const view = await releaseRequests.checkUnknownRelease(
+    cfg(),
+    acct(REQ1_ID),
+    request.id,
+  );
+  assert.equal(view.status, "failed");
+  assert.match(view.detail ?? "", /never sent/);
+  assert.equal(view.target, "transmission");
+  // Never sent means never asked: no RPC reached the fixture.
+  assert.equal(upstream.transmission.calls.length, 0);
+  assert.equal(pushes.length, 0);
+});
+
+test("a grabbed row's listing records and keeps Transmission's live transfer state", async () => {
+  storage.saveConfig(cfgWithTransmission());
+  const { key } = await searchOne({ guid: "tx-transfer-1" });
+  const { request } = await fileRelease(key);
+  await decide(MOD_ID, request.id, "approved");
+  upstream.transmission.torrents.set(HASH_A, {
+    status: 4,
+    percentDone: 0.42,
+    error: 0,
+  });
+  const list = await releaseRequests.listReleaseRequests(
+    cfg(),
+    acct(REQ1_ID),
+    "mine",
+  );
+  const view = list.requests.find((entry) => entry.id === request.id)!;
+  assert.equal(view.status, "grabbed");
+  assert.equal(view.target, "transmission");
+  assert.deepEqual(view.transfer, { state: "downloading", percent: 42 });
+  // The observed state is persisted, not just shown.
+  const stored = storage
+    .database()
+    .prepare(
+      "SELECT transfer_state, transfer_percent, transfer_error FROM release_requests WHERE id = ?",
+    )
+    .get(request.id) as {
+    transfer_state: string | null;
+    transfer_percent: number | null;
+    transfer_error: string | null;
+  };
+  assert.equal(stored.transfer_state, "downloading");
+  assert.equal(stored.transfer_percent, 42);
+  assert.equal(stored.transfer_error, null);
+
+  // Transmission becomes unreachable: the listing still answers, and the
+  // row keeps the last recorded state — progress is never faked, never
+  // cleared.
+  storage.saveConfig({
+    ...cfgWithTransmission(),
+    transmission: {
+      url: "http://127.0.0.1:9",
+      username: "admin",
+      password: TRANSMISSION_PASSWORD,
+      downloadDir: "/downloads/velvarr",
+    },
+  });
+  const degraded = await releaseRequests.listReleaseRequests(
+    cfg(),
+    acct(REQ1_ID),
+    "mine",
+  );
+  const degradedView = degraded.requests.find(
+    (entry) => entry.id === request.id,
+  )!;
+  assert.deepEqual(degradedView.transfer, {
+    state: "downloading",
+    percent: 42,
+  });
+});
+
+test("Transmission's own error words become the row's transfer state", async () => {
+  storage.saveConfig(cfgWithTransmission());
+  const { key } = await searchOne({ guid: "tx-transfer-error-1" });
+  const { request } = await fileRelease(key);
+  await decide(MOD_ID, request.id, "approved");
+  upstream.transmission.torrents.set(HASH_A, {
+    status: 0,
+    percentDone: 0,
+    error: 3,
+    errorString: "Unregistered torrent",
+  });
+  const list = await releaseRequests.listReleaseRequests(
+    cfg(),
+    acct(REQ1_ID),
+    "mine",
+  );
+  const view = list.requests.find((entry) => entry.id === request.id)!;
+  assert.deepEqual(view.transfer, {
+    state: "error",
+    percent: 0,
+    error: "Unregistered torrent",
+  });
+  const stored = storage
+    .database()
+    .prepare("SELECT transfer_error FROM release_requests WHERE id = ?")
+    .get(request.id) as { transfer_error: string | null };
+  assert.equal(stored.transfer_error, "Unregistered torrent");
+});
+
+test("a magnet pointer wins when the torrent file is a redirect or missing", async () => {
+  storage.saveConfig(cfgWithTransmission());
+  const magnet = `magnet:?xt=urn:btih:${HASH_B}&dn=x`;
+  // Prowlarr 302s the file to a magnet URI: the pointer is the torrent.
+  upstream.downloadMode = "magnet-redirect";
+  const redirected = await searchOne({
+    guid: "tx-magnet-1",
+    magnetUrl: magnet,
+  });
+  const first = await fileRelease(redirected.key);
+  const grabbed = await decide(MOD_ID, first.request.id, "approved");
+  assert.equal(grabbed.status, "grabbed");
+  assert.equal(grabbed.detail, "Sent to Transmission.");
+  const add = upstream.transmission.adds[0]!;
+  assert.equal(add.args.filename, magnet);
+  assert.ok(!("metainfo" in add.args));
+  const stored = storage
+    .database()
+    .prepare("SELECT info_hash FROM release_requests WHERE id = ?")
+    .get(first.request.id) as { info_hash: string | null };
+  assert.equal(stored.info_hash, HASH_B);
+  assert.equal(pushes.length, 0);
+
+  // A dead file link falls back to the magnet the same way.
+  upstream.downloadMode = "notfound";
+  upstream.transmission.adds = [];
+  const missing = await searchOne({ guid: "tx-magnet-2", magnetUrl: magnet });
+  const second = await fileRelease(missing.key);
+  const grabbedAgain = await decide(MOD_ID, second.request.id, "approved");
+  assert.equal(grabbedAgain.status, "grabbed");
+  assert.equal(upstream.transmission.adds[0]!.args.filename, magnet);
+  assert.ok(!("metainfo" in upstream.transmission.adds[0]!.args));
+  const storedAgain = storage
+    .database()
+    .prepare("SELECT info_hash FROM release_requests WHERE id = ?")
+    .get(second.request.id) as { info_hash: string | null };
+  assert.equal(storedAgain.info_hash, HASH_B);
+});
+
+test("a download link off the Prowlarr origin is never fetched; the magnet or nothing wins", async () => {
+  storage.saveConfig(cfgWithTransmission());
+  const magnet = `magnet:?xt=urn:btih:${HASH_B}`;
+  // With a magnet present, the refused fetch falls back to it.
+  const withMagnet = await searchOne({
+    guid: "tx-foreign-1",
+    downloadUrl: `https://evil.example/dl/file.torrent?apikey=${PW_KEY}`,
+    magnetUrl: magnet,
+  });
+  const first = await fileRelease(withMagnet.key);
+  const grabbed = await decide(MOD_ID, first.request.id, "approved");
+  assert.equal(grabbed.status, "grabbed");
+  assert.equal(upstream.transmission.adds[0]!.args.filename, magnet);
+  const stored = storage
+    .database()
+    .prepare("SELECT info_hash FROM release_requests WHERE id = ?")
+    .get(first.request.id) as { info_hash: string | null };
+  assert.equal(stored.info_hash, HASH_B);
+
+  // Without a magnet, the refused link is a proven non-send: nothing was
+  // handed to Transmission, and no request left for the foreign host.
+  upstream.transmission.adds = [];
+  upstream.transmission.calls = [];
+  const withoutMagnet = await searchOne({
+    guid: "tx-foreign-2",
+    downloadUrl: `https://evil.example/dl/file.torrent?apikey=${PW_KEY}`,
+  });
+  const second = await fileRelease(withoutMagnet.key);
+  const failed = await decide(MOD_ID, second.request.id, "approved");
+  assert.equal(failed.status, "failed");
+  assert.match(failed.detail ?? "", /no usable torrent file or magnet link/);
+  scrubProof(failed.detail ?? "");
+  assert.equal(upstream.transmission.adds.length, 0);
+  assert.equal(upstream.transmission.calls.length, 0);
+});
+
+test("a rejected row does not hold its release: the same release can be grabbed again", async () => {
+  // Whisparr-only config: the rejection path rows decided before
+  // Transmission existed went through.
+  const { key } = await searchOne({ guid: "tx-rejected-1" });
+  const first = await fileRelease(key);
+  upstream.pushMode = "rejected";
+  const rejected = await decide(MOD_ID, first.request.id, "approved");
+  assert.equal(rejected.status, "rejected");
+  assert.equal(pushes.length, 1);
+  // rejected is settled: it holds neither the account nor the release. The
+  // hold indexes exclude it, so the next grab of the same release sends
+  // again instead of failing with the claim-lost refusal.
+  const again = await fileRelease(key);
+  assert.equal(again.request.status, "pending");
+  upstream.pushMode = "approved";
+  const grabbed = await decide(MOD_ID, again.request.id, "approved");
+  assert.equal(grabbed.status, "grabbed");
+  assert.equal(grabbed.detail, "Sent to Whisparr.");
+  assert.equal(grabbed.target, "whisparr");
+  assert.equal(pushes.length, 2);
+});
+
+test("grabEnabled follows the targets: Transmission alone is enough, neither is not", async () => {
+  // Transmission configured, Whisparr removed entirely: still grabbable.
+  const transmissionOnly = cfgWithTransmission();
+  delete transmissionOnly.whisparr;
+  const withTx = await searchViaRoute("query", transmissionOnly);
+  assert.equal(withTx.body.configured, true);
+  assert.equal(withTx.body.grabEnabled, true);
+  // Neither target: Prowlarr still searches, but nothing can be grabbed.
+  const neither = baseConfig();
+  delete neither.whisparr;
+  const off = await searchViaRoute("query", neither);
+  assert.equal(off.body.configured, true);
+  assert.equal(off.body.grabEnabled, false);
+});
+
+test("no surface of the transmission flow carries a secret or the key-carrying URL", async () => {
+  storage.saveConfig(cfgWithTransmission());
+  // The search surface.
+  upstream.searchRows = [row({ guid: "tx-secrets-1", title: "Secrets One" })];
+  const search = await searchViaRoute("query");
+  scrubProof(search.text);
+  scrubProofPassword(search.text);
+  const key = search.body.releases[0]!.key;
+  // The created request answer and the listing surface, grabbed row included.
+  const filed = await fileRelease(key);
+  const createdText = JSON.stringify(filed);
+  scrubProof(createdText);
+  scrubProofPassword(createdText);
+  await decide(MOD_ID, filed.request.id, "approved");
+  upstream.transmission.torrents.set(HASH_A, {
+    status: 4,
+    percentDone: 0.42,
+    error: 0,
+  });
+  const listed = await releaseRequests.listReleaseRequests(
+    cfg(),
+    acct(MOD_ID),
+    "all",
+  );
+  const listText = JSON.stringify(listed);
+  scrubProof(listText);
+  scrubProofPassword(listText);
+  // The unknown-and-check surface: the settle answer is scrubbed too.
+  const second = await searchOne({ guid: "tx-secrets-2" });
+  const held = await fileRelease(second.key);
+  upstream.transmission.rpcMode = "hang";
+  try {
+    transmission.setTransmissionTimeoutForTest(50);
+    await decide(MOD_ID, held.request.id, "approved");
+  } finally {
+    transmission.setTransmissionTimeoutForTest(undefined);
+    upstream.transmission.rpcMode = "ok";
+  }
+  backdateAttempt(held.request.id, 3 * 60_000);
+  const checked = await releaseRequests.checkUnknownRelease(
+    cfg(),
+    acct(REQ1_ID),
+    held.request.id,
+  );
+  const checkText = JSON.stringify(checked);
+  scrubProof(checkText);
+  scrubProofPassword(checkText);
+  // The proven-failure detail carrying Transmission's own words.
+  upstream.transmission.addMode = "refused";
+  const third = await searchOne({ guid: "tx-secrets-3" });
+  const refused = await fileRelease(third.key);
+  const failed = await decide(MOD_ID, refused.request.id, "approved");
+  const failedText = JSON.stringify(failed);
+  scrubProof(failedText);
+  scrubProofPassword(failedText);
+  // The admin surfaces: saved shape, status probe, draft test.
+  upstream.transmission.addMode = "added";
+  const shape = await adminRoutes.adminUpdateIntegrations(
+    req("PATCH", "/api/admin/integrations", {
+      transmissionUrl: origin,
+      transmissionUsername: "admin",
+      transmissionPassword: TRANSMISSION_PASSWORD,
+      transmissionDownloadDir: "/downloads/velvarr",
+    }),
+    adminCtx(),
+  );
+  const shapeText = await shape.text();
+  scrubProof(shapeText);
+  scrubProofPassword(shapeText);
+  const status = await adminRoutes.adminTransmission(adminCtx());
+  const statusText = await status.text();
+  scrubProof(statusText);
+  scrubProofPassword(statusText);
+  const draft = await adminRoutes.adminTransmissionTest(
+    req("POST", "/api/admin/transmission/test", {
+      url: origin,
+      username: "admin",
+      password: TRANSMISSION_PASSWORD,
+      downloadDir: "/downloads/velvarr",
+    }),
+    adminCtx(),
+  );
+  const draftText = await draft.text();
+  scrubProof(draftText);
+  scrubProofPassword(draftText);
+});
+
+// --- property tests (fast-check, fixed seed 42 per property) ---
+
+// Latin1-safe alphabet: every generated byte is one UTF-8 code unit, so the
+// encoder's length prefixes and the scanner's byte reads agree exactly.
+const BENCODE_ALPHABET =
+  "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.!/";
+const arbitraryBencodeBytes = fc
+  .array(fc.nat(BENCODE_ALPHABET.length - 1), { minLength: 0, maxLength: 64 })
+  .map((indexes) => indexes.map((i) => BENCODE_ALPHABET[i]!).join(""));
+
+const { value: arbBencodeValue } = fc.letrec(
+  (tie): { value: fc.Arbitrary<BencodeValue> } => ({
+    value: fc.oneof(
+      fc.integer({ min: -(2 ** 31), max: 2 ** 31 }),
+      arbitraryBencodeBytes,
+      // tie() is untyped in fast-check 4.x; the casts keep the recursion
+      // inside BencodeValue for the oneof's inferred type.
+      fc.array(tie("value") as fc.Arbitrary<BencodeValue>, { maxLength: 6 }),
+      fc.dictionary(
+        arbitraryBencodeBytes,
+        tie("value") as fc.Arbitrary<BencodeValue>,
+        { maxKeys: 6 },
+      ),
+    ),
+  }),
+);
+
+/** An info dict: the only shape torrentInfoHash accepts at the top level,
+ * because every BitTorrent info value is a dict. */
+const arbInfoDict = fc.dictionary(arbitraryBencodeBytes, arbBencodeValue, {
+  maxKeys: 8,
+});
+
+test("property: torrentInfoHash hashes the exact info bytes of a well-formed torrent", () => {
+  // Oracle: SHA-1 over be(info) computed here, never via the module under
+  // test, reached through generated torrent structure.
+  fc.assert(
+    fc.property(arbInfoDict, (info) => {
+      const bytes = be({ announce: "http://fixture.invalid/announce", info });
+      const expected = createHash("sha1").update(be(info)).digest("hex");
+      assert.equal(transmission.torrentInfoHash(bytes), expected);
+    }),
+    { seed: 42, numRuns: 150 },
+  );
+});
+
+test("property: a truncated torrent is null or the exact hash, never a throw", () => {
+  fc.assert(
+    fc.property(
+      arbInfoDict,
+      fc.integer({ min: 0, max: 4096 }),
+      (info, cutRaw) => {
+        const bytes = be({ announce: "x", info });
+        const truncated = bytes.subarray(0, Math.min(cutRaw, bytes.length));
+        const result = transmission.torrentInfoHash(truncated);
+        const expected = createHash("sha1").update(be(info)).digest("hex");
+        assert.ok(
+          result === null || result === expected,
+          `unexpected result ${String(result)}`,
+        );
+      },
+    ),
+    { seed: 42, numRuns: 150 },
+  );
+});
+
+test("property: torrentInfoHash survives arbitrary bytes without throwing", () => {
+  // Oracle: total function — every input answers null or a 40-hex hash.
+  fc.assert(
+    fc.property(fc.uint8Array({ minLength: 0, maxLength: 512 }), (bytes) => {
+      let result: string | null;
+      try {
+        result = transmission.torrentInfoHash(bytes);
+      } catch (err) {
+        return assert.fail(`threw on ${String(err)}`);
+      }
+      assert.ok(
+        result === null || /^[0-9a-f]{40}$/.test(result),
+        `unexpected result ${String(result)}`,
+      );
+    }),
+    { seed: 42, numRuns: 150 },
+  );
+});
+
+test("property: magnetInfoHash round-trips 40-hex btih values, case-mixed", () => {
+  const mixedHex = fc
+    .stringMatching(/^[0-9a-f]{40}$/)
+    .map((hex) =>
+      [...hex].map((ch, i) => (i % 2 === 0 ? ch.toUpperCase() : ch)).join(""),
+    );
+  fc.assert(
+    fc.property(mixedHex, (hex) => {
+      const magnet = `magnet:?xt=urn:btih:${hex}&dn=Fixture&tr=http://fixture.invalid/announce`;
+      assert.equal(transmission.magnetInfoHash(magnet), hex.toLowerCase());
+    }),
+    { seed: 42, numRuns: 150 },
+  );
+});
+
+test("property: magnetInfoHash decodes base32 btih values to the same hex", () => {
+  // Independent oracle: RFC 4648 base32 decode computed here, not via the
+  // module under test.
+  const base32ToHex = (value: string): string => {
+    const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let acc = 0;
+    let bits = 0;
+    const out: number[] = [];
+    for (const ch of value.toUpperCase()) {
+      acc = (acc << 5) | ALPHABET.indexOf(ch);
+      bits += 5;
+      if (bits >= 8) {
+        out.push((acc >>> (bits - 8)) & 0xff);
+        bits -= 8;
+      }
+    }
+    return out.map((b) => b.toString(16).padStart(2, "0")).join("");
+  };
+  const mixedBase32 = fc
+    .stringMatching(/^[a-z2-7]{32}$/)
+    .map((value) =>
+      [...value].map((ch, i) => (i % 3 === 0 ? ch.toUpperCase() : ch)).join(""),
+    );
+  fc.assert(
+    fc.property(mixedBase32, (value) => {
+      assert.equal(
+        transmission.magnetInfoHash(`magnet:?xt=urn:btih:${value}`),
+        base32ToHex(value),
+      );
+    }),
+    { seed: 42, numRuns: 150 },
+  );
+});
+
+test("property: magnetInfoHash rejects everything that is not a btih magnet", () => {
+  fc.assert(
+    fc.property(fc.string({ maxLength: 120 }), (junk) => {
+      // A generated string that happens to be a real magnet is outside this
+      // property's scope; every other string must answer null.
+      if (junk.toLowerCase().startsWith("magnet:")) return;
+      assert.equal(transmission.magnetInfoHash(junk), null);
+    }),
+    { seed: 42, numRuns: 150 },
+  );
 });

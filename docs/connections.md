@@ -1,6 +1,7 @@
 # Connection settings
 
-Administrators manage Jellyfin, Whisparr, and Prowlarr in **Settings → Connections**.
+Administrators manage Jellyfin, Whisparr, Prowlarr, and Transmission in
+**Settings → Connections**.
 Each service uses the same compact cards and status indicators as **Metadata
 providers** and **AI**. See the [metadata providers guide](metadata-providers.md)
 for those credentials and the [AI guide](ai.md) for the AI cards.
@@ -12,7 +13,7 @@ cards wait.
 
 ## Edit a connection
 
-1. Choose **Edit** on Jellyfin, Whisparr, or Prowlarr.
+1. Choose **Edit** on Jellyfin, Whisparr, Prowlarr, or Transmission.
 2. Update that service's fields. Leave a configured API key blank to keep it.
 3. Choose **Save**, or **Cancel** to discard the draft.
 
@@ -92,7 +93,44 @@ comes from Prowlarr and contains the Prowlarr API key. Velvarr sends that
 link to Whisparr and never passes it to a browser.
 
 Velvarr sends releases to Whisparr only while Whisparr is configured and
-delivery (**Send approved requests to Whisparr**) is on.
+delivery (**Send approved requests to Whisparr**) is on, and no Transmission
+connection takes the release first. See [Transmission](#transmission).
 
 **Remove connection** asks for confirmation before removing the saved Prowlarr
 URL and credential. Release requests already made stay.
+
+## Transmission
+
+Transmission is optional. With it, Velvarr grabs approved releases straight
+into its download directory instead of sending them to Whisparr. Point the
+download directory at a folder Jellyfin watches, so the downloaded files
+become watchable without a Whisparr import. Without Transmission, releases
+still go to Whisparr as before.
+
+Transmission's editor contains its URL, an optional username and password,
+and the download directory.
+
+- **Transmission URL** follows the rules of the other connections: https, or
+  http for a loopback address and, with `VELVARR_ALLOW_HTTP=1`, a private
+  address. The RPC path Velvarr calls is `/transmission/rpc` on that base
+  URL.
+- **Username** and **Password** are optional and protect the RPC interface
+  with HTTP Basic auth. Velvarr stores the password encrypted, never shows
+  it again, and never sends it to a browser. Leave the password blank to
+  keep the saved one. The saved password stays only while the URL keeps its
+  origin and the username stays the same; a move to another origin or a new
+  username requires the password again.
+- **Download directory** is the path on the Transmission host that receives
+  the downloads. Velvarr passes it to Transmission with each torrent.
+
+**Check connection** reads Transmission's session status with the typed
+values, without saving them.
+
+Approved releases go to Transmission while it is configured; Whisparr release
+delivery then stays idle. The request keeps its approval flow, and the
+request row shows the live transfer state: queued, downloading with a
+percentage, seeding, or Transmission's own error words.
+
+**Remove connection** asks for confirmation before removing the saved
+Transmission URL, credentials, and download directory. Release requests
+already made stay.

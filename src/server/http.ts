@@ -1,5 +1,5 @@
-// Shared upstream HTTP layer for the Jellyfin, Whisparr, Prowlarr, TPDB, and
-// StashDB integrations.
+// Shared upstream HTTP layer for the Jellyfin, Whisparr, Prowlarr,
+// Transmission, TPDB, and StashDB integrations.
 
 import { isIP } from "node:net";
 
@@ -250,7 +250,8 @@ export function sourceError(
   return { provider, ...shelfError(err) };
 }
 
-export type Service = "jellyfin" | "whisparr" | "prowlarr" | "tpdb" | "stashdb";
+export type Service =
+  "jellyfin" | "whisparr" | "prowlarr" | "transmission" | "tpdb" | "stashdb";
 
 function serviceName(service: Service): string {
   switch (service) {
@@ -258,6 +259,8 @@ function serviceName(service: Service): string {
       return "Whisparr";
     case "prowlarr":
       return "Prowlarr";
+    case "transmission":
+      return "Transmission";
     case "tpdb":
       return "TPDB";
     case "stashdb":

@@ -8,8 +8,9 @@ process backed by one SQLite file: the UI, the JSON API, and two background
 loops (acquisition and discovery) run in that one server. Administrators
 approve requests; an acquisition worker records every delivery attempt in
 SQLite before it touches the network, so a crash never loses or duplicates an
-add. With Prowlarr configured, Search also lists indexer releases and can
-send a chosen one to Whisparr ([Release requests](#release-requests)).
+add. With Prowlarr configured, Search also lists indexer releases and sends a
+chosen one to Whisparr, or straight into Transmission when it is configured
+([Release requests](#release-requests)).
 
 ## Architecture
 
@@ -81,6 +82,9 @@ flowchart LR
   `src/server/notify.ts`.
 - **Whisparr adapter** — `src/server/whisparr.ts` (add, find by exact
   identity, observe).
+- **Transmission adapter** — `src/server/transmission.ts` (RPC client with
+  the session-id handshake, torrent add, torrent-get progress, torrent info
+  hash).
 - **Jellyfin adapter** — `src/server/jellyfin.ts` (auth, libraries,
   playback resolution).
 - **Discovery cache loop** — `src/server/discovery.ts`; warms the
@@ -90,6 +94,8 @@ flowchart LR
 - **TPDB** — theporndb.net (movies, scenes, performers, studios).
 - **StashDB** — stashdb.org (scenes, performers, studios), GraphQL.
 - **Whisparr (Eros)** — the acquisition manager at the operator's host.
+- **Transmission** — the optional direct download target for releases at the
+  operator's host.
 - **Jellyfin** — the media server; also the identity provider (sign-in
   validates each user against Jellyfin).
 
@@ -253,14 +259,24 @@ the acquisition worker.
   permission rules as title requests. A unique index allows one active
   request per account and release.
 - **Grab** — approval claims the row `approved` → `grabbing` in one atomic
-  update, so two approvers send once. The server then calls
-  `POST /api/v3/release/push` with title, protocol, publish date, link, and
-  size, but no indexer name: Whisparr resolves names against its own
-  indexers. After a restart the server resolves the release again by key or
-  recorded title. Whisparr answers 200 with a decision list and decides like
-  an RSS item, so a release that matches no movie in its library is refused
-  (`Unknown Movie`) with nothing downloaded. Velvarr stores that outcome as
-  `rejected`, with Whisparr's reasons.
+  update, so two approvers send once. The claim also records the target:
+  Transmission when it is configured, Whisparr otherwise.
+  - **Whisparr target** — the server calls `POST /api/v3/release/push` with
+    title, protocol, publish date, link, and size, but no indexer name:
+    Whisparr resolves names against its own indexers. After a restart the
+    server resolves the release again by key or recorded title. Whisparr
+    answers 200 with a decision list and decides like an RSS item, so a
+    release that matches no movie in its library is refused
+    (`Unknown Movie`) with nothing downloaded. Velvarr stores that outcome
+    as `rejected`, with Whisparr's reasons.
+  - **Transmission target** — the server fetches the release's torrent file
+    from its own configured Prowlarr origin (never another host, no
+    redirects, at most 5 MB, bencode-validated) and computes the torrent's
+    info hash before it calls Transmission, so a lost answer can be settled
+    later by that hash. It then runs `torrent-add` with the file's bytes, or
+    the release's magnet link when the file is unavailable, into the
+    configured download directory. Transmission's answer names the outcome;
+    a duplicate add counts as grabbed.
 
 A release request holds one of these statuses:
 
@@ -268,17 +284,22 @@ A release request holds one of these statuses:
 | --- | --- |
 | `pending` | Waiting for approval. |
 | `approved` | Approved, and the send has not started or still waits. |
-| `grabbing` | The push call is in flight. |
-| `grabbed` | Whisparr accepted the release. |
+| `grabbing` | The send call is in flight. |
+| `grabbed` | The target accepted the release: Whisparr's push, or the Transmission add. |
 | `rejected` | Whisparr refused it, with its reasons. |
 | `failed` | Proven not sent: the release is gone, a 4xx answer, or another request holds it. |
 | `unknown` | The call may have been processed: timeout, 5xx, bad reply, or a restart mid-call. |
 | `declined` / `cancelled` | A staff decision, or the requester withdrew it. |
 
 An `unknown` or crash-orphaned `grabbing` row holds its release, so Velvarr
-never sends it blindly twice. After two minutes, **Check status** reads
-Whisparr's grab history: a grab of that title since the attempt means
-`grabbed`, and a clean read means `failed` and frees the release. Boot turns
+never sends it blindly twice. After two minutes, **Check status** settles it
+against the row's target: a Transmission row is settled with one
+`torrent-get` for the stored info hash — a torrent Transmission holds means
+`grabbed`, and a clean read means `failed` and frees the release; a Whisparr
+row reads Whisparr's grab history the same way. While a Transmission row is
+`grabbed`, listing the requests records its live transfer state: queued,
+downloading with a percentage, seeding, stopped, or Transmission's error. If
+Transmission is unreachable, the last recorded state stays. Boot turns
 crash-orphaned `grabbing` rows into `unknown`. Only one request per release
 can hold `grabbing`, `grabbed`, or `unknown` across all accounts.
 

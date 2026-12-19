@@ -1,10 +1,11 @@
-// Release requests turn one opaque indexer release into a single Whisparr
-// send under the same approval rules as catalog titles. The intent row is
-// stored before any network call; the approved → grabbing claim is one
-// atomic UPDATE, so exactly one push runs per release however many approvers
-// race; an unknown outcome holds the release until Check status settles it
-// against Whisparr's history. The table stands alone: the catalog request
-// and acquisition flow is untouched.
+// Release requests turn one opaque indexer release into a single send under
+// the same approval rules as catalog titles: to Transmission when it is
+// configured, otherwise to Whisparr. The intent row is stored before any
+// network call; the approved → grabbing claim is one atomic UPDATE that also
+// names the target, so exactly one send runs per release however many
+// approvers race; an unknown outcome holds the release until Check status
+// settles it against the claimed target's answer. The table stands alone:
+// the catalog request and acquisition flow is untouched.
 
 import { randomUUID } from "node:crypto";
 import type { Account, IntegrationConfig } from "../lib/contracts.ts";
@@ -12,6 +13,7 @@ import type {
   ReleaseRequestList,
   ReleaseRequestStatus,
   ReleaseRequestView,
+  ReleaseTransferState,
 } from "../lib/releases.ts";
 import { AppError, errorReason } from "./http.ts";
 import {
@@ -28,6 +30,14 @@ import {
   transaction,
 } from "./storage.ts";
 import {
+  addTransmissionTorrent,
+  fetchTransmissionTorrent,
+  magnetInfoHash,
+  transmissionConfigured,
+  transmissionProgress,
+  torrentInfoHash,
+} from "./transmission.ts";
+import {
   pushReleaseToWhisparr,
   releasePushReady,
   whisparrGrabbedSince,
@@ -40,13 +50,15 @@ export const RELEASE_OPEN_CAP = 100;
  *  matter how long they are. */
 const DETAIL_MAX = 600;
 
-/** An unknown send may still be in flight upstream; settling against
- *  Whisparr's history sooner risks reading a decision Whisparr has not made
+/** An unknown send may still be in flight upstream; settling against the
+ *  claimed target's answer sooner risks reading a decision it has not made
  *  yet. */
 const SETTLE_AFTER_MS = 2 * 60_000;
 
-// Mirror of the release_requests row (migration 21). detail arrives already
-// key-scrubbed and passes through views as stored.
+// Mirror of the release_requests row (migration 22). detail arrives already
+// key-scrubbed and passes through views as stored. info_hash is the
+// identity recorded before the add; target names the delivery the claim
+// chose; transfer_* is the live state last observed on a listing.
 type ReleaseRequestRow = {
   id: string;
   account_id: string;
@@ -64,6 +76,17 @@ type ReleaseRequestRow = {
   decided_at: number | null;
   attempt_at: number | null;
   updated_at: number;
+  info_hash: string | null;
+  target: string | null;
+  transfer_state: string | null;
+  transfer_percent: number | null;
+  transfer_error: string | null;
+};
+
+/** A row as the listing query returns it: the mirror plus the requester
+ * name the JOIN adds. */
+type ListedReleaseRequestRow = ReleaseRequestRow & {
+  requester_name: string | null;
 };
 
 function rowById(id: string): ReleaseRequestRow | undefined {
@@ -93,6 +116,21 @@ function toView(
   if (withRequester && row.requester_name) {
     view.requestedBy = row.requester_name;
     view.requestedById = row.account_id;
+  }
+  // The stored target names the delivery this send was claimed for; only
+  // the two known values are emitted — anything else is pre-migration data
+  // and stays absent rather than invented.
+  if (row.target === "whisparr" || row.target === "transmission") {
+    view.target = row.target;
+  }
+  // Transfer state appears only once one was recorded for the row; the
+  // state is emitted as stored, never re-derived.
+  if (row.transfer_state !== null) {
+    view.transfer = {
+      state: row.transfer_state as ReleaseTransferState,
+      percent: row.transfer_percent ?? 0,
+      ...(row.transfer_error ? { error: row.transfer_error } : {}),
+    };
   }
   return view;
 }
@@ -128,11 +166,13 @@ export async function submitReleaseRequest(
       "That release is no longer available. Search again.",
     );
   }
-  if (!releasePushReady(config)) {
+  // Either target enables delivery: Transmission takes every grab when it
+  // is configured, otherwise Whisparr's push must be ready.
+  if (!(transmissionConfigured(config) || releasePushReady(config))) {
     throw new AppError(
       409,
       "delivery_disabled",
-      "Whisparr is not configured or delivery is paused, so releases cannot be sent.",
+      "No grab target is configured, so releases cannot be sent.",
     );
   }
   const id = randomUUID();
@@ -215,11 +255,16 @@ export async function decideReleaseRequest(
   id: string,
   decision: "approved" | "declined",
 ): Promise<ReleaseRequestView> {
-  if (decision === "approved" && !releasePushReady(config)) {
+  // Either target enables delivery: Transmission takes every grab when it
+  // is configured, otherwise Whisparr's push must be ready.
+  if (
+    decision === "approved" &&
+    !(transmissionConfigured(config) || releasePushReady(config))
+  ) {
     throw new AppError(
       409,
       "delivery_disabled",
-      "Whisparr is not configured or delivery is paused, so releases cannot be sent.",
+      "No grab target is configured, so releases cannot be sent.",
     );
   }
   let send = false;
@@ -306,17 +351,25 @@ export function cancelReleaseRequest(
 const CLAIM_LOST_DETAIL =
   "Another request already sent this release, or its outcome is still being settled.";
 
-/** Send one approved release to Whisparr. The claim hands the send to
- *  exactly one caller; every failure after it is either a proven non-send
- *  (failed) or a held outcome (unknown). */
+/** Send one approved release to the target the claim named: Transmission
+ *  when it was configured at claim time, otherwise Whisparr. The claim
+ *  hands the send to exactly one caller; every failure after it is either a
+ *  proven non-send (failed) or a held outcome (unknown). */
 async function grab(config: IntegrationConfig, id: string): Promise<void> {
   const now = Date.now();
   try {
     const claimed = database()
       .prepare(
-        "UPDATE release_requests SET status = 'grabbing', attempt_at = ?, updated_at = ? WHERE id = ? AND status = 'approved'",
+        "UPDATE release_requests SET status = 'grabbing', target = ?, attempt_at = ?, updated_at = ? WHERE id = ? AND status = 'approved'",
       )
-      .run(now, now, id).changes;
+      .run(
+        // Evaluated once, at claim time: whichever target is configured
+        // here owns this send and its outcome.
+        transmissionConfigured(config) ? "transmission" : "whisparr",
+        now,
+        now,
+        id,
+      ).changes;
     if (claimed !== 1) return;
   } catch (e) {
     if (isUniqueConflict(e, ["release_requests"])) {
@@ -338,12 +391,31 @@ async function grab(config: IntegrationConfig, id: string): Promise<void> {
   try {
     release = await resolveRelease(config, row.release_key, row.title);
   } catch (e) {
-    // resolveRelease failure is a proven non-send: nothing reached Whisparr.
+    // resolveRelease failure is a proven non-send: nothing reached the
+    // target, whichever one the claim named.
     finish(
       id,
       "failed",
       scrubKey(e instanceof Error ? e.message : errorReason(e), config),
     );
+    return;
+  }
+  if (row.target === "transmission") {
+    try {
+      await grabViaTransmission(config, id, release);
+    } catch (e) {
+      // Anything unexpected leaves the send unproven: hold the release
+      // until Check status settles it by the recorded info hash (or by its
+      // absence, which proves nothing was ever sent).
+      finish(
+        id,
+        "unknown",
+        scrubKey(
+          `${errorReason(e)} Check status before requesting again.`,
+          config,
+        ),
+      );
+    }
     return;
   }
   try {
@@ -394,6 +466,96 @@ async function grab(config: IntegrationConfig, id: string): Promise<void> {
   }
 }
 
+/** Transmission path of a claimed grab: fetch the .torrent server-side
+ *  through Prowlarr (origin-restricted there), fall back to the release's
+ *  magnet, record the identity hash before the add, then add. The hash is
+ *  recorded while the row is still `grabbing`, so an unknown add can always
+ *  be settled by hash and a cancelled row never records one. */
+async function grabViaTransmission(
+  config: IntegrationConfig,
+  id: string,
+  release: ProwlarrRelease,
+): Promise<void> {
+  // The release's download URL is upstream-controlled input; the fetcher
+  // accepts only origins the configured Prowlarr itself names, so a hostile
+  // URL never turns into a Velvarr fetch. The prowlarr access is guarded
+  // anyway: a release keyed under a since-removed Prowlarr has no origin to
+  // match against.
+  let source: { bytes: Uint8Array } | { magnet: string } | null = null;
+  let hash: string | null = null;
+  if (release.downloadUrl && config.prowlarr) {
+    try {
+      const fetched = await fetchTransmissionTorrent(
+        config.prowlarr.url,
+        release.downloadUrl,
+      );
+      if ("bytes" in fetched) {
+        const bytesHash = torrentInfoHash(fetched.bytes);
+        // A fetched file with no computable info hash is no better than no
+        // file: the magnet is the fallback there too.
+        if (bytesHash !== null) {
+          source = fetched;
+          hash = bytesHash;
+        }
+      } else {
+        source = fetched;
+        hash = magnetInfoHash(fetched.magnet);
+      }
+    } catch {
+      // Unavailable, too large, or invalid: the magnet is the fallback.
+    }
+  }
+  if (!source && release.magnetUrl) {
+    source = { magnet: release.magnetUrl };
+    hash = magnetInfoHash(release.magnetUrl);
+  }
+  if (!source || !hash) {
+    // Proven non-send: either nothing was handed to Transmission, or the
+    // source carries no identity (a magnet without btih) and could never
+    // be settled.
+    finish(
+      id,
+      "failed",
+      scrubKey(
+        "The release has no usable torrent file or magnet link.",
+        config,
+      ),
+    );
+    return;
+  }
+  // Recorded before the add: whatever the add's outcome, Check status can
+  // settle this row by asking Transmission about this hash alone. The hash
+  // comes from the bytes or the magnet itself, never from the release row's
+  // reported value.
+  database()
+    .prepare(
+      "UPDATE release_requests SET info_hash = ?, updated_at = ? WHERE id = ? AND status = 'grabbing'",
+    )
+    .run(hash, Date.now(), id);
+  const result = await addTransmissionTorrent(config, source, hash);
+  switch (result.outcome) {
+    case "added":
+      finish(id, "grabbed", "Sent to Transmission.");
+      return;
+    case "duplicate":
+      finish(id, "grabbed", "Transmission already had this torrent.");
+      return;
+    case "failed":
+      finish(id, "failed", scrubKey(result.reason, config));
+      return;
+    case "unknown":
+      finish(
+        id,
+        "unknown",
+        scrubKey(
+          `${result.reason} Whether Transmission took it is not known; check status.`,
+          config,
+        ),
+      );
+      return;
+  }
+}
+
 function finish(
   id: string,
   status: ReleaseRequestStatus,
@@ -438,8 +600,47 @@ export async function checkUnknownRelease(
     throw new AppError(
       409,
       "check_too_soon",
-      "Whisparr may still be handling this release. Check again in a couple of minutes.",
+      row.target === "transmission"
+        ? "Transmission may still be handling this release. Check again in a couple of minutes."
+        : "Whisparr may still be handling this release. Check again in a couple of minutes.",
     );
+  }
+  if (row.target === "transmission") {
+    // A transmission row whose config disappeared mid-flight cannot be
+    // settled against it; the row stays unknown.
+    if (!config.transmission) {
+      throw new AppError(
+        409,
+        "not_configured",
+        "Transmission is not configured.",
+      );
+    }
+    // The info hash is recorded before any add, so its absence proves the
+    // release was never sent: settle failed here, with no upstream call.
+    if (row.info_hash === null) {
+      database()
+        .prepare(
+          "UPDATE release_requests SET status = 'failed', detail = ?, updated_at = ? WHERE id = ? AND status = 'unknown'",
+        )
+        .run(
+          "The release was never sent to Transmission, so it is safe to request again.",
+          Date.now(),
+          id,
+        );
+      return viewOf(id);
+    }
+    const progress = await transmissionProgress(config, [row.info_hash]);
+    const held = progress.has(row.info_hash);
+    const status: ReleaseRequestStatus = held ? "grabbed" : "failed";
+    const detail = held
+      ? "Transmission has this torrent."
+      : "Transmission does not have this torrent, so it is safe to request again.";
+    database()
+      .prepare(
+        "UPDATE release_requests SET status = ?, detail = ?, updated_at = ? WHERE id = ? AND status = 'unknown'",
+      )
+      .run(status, detail, Date.now(), id);
+    return viewOf(id);
   }
   if (!config.whisparr?.url || !config.whisparr.apiKey) {
     throw new AppError(409, "not_configured", "Whisparr is not configured.");
@@ -465,8 +666,9 @@ export async function checkUnknownRelease(
 // --- boot recovery ---
 
 /** Boot calls this: a send that died mid-call is never retried, so its row
- *  becomes unknown and waits for Check status against Whisparr's history.
- *  Returns the number of rows moved. */
+ *  becomes unknown and waits for Check status against the claimed target
+ *  (the target column survives this flip). Returns the number of rows
+ *  moved. */
 export function recoverReleaseGrabs(): number {
   return Number(
     database()
@@ -482,10 +684,80 @@ export function recoverReleaseGrabs(): number {
 
 // --- listing ---
 
-export function listReleaseRequests(
+/** Persist the live transfer state Transmission reports for the listing's
+ *  grabbed Transmission rows. One RPC covers all of them; each observed
+ *  state is recorded on the row so it survives Transmission being
+ *  unreachable later. A row Transmission no longer holds keeps its last
+ *  recorded state — progress is never faked, never cleared. Any probe
+ *  failure degrades to those recorded states: the listing itself must not
+ *  fail because Transmission is down. */
+async function recordTransmissionProgress(
+  config: IntegrationConfig,
+  rows: ListedReleaseRequestRow[],
+): Promise<void> {
+  // Only grabbed Transmission rows with a recorded info hash can carry
+  // live state; every other row keeps what was recorded before. No watched
+  // row means no RPC call at all.
+  const watched: { row: ListedReleaseRequestRow; hash: string }[] = [];
+  for (const row of rows) {
+    if (
+      row.target === "transmission" &&
+      row.info_hash !== null &&
+      row.status === "grabbed"
+    ) {
+      watched.push({ row, hash: row.info_hash });
+    }
+  }
+  if (watched.length === 0) return;
+  try {
+    const progress = await transmissionProgress(
+      config,
+      watched.map((entry) => entry.hash),
+    );
+    for (const entry of watched) {
+      const transfer = progress.get(entry.hash);
+      // Transmission does not hold this torrent: the last recorded state
+      // stands.
+      if (!transfer) continue;
+      database()
+        .prepare(
+          "UPDATE release_requests SET transfer_state = ?, transfer_percent = ?, transfer_error = ? WHERE id = ? AND status = 'grabbed' AND info_hash = ?",
+        )
+        .run(
+          transfer.state,
+          transfer.percent,
+          // The error words belong to the error state only; every other
+          // state clears a stale error.
+          transfer.state === "error" ? (transfer.error ?? null) : null,
+          entry.row.id,
+          entry.hash,
+        );
+      // Re-read the recorded row so the answer shows the observed state,
+      // not the state the query read before the probe.
+      const fresh = rowById(entry.row.id);
+      if (fresh) {
+        const listed = rows.indexOf(entry.row);
+        if (listed >= 0) {
+          rows[listed] = { ...fresh, requester_name: entry.row.requester_name };
+        }
+      }
+    }
+  } catch {
+    // Transmission unreachable, or a recording write failed: every watched
+    // row keeps the state recorded earlier and the listing still answers.
+    // Degrading to recorded state is honest; a failed listing or an
+    // invented progress number is not.
+  }
+}
+
+/** List release requests for a viewer. Grabbed Transmission rows get their
+ *  live transfer state probed and recorded first, so the answer shows what
+ *  Transmission reports now. */
+export async function listReleaseRequests(
+  config: IntegrationConfig,
   viewer: Account,
   scope: "mine" | "all" | "pending",
-): ReleaseRequestList {
+): Promise<ReleaseRequestList> {
   const staff = viewer.role === "admin" || viewer.role === "moderator";
   if (!staff && scope !== "mine") {
     throw new AppError(403, "forbidden", "Staff access required.");
@@ -500,9 +772,8 @@ export function listReleaseRequests(
     .prepare(
       `SELECT r.*, a.name AS requester_name FROM release_requests AS r JOIN accounts AS a ON a.id = r.account_id ${where} ORDER BY r.created_at DESC LIMIT 200`,
     )
-    .all(...(scope === "mine" ? [viewer.id] : [])) as (ReleaseRequestRow & {
-    requester_name: string | null;
-  })[];
+    .all(...(scope === "mine" ? [viewer.id] : [])) as ListedReleaseRequestRow[];
+  await recordTransmissionProgress(config, rows);
   const requests = rows.map((row) => toView(row, scope !== "mine"));
   // Staff screens carry the queue size; a requester's own list needs none.
   let pendingApprovals = 0;
