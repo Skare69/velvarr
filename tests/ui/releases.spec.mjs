@@ -101,6 +101,24 @@ scenario(
 scenario(
   "A slow indexer search counts elapsed seconds, then shows its results",
   async ({ page, control }) => {
+    // Wrap the page's interval timers so the case can see the wait's own
+    // timer: useElapsedSeconds must clear it when the wait ends, and a
+    // leaked one keeps ticking behind the rendered results.
+    await page.addInitScript(() => {
+      const live = new Set();
+      const nativeInterval = window.setInterval.bind(window);
+      const nativeClear = window.clearInterval.bind(window);
+      window.setInterval = (fn, ms, ...args) => {
+        const id = nativeInterval(fn, ms, ...args);
+        live.add(id);
+        return id;
+      };
+      window.clearInterval = (id) => {
+        live.delete(id);
+        return nativeClear(id);
+      };
+      window.__liveIntervals = () => [...live];
+    });
     // holdReleases parks the /api/releases response, so the section waits
     // like it does on a slow Prowlarr fan-out. The counter stays hidden for
     // the first seconds (ELAPSED_SHOWN_FROM_S in src/components/releases.tsx),
@@ -111,6 +129,9 @@ scenario(
     await expect(line).toHaveText("Searching your indexers…", {
       timeout: 2000,
     });
+    // The wait runs on an interval: at least one is live while it holds.
+    const waiting = await page.evaluate(() => window.__liveIntervals());
+    assert.ok(waiting.length >= 1, "no interval runs while the section waits");
     await expect(line).toContainText(/Searching your indexers… \d+ s$/, {
       timeout: 15000,
     });
@@ -120,6 +141,14 @@ scenario(
     await control({ holdReleases: false });
     await expect(releasesSection(page).getByRole("status")).toHaveCount(0);
     await expect(releasesSection(page).locator(".panel")).toHaveCount(2);
+    // The wait's interval is cleared with the wait: no timer that was live
+    // during it may still tick behind the rendered results.
+    const ended = await page.evaluate(() => window.__liveIntervals());
+    assert.deepEqual(
+      ended.filter((id) => waiting.includes(id)),
+      [],
+      "the wait's interval was never cleared",
+    );
   },
 );
 
