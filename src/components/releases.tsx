@@ -511,53 +511,55 @@ function ReleaseRequestRow({
               Check status
             </button>
           )}
-          {canCancel && (
-            <>
-              <button
-                type="button"
-                className="btn btn-danger"
-                disabled={busy}
-                onClick={() => cancelRef.current?.showModal()}
-              >
-                Cancel request
-              </button>
-              <dialog
-                ref={cancelRef}
-                className="bulk-dialog"
-                aria-labelledby={titleId}
-              >
-                <div className="p-5">
-                  <h3 id={titleId} className="font-semibold">
-                    Cancel “{r.title}”?
-                  </h3>
-                  <p className="mt-2 text-sm text-muted">
-                    Cancelling withdraws this request. A release Whisparr
-                    already received is not taken back.
-                  </p>
-                  <div className="mt-4 flex justify-end gap-2">
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => cancelRef.current?.close()}
-                    >
-                      Keep request
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      disabled={busy}
-                      onClick={() => {
-                        cancelRef.current?.close();
-                        onDecide(r.id, "cancelled");
-                      }}
-                    >
-                      Cancel request
-                    </button>
-                  </div>
-                </div>
-              </dialog>
-            </>
-          )}
+        </div>
+      )}
+      {/* Cancel sits apart from Approve/Decline (settings-destructive-row) so
+          a mis-tap near the primary decision cannot cancel the request. */}
+      {canCancel && (
+        <div className="settings-destructive-row">
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={busy}
+            onClick={() => cancelRef.current?.showModal()}
+          >
+            Cancel request
+          </button>
+          <dialog
+            ref={cancelRef}
+            className="bulk-dialog"
+            aria-labelledby={titleId}
+          >
+            <div className="p-5">
+              <h3 id={titleId} className="font-semibold">
+                Cancel “{r.title}”?
+              </h3>
+              <p className="mt-2 text-sm text-muted">
+                Cancelling withdraws this request. A release Whisparr already
+                received is not taken back.
+              </p>
+              <div className="mt-4 flex justify-end gap-2">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => cancelRef.current?.close()}
+                >
+                  Keep request
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={busy}
+                  onClick={() => {
+                    cancelRef.current?.close();
+                    onDecide(r.id, "cancelled");
+                  }}
+                >
+                  Cancel request
+                </button>
+              </div>
+            </div>
+          </dialog>
         </div>
       )}
       {rowError !== null && rowError.id === r.id && (
