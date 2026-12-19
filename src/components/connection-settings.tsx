@@ -66,6 +66,11 @@ export function ConnectionsSettings({
           onRetry={load}
         />
       )}
+      {/* One accent per surface, in card order: Jellyfin is always primary;
+          each later card becomes primary once every earlier editor is closed.
+          A forced-open setup editor (unconfigured Whisparr or Transmission)
+          holds the primary action from the cards after it, never from the
+          cards before it. */}
       {(["jellyfin", "whisparr", "prowlarr"] as const).map((service) => (
         <ConnectionCard
           key={service}
@@ -73,8 +78,8 @@ export function ConnectionsSettings({
           primaryAction={
             service === "jellyfin" ||
             (service === "whisparr"
-              ? !jellyfinEditing && !transmissionEditing
-              : !jellyfinEditing && !whisparrEditing && !transmissionEditing)
+              ? !jellyfinEditing
+              : !jellyfinEditing && !whisparrEditing)
           }
           onEditingChange={
             service === "jellyfin"

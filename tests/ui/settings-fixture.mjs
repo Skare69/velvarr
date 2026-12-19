@@ -54,6 +54,7 @@ const initial = () => ({
     pathMappings: [{ whisparrPrefix: "/data/media", jellyfinPrefix: "/media" }],
   },
   prowlarr: null,
+  transmission: null,
   providers: {
     tpdb: { configured: true, source: "stored" },
     stashdb: { configured: true, source: "stored" },
@@ -488,6 +489,21 @@ const server = http.createServer(async (req, res) => {
                   config.prowlarr?.apiKeyConfigured === true,
               }
             : null;
+        // Transmission-only save branch (VELV-413): a blank URL removes the
+        // connection and a blank password keeps the stored one, so a
+        // Transmission PATCH never disturbs the other cards. The fixture
+        // has no origin rule; that is server-side behavior.
+        if ("transmissionUrl" in b)
+          config.transmission = b.transmissionUrl
+            ? {
+                url: b.transmissionUrl,
+                username: b.transmissionUsername || undefined,
+                downloadDir: b.transmissionDownloadDir ?? "",
+                passwordConfigured:
+                  Boolean(b.transmissionPassword) ||
+                  config.transmission?.passwordConfigured === true,
+              }
+            : null;
         for (const [key, id] of [
           ["tpdbApiToken", "tpdb"],
           ["stashdbApiKey", "stashdb"],
@@ -676,6 +692,26 @@ const server = http.createServer(async (req, res) => {
         appName: "Prowlarr",
         version: draftTest ? "draft-version" : "3.0.1",
         indexerCount: 4,
+      });
+    }
+    if (
+      path === "/api/admin/transmission" ||
+      path === "/api/admin/transmission/test"
+    ) {
+      const draftTest = path.endsWith("/test");
+      if (probeHeld(path)) await hold(heldProbe);
+      if (requestGeneration !== generation)
+        return error(res, 409, "Obsolete test request.");
+      // No saved connection, or a draft with no URL, answers as
+      // unconfigured like the real routes do.
+      if (!draftTest && !config.transmission)
+        return json(res, 200, { configured: false });
+      if (draftTest && !request.body?.url?.trim())
+        return json(res, 200, { configured: false });
+      return json(res, 200, {
+        configured: true,
+        appName: "Transmission",
+        version: draftTest ? "draft-version" : "4.0.6",
       });
     }
     if (path.startsWith("/api/admin/providers/")) {

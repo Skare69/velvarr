@@ -568,8 +568,9 @@ scenario(
     await edit(w).click();
     assert.deepEqual(
       await page.getByRole("heading", { level: 2 }).allTextContents(),
-      // Discord is a connection card, beside Jellyfin, Whisparr and Prowlarr.
-      ["Jellyfin", "Whisparr", "Prowlarr", "Discord"],
+      // Transmission joined the connection cards between Prowlarr and
+      // Discord (VELV-413).
+      ["Jellyfin", "Whisparr", "Prowlarr", "Transmission", "Discord"],
     );
     assert.equal(
       await page.locator(".settings-page div[aria-label]:not([role])").count(),
