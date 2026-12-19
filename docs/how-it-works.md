@@ -162,6 +162,23 @@ Cloudflare limit of 20 requests per 10 seconds. The announcement does not
 state the scope of the Cloudflare limit. Velvarr keeps its smaller budget
 of 60 requests per minute.
 
+### Rate limits dashboard
+
+Settings → Rate limits shows the live state of these budgets to
+administrators. It reads `GET /api/admin/rate-limits` every 5 seconds
+while the tab is open. For each budget (TPDB API, TPDB artwork, StashDB),
+it shows the requests in each window, the time until the next slot is
+free, and the time left of a TPDB pause.
+
+The dashboard also shows the last 20 calls for TPDB, StashDB, Whisparr,
+Prowlarr, and Jellyfin that Velvarr throttled, that the provider answered
+with 429, that failed, or that took 5 seconds or more. It also shows
+counts for each service since the server started. The log keeps the
+method, the path without the query string, the duration, the status, and
+the error. It keeps no request bodies or keys. Transmission and Discord
+calls do not use this layer, so the dashboard does not show them. The
+data is local to one Velvarr process and starts empty after a restart.
+
 ## From request to playback
 
 The main use case: a user requests a title, an approver lets it through, the

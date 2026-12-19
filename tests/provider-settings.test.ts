@@ -194,6 +194,7 @@ test("settings deep links name the tab of their card; every other hash keeps Con
   // A tab's own anchor keeps that tab across a reload.
   assert.equal(settingsSectionForHash("#metadata"), "metadata");
   assert.equal(settingsSectionForHash("#ai"), "ai");
+  assert.equal(settingsSectionForHash("#limits"), "limits");
   assert.equal(settingsSectionForHash("#connections"), "connections");
   // Discover's key links target exactly these two headings.
   assert.equal(settingsSectionForHash("#provider-heading-tpdb"), "metadata");

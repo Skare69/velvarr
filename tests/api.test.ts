@@ -34,10 +34,15 @@ import {
   artworkStoreStateForTest,
   setArtworkStoreBudgetForTest,
 } from "../src/server/artwork-store.ts";
-import { catalogImageUrl, normalizeFacetName } from "../src/lib/contracts.ts";
+import {
+  UPSTREAM_ACTIVITY_SERVICES,
+  catalogImageUrl,
+  normalizeFacetName,
+} from "../src/lib/contracts.ts";
 import type { IntegrationConfig, ProviderCheck } from "../src/lib/contracts.ts";
 import type {
   DuplicateMoviesResponse,
+  RateLimitsSnapshot,
   TpdbMergeRequest,
   TpdbMergeResponse,
 } from "../src/lib/contracts.ts";
@@ -10231,6 +10236,28 @@ test("requests: lifecycle, autoApprove, privacy, roles, origin", async () => {
       id: TPDB_MOVIE3,
     }),
   );
+});
+
+test("GET /api/admin/rate-limits: admin-only snapshot of budgets and activity", async () => {
+  await boot();
+  const owner = await loginAs("owner");
+  const member = await loginAs("member");
+  const res = await call("GET", "/api/admin/rate-limits", { cookie: owner });
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as RateLimitsSnapshot;
+  assert.deepEqual(
+    body.budgets.map((b) => b.id),
+    ["tpdb-api", "tpdb-artwork", "stashdb"],
+  );
+  assert.deepEqual(
+    body.activity.map((a) => a.service),
+    [...UPSTREAM_ACTIVITY_SERVICES],
+  );
+  const denied = await call("GET", "/api/admin/rate-limits", {
+    cookie: member,
+  });
+  assert.equal(denied.status, 403);
+  await errorShape(denied, 403);
 });
 
 test("availability: distinct verdicts under the caller's own token", async () => {

@@ -60,6 +60,7 @@ docker compose up -d
 - Performer match suggestions: a performer page with only one provider offers the probable record on the other provider, with a score and the evidence. You confirm each merge.
 - Possible duplicate TPDB movies on the detail page, with evidence. An administrator can submit a merge to TPDB in one click: TPDB records it under the account of the stored TPDB key. Other users get a report to copy, and a user with the merge grant can merge the pair in Velvarr.
 - Configure optional [Discord notifications](docs/configuration.md#discord-notifications) in Settings → Connections → Discord without a restart.
+- Settings → Rate limits shows the live TPDB and StashDB request budgets, a TPDB pause with its countdown, and the last throttled, failed, or slow calls for each service.
 - Optional [Smarter library matching](docs/ai.md) and natural-language search.
   AI flags possible Jellyfin matches for administrator review, sorts similar titles, and suggests real search tags.
 

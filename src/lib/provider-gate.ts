@@ -8,6 +8,8 @@
 // injected fail callback: plain data in, and http.ts throws its own AppError
 // from it.
 
+import type { RateLimitWindow } from "./contracts.ts";
+
 /** Dispatch budgets for the public metadata providers. StashDB's API rules
  * require the 60-per-minute cap. TPDB announced (Discord, 2026-12-06) 120
  * requests per minute per user plus a Cloudflare limit of 20 requests per
@@ -285,5 +287,31 @@ export function createProviderRateLimit(
         );
       }
     },
+  };
+}
+
+/** A read-only view of a gate's state at `time` (monotonic ms) for the
+ * rate-limit dashboard. An entry counts as live exactly when refusalAt would
+ * keep it; nothing is pruned, so the gate's own decisions are unchanged. */
+export function gateUsage(
+  windows: readonly RateWindow[],
+  state: ProviderGateState,
+  time: number,
+): { windows: RateLimitWindow[]; pauseMs: number } {
+  return {
+    windows: windows.map(({ limit, windowMs, window }, i) => {
+      const live = (state.starts[i] ?? []).filter(
+        (start) => start > time - windowMs,
+      );
+      return {
+        limit,
+        used: live.length,
+        windowMs,
+        window,
+        nextFreeInMs: live.length === 0 ? null : live[0]! + windowMs - time,
+      };
+    }),
+    // cooldownUntil starts at -Infinity: max(0, -Infinity) is 0.
+    pauseMs: Math.max(0, Math.ceil(state.cooldown.cooldownUntil - time)),
   };
 }

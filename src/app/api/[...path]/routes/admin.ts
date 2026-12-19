@@ -36,6 +36,7 @@ import {
   upstreamCheckError,
   validateBaseUrl,
   validateToken,
+  rateLimitSnapshot,
 } from "../../../../server/http.ts";
 import {
   getServer,
@@ -1410,6 +1411,12 @@ export const routes: RouteDef[] = [
     segments: ["admin", "integrations"],
     auth: "admin",
     run: async (ctx) => json(integrationsShape(ctx.config)),
+  },
+  {
+    method: "GET",
+    segments: ["admin", "rate-limits"],
+    auth: "admin",
+    run: async () => json(rateLimitSnapshot()),
   },
   {
     method: "GET",

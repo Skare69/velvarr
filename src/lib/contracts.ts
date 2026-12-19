@@ -1085,3 +1085,105 @@ export type ProviderCheck =
       error: { code: string; message: string };
       keyFingerprint?: string;
     };
+
+/** Upstream services whose calls pass the shared HTTP layer
+ * (src/server/http.ts requestBounded) and so appear in the rate-limit
+ * dashboard's activity log. Transmission and Discord use their own fetch and
+ * are not covered. */
+export const UPSTREAM_ACTIVITY_SERVICES = [
+  "tpdb",
+  "stashdb",
+  "whisparr",
+  "prowlarr",
+  "jellyfin",
+] as const;
+export type UpstreamActivityService =
+  (typeof UPSTREAM_ACTIVITY_SERVICES)[number];
+
+/** One sliding window of a Velvarr dispatch budget, as of the snapshot. */
+export type RateLimitWindow = {
+  /** Dispatches the budget allows per window. */
+  limit: number;
+  /** Dispatches counted inside the window at the snapshot time. */
+  used: number;
+  windowMs: number;
+  /** Human label from the budget, e.g. "minute" or "10 seconds". */
+  window: string;
+  /** Ms until the oldest counted dispatch leaves the window, so one more
+   * dispatch fits; null when the window counts no dispatch. */
+  nextFreeInMs: number | null;
+};
+
+/** One Velvarr-side dispatch budget (one gate state in http.ts). */
+export type RateLimitBudget = {
+  /** Gate state key: "tpdb-api", "tpdb-artwork" or "stashdb". */
+  id: string;
+  provider: CatalogProvider;
+  /** "TPDB API", "TPDB artwork", "StashDB". */
+  label: string;
+  /** The public hosts that draw this budget. */
+  hosts: string[];
+  windows: RateLimitWindow[];
+  /** Ms left of the provider's Retry-After pause; 0 when no pause runs. */
+  pauseMs: number;
+  /** How long a dispatch may wait for a free slot before it is refused;
+   * 0 means a full window refuses at once. */
+  waitMs: number;
+};
+
+/** What went wrong (or slow) with one upstream call:
+ * - "throttled": Velvarr's own budget or the provider pause refused the
+ *   call before it left the server;
+ * - "provider_429": the provider answered HTTP 429;
+ * - "failed": any other error (status, timeout, network, bad body);
+ * - "slow": the call succeeded but took at least `slowMs`. */
+export type UpstreamEventKind =
+  "throttled" | "provider_429" | "failed" | "slow";
+
+export type UpstreamEvent = {
+  /** Epoch ms when the call finished. */
+  at: number;
+  kind: UpstreamEventKind;
+  method: string;
+  /** The request path without its query string. */
+  path: string;
+  durationMs: number;
+  /** HTTP status the upstream answered with; null when none arrived. */
+  upstreamStatus: number | null;
+  /** Velvarr error code; null for "slow". */
+  code: string | null;
+  /** Velvarr error message; null for "slow". */
+  message: string | null;
+};
+
+/** Counts since the server process started. */
+export type UpstreamTotals = {
+  calls: number;
+  throttled: number;
+  provider429: number;
+  failed: number;
+  slow: number;
+};
+
+export type UpstreamActivity = {
+  service: UpstreamActivityService;
+  totals: UpstreamTotals;
+  /** Newest first, at most RATE_LIMIT_EVENT_CAP entries. */
+  recent: UpstreamEvent[];
+};
+
+export const RATE_LIMIT_EVENT_CAP = 20;
+
+/** GET /api/admin/rate-limits: a read-only snapshot of Velvarr's upstream
+ * dispatch budgets and recent upstream trouble. Process-local: other
+ * Velvarr processes and other apps on the same provider account are not
+ * counted. */
+export type RateLimitsSnapshot = {
+  /** Server epoch ms of the snapshot. */
+  now: number;
+  /** A successful call at or above this duration is logged as "slow". */
+  slowMs: number;
+  budgets: RateLimitBudget[];
+  /** One entry per UPSTREAM_ACTIVITY_SERVICES member, in that order. */
+  activity: UpstreamActivity[];
+};

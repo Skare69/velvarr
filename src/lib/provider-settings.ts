@@ -25,15 +25,21 @@ export function connectionState(input: {
   return check.verified ? "connected" : "failed";
 }
 
-export const SETTINGS_SECTIONS = ["connections", "metadata", "ai"] as const;
+export const SETTINGS_SECTIONS = [
+  "connections",
+  "metadata",
+  "ai",
+  "limits",
+] as const;
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 
 /** Which Settings tab a hash targets. A tab's own anchor (`#connections`,
- * `#metadata`, `#ai`) names it, so a reload stays on the open tab. Card
- * deep links name a card: Discover's key links point at provider headings
- * (`provider-heading-tpdb` / `provider-heading-stashdb`) on the metadata tab;
- * Browse's describe-search link points at `prose-heading` on the AI tab,
- * beside `judgment-heading`. Any other hash stays on Connections. */
+ * `#metadata`, `#ai`, `#limits`) names it, so a reload stays on the open
+ * tab. Card deep links name a card: Discover's key links point at provider
+ * headings (`provider-heading-tpdb` / `provider-heading-stashdb`) on the
+ * metadata tab; Browse's describe-search link points at `prose-heading` on
+ * the AI tab, beside `judgment-heading`. Any other hash stays on
+ * Connections. */
 export function settingsSectionForHash(hash: string): SettingsSection {
   const tab = SETTINGS_SECTIONS.find((s) => hash === "#" + s);
   if (tab) return tab;

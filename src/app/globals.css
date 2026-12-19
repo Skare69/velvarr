@@ -1733,6 +1733,167 @@ a.media-card {
   margin-top: 18px;
   padding-top: 18px;
 }
+/* Settings → Rate limits (rate-limits.tsx). "Full" has no warning token of
+   its own: it borrows the amber edge of the shared status palette. */
+.rate-limits-intro {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  max-width: 75ch;
+  color: var(--color-muted);
+  font-size: 0.875rem;
+}
+.rate-limits-status {
+  margin-top: 12px;
+  font-size: 0.8125rem;
+  color: var(--color-muted);
+}
+.rate-limits-poll-error {
+  color: var(--color-danger);
+}
+.rate-limits-budgets > h2 {
+  font-size: 1.2rem;
+  font-weight: 650;
+}
+.rate-limits-budget-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  gap: 22px;
+  margin-top: 12px;
+}
+.rate-limits-budget {
+  min-width: 0;
+}
+.rate-limits-budget h3,
+.rate-limits-service h3 {
+  font-size: 1rem;
+  font-weight: 650;
+}
+.connection-state.rate-limits-full {
+  color: var(--status-requested-edge);
+  background: color-mix(in srgb, var(--status-requested-edge) 12%, transparent);
+}
+.rate-limits-hosts {
+  margin-top: 4px;
+  font-size: 0.8125rem;
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+.rate-limits-windows {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+}
+.rate-limits-window-line {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 12px;
+  font-size: 0.875rem;
+}
+.rate-limits-frees {
+  color: var(--color-muted);
+}
+.rate-limits-meter {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin-top: 6px;
+  appearance: none;
+  border: 1px solid var(--color-edge);
+  border-radius: 5px;
+  background: var(--color-raised);
+}
+.rate-limits-meter::-webkit-meter-bar {
+  height: 100%;
+  border: 0;
+  border-radius: 5px;
+  background: var(--color-raised);
+}
+.rate-limits-meter::-webkit-meter-optimum-value,
+.rate-limits-meter::-webkit-meter-suboptimum-value,
+.rate-limits-meter::-webkit-meter-even-less-good-value {
+  border-radius: 5px;
+  background: var(--color-info);
+}
+.rate-limits-meter::-moz-meter-bar {
+  border-radius: 5px;
+  background: var(--color-info);
+}
+.rate-limits-meter[data-full]::-webkit-meter-optimum-value,
+.rate-limits-meter[data-full]::-webkit-meter-suboptimum-value,
+.rate-limits-meter[data-full]::-webkit-meter-even-less-good-value {
+  background: var(--status-requested-edge);
+}
+.rate-limits-meter[data-full]::-moz-meter-bar {
+  background: var(--status-requested-edge);
+}
+.rate-limits-wait {
+  margin-top: 14px;
+  font-size: 0.8125rem;
+  color: var(--color-muted);
+}
+.rate-limits-service {
+  margin-top: 18px;
+  padding-top: 18px;
+  border-top: 1px solid var(--color-edge);
+}
+.rate-limits-totals,
+.rate-limits-empty {
+  margin-top: 4px;
+  font-size: 0.875rem;
+  color: var(--color-muted);
+}
+/* The table keeps readable columns and scrolls inside its own box on a
+   narrow screen, so the page itself never scrolls sideways. */
+.rate-limits-table-wrap {
+  margin-top: 10px;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--color-edge);
+  border-radius: 10px;
+}
+.rate-limits-table {
+  width: 100%;
+  min-width: 44rem;
+  border-collapse: collapse;
+  font-size: 0.8125rem;
+}
+.rate-limits-table caption {
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  color: var(--color-muted);
+}
+.rate-limits-table th {
+  padding: 0.5rem 0.75rem;
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-align: left;
+  color: var(--color-muted);
+  border-top: 1px solid var(--color-edge);
+}
+.rate-limits-table td {
+  padding: 0.5rem 0.75rem;
+  vertical-align: top;
+  border-top: 1px solid var(--color-edge);
+}
+.rate-limits-request {
+  overflow-wrap: anywhere;
+}
+.rate-limits-nowrap {
+  white-space: nowrap;
+}
+.rate-limits-kind[data-kind="throttled"] {
+  color: var(--status-requested-edge);
+}
+.rate-limits-kind[data-kind="provider_429"],
+.rate-limits-kind[data-kind="failed"] {
+  color: var(--color-danger);
+}
+.rate-limits-kind[data-kind="slow"] {
+  color: var(--color-info);
+}
 .auth-page {
   min-height: 100dvh;
   display: grid;

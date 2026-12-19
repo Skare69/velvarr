@@ -11,6 +11,7 @@ import { ForbiddenPanel } from "./shared.tsx";
 import { ConnectionsSettings } from "./connection-settings.tsx";
 import { MetadataSettings } from "./metadata-settings.tsx";
 import { AiSettings } from "./ai-settings.tsx";
+import { RateLimitsSettings } from "./rate-limits.tsx";
 import {
   SETTINGS_SECTIONS,
   settingsSectionForHash,
@@ -74,6 +75,7 @@ export function SettingsView() {
             ["connections", "Connections"],
             ["metadata", "Metadata providers"],
             ["ai", "AI"],
+            ["limits", "Rate limits"],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -104,6 +106,14 @@ export function SettingsView() {
       <div hidden={section !== "ai"}>
         <div className="settings-content">
           <AiSettings onForbidden={forbid} {...operations} />
+        </div>
+      </div>
+      <div hidden={section !== "limits"}>
+        <div className="settings-content">
+          <RateLimitsSettings
+            active={section === "limits"}
+            onForbidden={forbid}
+          />
         </div>
       </div>
     </section>

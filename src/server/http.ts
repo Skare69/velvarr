@@ -5,21 +5,32 @@ import { isIP } from "node:net";
 
 import packageJson from "../../package.json" with { type: "json" };
 
-import type {
-  CatalogProvider,
-  ShelfError,
-  SourceError,
+import {
+  UPSTREAM_ACTIVITY_SERVICES,
+  type CatalogProvider,
+  type RateLimitsSnapshot,
+  type ShelfError,
+  type SourceError,
+  type UpstreamActivityService,
 } from "../lib/contracts.ts";
 
 import {
   PROVIDER_BUDGETS,
   createProviderRateLimit,
+  gateUsage,
   type ProviderBudget,
   type ProviderCooldownState,
   type ProviderGate,
   type ProviderGateFailure,
   type ProviderGateState,
 } from "../lib/provider-gate.ts";
+import {
+  SLOW_UPSTREAM_MS,
+  classifyUpstreamCall,
+  emptyUpstreamActivityLog,
+  recordUpstreamCall,
+  type UpstreamActivityLog,
+} from "../lib/upstream-activity.ts";
 
 import { tpdbChallengeFetch } from "./tpdb-flaresolverr.ts";
 
@@ -86,10 +97,23 @@ export const USER_AGENT = `Velvarr/${packageJson.version} (+https://github.com/S
 const gateStateRegistry = globalThis as typeof globalThis & {
   __velvarrProviderGateState?: Record<string, ProviderGateState>;
   __velvarrProviderGateCooldowns?: Record<string, ProviderCooldownState>;
+  __velvarrUpstreamActivity?: Partial<
+    Record<UpstreamActivityService, UpstreamActivityLog>
+  >;
 };
 const sharedGateState = (gateStateRegistry.__velvarrProviderGateState ??= {});
 const sharedCooldowns = (gateStateRegistry.__velvarrProviderGateCooldowns ??=
   {});
+// The rate-limit dashboard's per-service call log, shared the same way.
+const sharedActivity = (gateStateRegistry.__velvarrUpstreamActivity ??= {});
+function activityLog(service: UpstreamActivityService): UpstreamActivityLog {
+  return (sharedActivity[service] ??= emptyUpstreamActivityLog());
+}
+function isActivityService(
+  service: Service,
+): service is UpstreamActivityService {
+  return (UPSTREAM_ACTIVITY_SERVICES as readonly Service[]).includes(service);
+}
 // The gate reports a refusal as plain data (src/lib/provider-gate.ts keeps
 // no http.ts import); this copy of http.ts turns it into its own AppError.
 const failAppError = ({
@@ -186,6 +210,21 @@ const GATE_HOSTS: Record<
   },
 };
 
+// The dashboard names of each gate state (GATE_HOSTS `state`), in snapshot
+// order.
+const GATE_STATE_NAMES: Record<
+  string,
+  { id: string; label: string; provider: CatalogProvider }
+> = {
+  "api.theporndb.net": { id: "tpdb-api", label: "TPDB API", provider: "tpdb" },
+  "tpdb-artwork": {
+    id: "tpdb-artwork",
+    label: "TPDB artwork",
+    provider: "tpdb",
+  },
+  "stashdb.org": { id: "stashdb", label: "StashDB", provider: "stashdb" },
+};
+
 const providerGates = new Map<string, ProviderGate>();
 for (const [hostname, plan] of Object.entries(GATE_HOSTS)) {
   const budget = PROVIDER_BUDGETS[plan.budget];
@@ -207,10 +246,10 @@ export async function waitForProviderDispatch(target: string): Promise<void> {
   if (gate?.waitMs) await gate.admitWithin(gate.waitMs);
 }
 
-/** Test support: clears every gate's shared state in place, so gates already
- * handed out see the cleared windows and cooldown. A suite that exercises the
- * real request path calls it between tests to stay independent of how many
- * dispatches earlier tests made. */
+/** Test support: clears every gate's shared state and the upstream activity
+ * logs in place, so gates already handed out see the cleared windows and
+ * cooldown. A suite that exercises the real request path calls it between
+ * tests to stay independent of how many dispatches earlier tests made. */
 export function resetProviderGateState(): void {
   for (const state of Object.values(sharedGateState)) {
     state.starts.forEach((list) => {
@@ -220,6 +259,44 @@ export function resetProviderGateState(): void {
   for (const cooldown of Object.values(sharedCooldowns)) {
     cooldown.cooldownUntil = -Infinity;
   }
+  for (const log of Object.values(sharedActivity)) {
+    Object.assign(log.totals, emptyUpstreamActivityLog().totals);
+    log.recent.length = 0;
+  }
+}
+
+/** GET /api/admin/rate-limits: this process's dispatch budgets as of now,
+ * plus copies of the per-service upstream activity logs. */
+export function rateLimitSnapshot(): RateLimitsSnapshot {
+  const time = performance.now();
+  const plans = Object.entries(GATE_HOSTS);
+  return {
+    now: Date.now(),
+    slowMs: SLOW_UPSTREAM_MS,
+    budgets: Object.entries(GATE_STATE_NAMES).flatMap(([stateKey, names]) => {
+      const hosted = plans.filter(([, plan]) => plan.state === stateKey);
+      const plan = hosted[0]?.[1];
+      const budget = plan && PROVIDER_BUDGETS[plan.budget];
+      const state = sharedGateState[stateKey];
+      if (!plan || !budget || !state) return [];
+      return [
+        {
+          ...names,
+          hosts: hosted.map(([hostname]) => hostname),
+          ...gateUsage(budget.windows, state, time),
+          waitMs: plan.waitMs ?? 0,
+        },
+      ];
+    }),
+    activity: UPSTREAM_ACTIVITY_SERVICES.map((service) => {
+      const log = activityLog(service);
+      return {
+        service,
+        totals: { ...log.totals },
+        recent: log.recent.map((event) => ({ ...event })),
+      };
+    }),
+  };
 }
 
 /** Sanitized reason for degraded-mode logs. AppError messages are written for
@@ -556,6 +633,43 @@ function isDeadlineAbort(err: unknown): boolean {
   );
 }
 
+// Times each call and logs its final outcome for the rate-limit dashboard:
+// method, the path without its query string, the upstream status and
+// Velvarr's own code and message, never bodies, tokens or query strings.
+// dispatchBounded maps every failure to an AppError, so each outcome is
+// classified.
+async function requestBounded(
+  ...args: Parameters<typeof dispatchBounded>
+): Promise<{ bytes: Uint8Array; contentType: string }> {
+  const [, path, , service, method] = args;
+  const started = performance.now();
+  const record = (error: AppError | null) => {
+    if (!isActivityService(service)) return;
+    const durationMs = Math.round(performance.now() - started);
+    recordUpstreamCall(
+      activityLog(service),
+      classifyUpstreamCall({ error, durationMs, slowMs: SLOW_UPSTREAM_MS }),
+      {
+        at: Date.now(),
+        method,
+        path: path.split("?", 1)[0]!,
+        durationMs,
+        upstreamStatus: error?.upstreamStatus ?? null,
+        code: error?.code ?? null,
+        message: error?.message ?? null,
+      },
+    );
+  };
+  try {
+    const result = await dispatchBounded(...args);
+    record(null);
+    return result;
+  } catch (err) {
+    if (err instanceof AppError) record(err);
+    throw err;
+  }
+}
+
 // Deadlines. For a plain call the timer is the whole budget: it aborts the
 // fetch and the streaming body reads alike, and an abort releases the
 // reader. The TPDB FlareSolverr path has more: the solve carries its own cap
@@ -565,7 +679,7 @@ function isDeadlineAbort(err: unknown): boolean {
 // (isDeadlineAbort): deadline aborts map to upstream_timeout, every other
 // failure to upstream_unavailable. The AppErrors thrown on purpose
 // (validation, upstream status, bad body) pass through untouched.
-async function requestBounded(
+async function dispatchBounded(
   baseUrl: string,
   path: string,
   token: string,
