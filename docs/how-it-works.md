@@ -303,6 +303,42 @@ Transmission is unreachable, the last recorded state stays. Boot turns
 crash-orphaned `grabbing` rows into `unknown`. Only one request per release
 can hold `grabbing`, `grabbed`, or `unknown` across all accounts.
 
+## The PornoLab rail
+
+`GET /api/discover/shelf?id=pornolab` shows the newest releases of the one
+enabled indexer whose name matches "PornoLab". The shelf is present only
+when Prowlarr is configured; without a matching enabled indexer, or with no
+releases, the shelf is absent. The list is the newest 50 from one empty
+query, cached for 10 minutes with in-flight sharing, so two loads do not
+call Prowlarr twice.
+
+Each release gets the best poster the catalogs can honestly offer
+(`src/server/release-match.ts`), in this order:
+
+1. **Match.** The parsed title equals a TPDB movie or StashDB scene title,
+   and one independent fact agrees: the studio, a performer, or the exact
+   date. Two equally good candidates from one provider are ambiguous and
+   give none. The poster links the catalog detail page.
+2. **Likely match.** A looser candidate (one title contains the other, or
+   the studio with a date within three days, or the studio with a
+   performer, with shared title words) shows the poster with a visible
+   "Likely match" label. A sequel number must be equal, and a pack
+   ("Scene 1-4", "Collection") never gets a single scene's poster.
+3. **Studio art.** The recognised studio's own logo or poster, from a
+   studio entity with the exact published name.
+4. **Text tile.** The release title only.
+
+`parseReleaseTitle` strips the bracketed site, tag and date blocks, a forum
+id, the Russian half of a bilingual title, and resolution tags. A title the
+account hides by tag shows as a text tile: no poster, no studio art, no
+trace of it. The providers' own rate gates hold; matching runs three
+releases at a time process-wide, a load waits at most four seconds for the
+first 24, and the rest fill the cache in the background. The rail asks
+again a few times while tiles are pending. Results are cached per release
+(6 hours for a match, 30 minutes for none, 2 minutes after a failed
+lookup). A tile carries only the wire release view: no Prowlarr key, no
+download URL.
+
 ## Acquisition life cycle
 
 Every approved request creates one shared acquisition row per Whisparr

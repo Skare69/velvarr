@@ -7,16 +7,22 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import {
   ApiError,
   api,
+  detailHref,
   ErrorPanel,
+  ItemImage,
   messageOf,
+  spaClick,
   useApiGet,
   useSession,
 } from "./shared.tsx";
 import { REQUEST_DECISION_ERRORS } from "../lib/decisions.ts";
+import type { CatalogReference, ReleaseTile } from "../lib/contracts.ts";
+import { artSrcSet, imgSrc } from "../lib/contracts.ts";
 import {
   RELEASE_ACTIVE_STATUSES,
   type ReleaseRequestList,
@@ -178,27 +184,178 @@ function releaseDecisionError(e: unknown): string {
   return messageOf(e);
 }
 
+/* ---------- One grab flow per surface ---------- */
+
+/** One surface's grab flow, shared by its rows or tiles: the own-requests
+ * map, the in-flight release key, per-release failures, and the one confirm
+ * dialog the surface renders once. */
+type ReleaseGrab = {
+  /** Latest own request per release key; absent keys have no request. */
+  own: Map<string, ReleaseRequestView>;
+  /** The release key with a submit or check in flight; null when idle. */
+  pendingKey: string | null;
+  /** Submit/check failure per release key; cleared when that key starts a
+   * new flight. */
+  outcome: Map<string, string>;
+  ask: (release: ReleaseView) => void;
+  check: (request: ReleaseRequestView) => void;
+  dialogEl: ReactNode;
+};
+
+/* One surface's grab plumbing: the own-requests read, the confirm dialog,
+ * and the submit/check flights. `dep` is the surface's identity (the search
+ * query, the rail's items), so a new surface answer re-reads server truth.
+ * One hook per surface, many rows or tiles per hook: the callers render
+ * their slice, while the hook owns the one confirm dialog and the one
+ * flight at a time. */
+function useReleaseGrab(dep: unknown): ReleaseGrab {
+  const list = useApiGet<ReleaseRequestList>("/api/releases/requests", [dep], {
+    fresh: true,
+  });
+  const { account } = useSession();
+
+  // Latest own request per release key: the list may hold older settled
+  // rows (rejected, cancelled) beside the current one.
+  const own = useMemo(() => {
+    const map = new Map<string, ReleaseRequestView>();
+    for (const r of list.data?.requests ?? []) {
+      const prev = map.get(r.releaseKey);
+      if (
+        prev === undefined ||
+        r.createdAt > prev.createdAt ||
+        (r.createdAt === prev.createdAt && r.id > prev.id)
+      ) {
+        map.set(r.releaseKey, r);
+      }
+    }
+    return map;
+  }, [list.data]);
+
+  // An administrator, or an account with the auto-approve grant, is approved
+  // at once (server rule); the dialog wording and the confirm label follow.
+  const instant = account.role === "admin" || account.autoApprove;
+
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  // The release parked in the confirm dialog. Cleared whenever the dialog
+  // closes — confirm, "Not now", Esc — so a dismissed grab never leaves a
+  // release marked busy.
+  const [pending, setPending] = useState<ReleaseView | null>(null);
+  // The release key with a submit or check in flight; one flight at a time.
+  const [pendingKey, setPendingKey] = useState<string | null>(null);
+  // Submit/check failures per release key; a flight start drops its key's
+  // entry, exactly like the per-row error it replaces.
+  const [outcomes, setOutcomes] = useState<Map<string, string>>(new Map());
+
+  const ask = useCallback((release: ReleaseView) => {
+    setPending(release);
+    dialogRef.current?.showModal();
+  }, []);
+
+  async function submit() {
+    if (pendingKey !== null || pending === null) return;
+    const releaseKey = pending.key;
+    setPendingKey(releaseKey);
+    setOutcomes((prev) => {
+      const next = new Map(prev);
+      next.delete(releaseKey);
+      return next;
+    });
+    dialogRef.current?.close();
+    try {
+      await api<{ request: ReleaseRequestView }>("/api/releases/requests", {
+        method: "POST",
+        body: JSON.stringify({ releaseKey }),
+      });
+      list.reload(); // server truth, no optimism: the badge rides the reload
+    } catch (e: unknown) {
+      setOutcomes((prev) => new Map(prev).set(releaseKey, messageOf(e)));
+    } finally {
+      setPendingKey(null);
+    }
+  }
+
+  async function check(request: ReleaseRequestView) {
+    if (pendingKey !== null) return;
+    const releaseKey = request.releaseKey;
+    setPendingKey(releaseKey);
+    setOutcomes((prev) => {
+      const next = new Map(prev);
+      next.delete(releaseKey);
+      return next;
+    });
+    try {
+      await api(`/api/releases/requests/${request.id}/check`, {
+        method: "POST",
+      });
+      list.reload();
+    } catch (e: unknown) {
+      setOutcomes((prev) => new Map(prev).set(releaseKey, messageOf(e)));
+    } finally {
+      setPendingKey(null);
+    }
+  }
+
+  const dialogEl = (
+    <dialog ref={dialogRef} className="bulk-dialog" aria-labelledby={titleId}>
+      <div className="p-5">
+        <h3 id={titleId} className="font-semibold">
+          Grab this release?
+        </h3>
+        {pending !== null && (
+          <>
+            <p className="mt-2 text-sm">{pending.title}</p>
+            <p className="mt-2 text-sm text-muted">
+              {instant
+                ? "The release is grabbed as soon as you confirm."
+                : "A moderator has to approve it before it is grabbed."}
+            </p>
+          </>
+        )}
+        <div className="mt-4 flex justify-end gap-2">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => dialogRef.current?.close()}
+          >
+            Not now
+          </button>
+          <button
+            type="button"
+            className="btn btn-accent"
+            disabled={pendingKey !== null}
+            onClick={submit}
+          >
+            {instant ? "Grab release" : "Request release"}
+          </button>
+        </div>
+      </div>
+    </dialog>
+  );
+
+  return { own, pendingKey, outcome: outcomes, ask, check, dialogEl };
+}
+
 /* ---------- One release row ---------- */
 
 function ReleaseRow({
   release,
   grabEnabled,
-  instant,
   request,
-  reloadRequests,
+  grab,
 }: {
   release: ReleaseView;
   grabEnabled: boolean;
-  /** Admin or auto-approve grant: Whisparr receives the grab at once. */
-  instant: boolean;
   /** The account's latest request for this release; null when none. */
   request: ReleaseRequestView | null;
-  reloadRequests: () => void;
+  /** The section's shared grab flow; the dialog lives on the section, the
+   * row renders only its own slice of it. */
+  grab: ReleaseGrab;
 }) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // This row's slice of the shared flow: busy only while its own flight
+  // runs, failed only when its own submit or check failed.
+  const busy = grab.pendingKey === release.key;
+  const error = grab.outcome.get(release.key) ?? null;
 
   // An active request holds the release — the same hold the server enforces
   // (one active intent per account per release), so Grab hides instead of
@@ -220,40 +377,6 @@ function ReleaseRow({
   ]
     .filter(Boolean)
     .join(" · ");
-
-  async function submit() {
-    if (busy) return;
-    setBusy(true);
-    setError(null);
-    dialogRef.current?.close();
-    try {
-      await api<{ request: ReleaseRequestView }>("/api/releases/requests", {
-        method: "POST",
-        body: JSON.stringify({ releaseKey: release.key }),
-      });
-      reloadRequests(); // server truth, no optimism: the badge rides the reload
-    } catch (e: unknown) {
-      setError(messageOf(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function checkStatus() {
-    if (busy || request === null) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await api(`/api/releases/requests/${request.id}/check`, {
-        method: "POST",
-      });
-      reloadRequests();
-    } catch (e: unknown) {
-      setError(messageOf(e));
-    } finally {
-      setBusy(false);
-    }
-  }
 
   return (
     <div className="panel p-4">
@@ -289,7 +412,7 @@ function ReleaseRow({
               type="button"
               className="btn btn-accent"
               disabled={!grabEnabled || busy}
-              onClick={() => dialogRef.current?.showModal()}
+              onClick={() => grab.ask(release)}
             >
               Grab
             </button>
@@ -314,7 +437,7 @@ function ReleaseRow({
               type="button"
               className="btn mt-2"
               disabled={busy}
-              onClick={checkStatus}
+              onClick={() => grab.check(request)}
             >
               Check status
             </button>
@@ -326,37 +449,210 @@ function ReleaseRow({
           {error}
         </p>
       )}
-      <dialog ref={dialogRef} className="bulk-dialog" aria-labelledby={titleId}>
-        <div className="p-5">
-          <h3 id={titleId} className="font-semibold">
-            Grab this release?
-          </h3>
-          <p className="mt-2 text-sm">{release.title}</p>
-          <p className="mt-2 text-sm text-muted">
-            {instant
-              ? "The release is grabbed as soon as you confirm."
-              : "A moderator has to approve it before it is grabbed."}
-          </p>
-          <div className="mt-4 flex justify-end gap-2">
-            <button
-              type="button"
-              className="btn"
-              onClick={() => dialogRef.current?.close()}
-            >
-              Not now
-            </button>
-            <button
-              type="button"
-              className="btn btn-accent"
-              disabled={busy}
-              onClick={submit}
-            >
-              {instant ? "Grab release" : "Request release"}
-            </button>
-          </div>
-        </div>
-      </dialog>
     </div>
+  );
+}
+
+/* ---------- Release tiles (the PornoLab Discover rail) ---------- */
+
+/** One tile's art frame, honest by construction: a catalog poster only when
+ * the release matched a title ("Likely match" labels the looser tier), the
+ * recognised studio's own art when no title matched, and plain text when
+ * there is nothing to show. */
+function ReleaseTileArt({
+  tile,
+  onOpen,
+}: {
+  tile: ReleaseTile;
+  onOpen: (r: CatalogReference) => void;
+}) {
+  const { release, match, likely, studio } = tile;
+  if (match) {
+    return (
+      <a
+        href={detailHref(match.reference)}
+        className="discovery-release-art media-card"
+        onClick={spaClick(() => onOpen(match.reference))}
+        aria-label={`${match.title}; open catalog details`}
+      >
+        <ItemImage
+          name={match.title}
+          src={imgSrc(match.imageUrl)}
+          srcSet={artSrcSet(match.imageUrl)}
+          sizes="160px"
+          className="discovery-release-poster"
+        />
+        {likely && (
+          <span className="discovery-release-likely">Likely match</span>
+        )}
+      </a>
+    );
+  }
+  // No matched title: the studio's own art labels the tile — never a poster
+  // that might belong to another title.
+  const studioArt = studio?.logoUrl ?? studio?.imageUrl;
+  if (studio !== undefined && studioArt !== undefined) {
+    return (
+      <div
+        className="discovery-release-art discovery-release-studio"
+        role="img"
+        aria-label={`${studio.name} artwork; no catalog title found for this release`}
+      >
+        <ItemImage
+          name={studio.name}
+          src={imgSrc(studioArt)}
+          srcSet={artSrcSet(studioArt)}
+          className="discovery-release-studio-img"
+        />
+        <span className="discovery-release-likely">{studio.name}</span>
+      </div>
+    );
+  }
+  return (
+    <div className="discovery-release-plain">
+      <span className="discovery-release-plain-title">{release.title}</span>
+    </div>
+  );
+}
+
+function ReleaseTileCard({
+  tile,
+  grabEnabled,
+  grab,
+  onOpen,
+}: {
+  tile: ReleaseTile;
+  grabEnabled: boolean;
+  grab: ReleaseGrab;
+  onOpen: (r: CatalogReference) => void;
+}) {
+  const { release, match, studio } = tile;
+  const request = grab.own.get(release.key) ?? null;
+  // This tile's slice of the shared flow: busy only while its own flight
+  // runs, failed only when its own submit or check failed.
+  const busy = grab.pendingKey === release.key;
+  const outcome = grab.outcome.get(release.key);
+
+  // An active request holds the release — the same hold the server enforces
+  // (one active intent per account per release), so Grab hides instead of
+  // promising a second request the server would refuse.
+  const held =
+    request !== null &&
+    (RELEASE_ACTIVE_STATUSES as readonly string[]).includes(request.status);
+
+  const meta = [
+    formatSize(release.size),
+    release.seeders !== null
+      ? `${NUM_FMT.format(release.seeders)} seeders`
+      : null,
+    formatDate(release.publishDate),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  // The note is this tile's flight failure, else the request's own outcome
+  // words; a grabbed release with no failure says nothing.
+  const note =
+    outcome ??
+    (request !== null && request.detail && request.status !== "grabbed"
+      ? request.detail
+      : null);
+
+  return (
+    <div className="discovery-tile discovery-tile-release">
+      <ReleaseTileArt tile={tile} onOpen={onOpen} />
+      <div className="discovery-release-info">
+        {/* The plain tile already shows the title in its frame; the art
+            frames repeat it here, where the full text sits in the attr. */}
+        {(match !== undefined || studio !== undefined) && (
+          <span className="discovery-release-name" title={release.title}>
+            {release.title}
+          </span>
+        )}
+        <span className="discovery-release-meta">{meta}</span>
+      </div>
+      <div className="discovery-release-actions">
+        {request !== null && (
+          <span
+            className="state-badge"
+            data-state={RELEASE_STATUS_BADGE[request.status].state}
+          >
+            {RELEASE_STATUS_BADGE[request.status].label}
+          </span>
+        )}
+        {request !== null && request.status === "unknown" && (
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={() => grab.check(request)}
+          >
+            Check status
+          </button>
+        )}
+        {!held && (
+          <button
+            type="button"
+            className="btn btn-accent"
+            disabled={!grabEnabled || busy}
+            aria-busy={busy || undefined}
+            onClick={() => grab.ask(release)}
+          >
+            Grab
+          </button>
+        )}
+      </div>
+      {note !== null && (
+        <p
+          className="discovery-release-note"
+          role={outcome !== undefined ? "alert" : "status"}
+        >
+          {note}
+        </p>
+      )}
+      {request !== null && (
+        <>
+          <p className="discovery-release-note" role="status">
+            {releaseStatusLine(request.status, request.target)}
+          </p>
+          {request.transfer && (
+            <p className="discovery-release-note" role="status">
+              {releaseTransferLine(request.transfer)}
+            </p>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+/** The releases rail's tiles: one grab flow for the whole rail (one confirm
+ * dialog, one flight at a time), keyed on the items the shelf shipped, so a
+ * reloaded shelf re-reads server truth. Renders the tiles and the dialog
+ * only — the rail container lives in discover.tsx. */
+export function ReleaseTiles({
+  items,
+  grabEnabled,
+  onOpen,
+}: {
+  items: ReleaseTile[];
+  grabEnabled: boolean;
+  onOpen: (r: CatalogReference) => void;
+}) {
+  const grab = useReleaseGrab(items);
+  return (
+    <>
+      {items.map((tile) => (
+        <ReleaseTileCard
+          key={tile.release.key}
+          tile={tile}
+          grabEnabled={grabEnabled}
+          grab={grab}
+          onOpen={onOpen}
+        />
+      ))}
+      {grab.dialogEl}
+    </>
   );
 }
 
@@ -384,46 +680,20 @@ function useElapsedSeconds(active: boolean, resetKey: string): number {
 const ELAPSED_SHOWN_FROM_S = 5;
 
 export function ReleasesSection({ query }: { query: string }) {
-  const { account } = useSession();
   const headingId = useId();
   const search = useApiGet<ReleaseSearchResponse>(
     `/api/releases?q=${encodeURIComponent(query)}`,
     [query],
     { fresh: true },
   );
-  // The account's own requests: the badge and outcome line per row, and the
-  // hold that hides Grab. Reloaded after every action — server truth.
-  const requests = useApiGet<ReleaseRequestList>(
-    "/api/releases/requests",
-    [query],
-    { fresh: true },
-  );
+  // The grab flow: the own-requests read, the confirm dialog, the flights.
+  // Reloaded after every action — server truth.
+  const grab = useReleaseGrab(query);
 
   // The search is in flight while it has neither data nor an error — the
   // only render the user sees for up to 30 s on a slow indexer fleet.
   const searching = search.error === null && search.data === null;
   const elapsed = useElapsedSeconds(searching, query);
-
-  // An administrator, or an account with the auto-approve grant, is approved
-  // at once (server rule); the dialog wording and the confirm label follow.
-  const instant = account.role === "admin" || account.autoApprove;
-
-  // Latest own request per release key: the list may hold older settled rows
-  // (rejected, cancelled) beside the current one.
-  const requestMap = useMemo(() => {
-    const map = new Map<string, ReleaseRequestView>();
-    for (const r of requests.data?.requests ?? []) {
-      const prev = map.get(r.releaseKey);
-      if (
-        prev === undefined ||
-        r.createdAt > prev.createdAt ||
-        (r.createdAt === prev.createdAt && r.id > prev.id)
-      ) {
-        map.set(r.releaseKey, r);
-      }
-    }
-    return map;
-  }, [requests.data]);
 
   // Without Prowlarr the section does not exist — not even an empty state.
   if (search.data?.configured === false) return null;
@@ -477,9 +747,8 @@ export function ReleasesSection({ query }: { query: string }) {
                   key={rel.key}
                   release={rel}
                   grabEnabled={grabEnabled}
-                  instant={instant}
-                  request={requestMap.get(rel.key) ?? null}
-                  reloadRequests={requests.reload}
+                  request={grab.own.get(rel.key) ?? null}
+                  grab={grab}
                 />
               ))}
             </div>
@@ -490,6 +759,7 @@ export function ReleasesSection({ query }: { query: string }) {
               Narrow the search to see others.
             </p>
           )}
+          {grab.dialogEl}
         </>
       )}
     </section>

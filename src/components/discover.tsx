@@ -20,6 +20,7 @@ import type {
   FacetItem,
   LibraryItem,
   MediaReference,
+  ReleaseTile,
   RequestListItem,
   Shelf,
   ShelfMorePreview,
@@ -49,6 +50,7 @@ import {
   detailHref,
   spaClick,
 } from "./shared";
+import { ReleaseTiles } from "./releases";
 
 interface DiscoverPage {
   shelves: Shelf[];
@@ -63,7 +65,9 @@ function sourceLabel(s: Shelf["source"]): string {
       ? "StashDB"
       : s === "jellyfin"
         ? "Jellyfin"
-        : "Velvarr";
+        : s === "prowlarr"
+          ? "Prowlarr"
+          : "Velvarr";
 }
 
 /** A browse link starts fresh and passes the server's canonical params
@@ -145,10 +149,11 @@ function ShelfEmpty({ shelf }: { shelf: Shelf }) {
 
 /** Where each source is fixed in Settings; Velvarr itself has no card. */
 function settingsAnchor(
-  source: "tpdb" | "stashdb" | "jellyfin" | "velvarr",
+  source: "tpdb" | "stashdb" | "jellyfin" | "velvarr" | "prowlarr",
 ): string | null {
   if (source === "tpdb" || source === "stashdb")
     return `provider-heading-${source}`;
+  if (source === "prowlarr") return "prowlarr-heading";
   return source === "jellyfin" ? "jellyfin-settings-title" : null;
 }
 
@@ -159,7 +164,7 @@ export function NotConfiguredLine({
   source,
   consequence,
 }: {
-  source: "tpdb" | "stashdb" | "jellyfin" | "velvarr";
+  source: "tpdb" | "stashdb" | "jellyfin" | "velvarr" | "prowlarr";
   consequence: string;
 }) {
   const isAdmin = useSession().account.role === "admin";
@@ -781,6 +786,86 @@ function ShelfSection({
   );
 }
 
+/* ---------- The Prowlarr releases rail (PornoLab) ---------- */
+
+/** The releases shelf: tiles through ReleaseTiles (one grab flow per rail),
+ * and a bounded self-reload while poster lookups are still pending — the
+ * shelf answers before its tiles' match work does, so the rail asks again
+ * instead of staying half-dressed. Errored shelves never reach this section
+ * (LazyShelf routes them to ShelfSection); the error body is defensive. */
+function PornolabSection({
+  shelf,
+  busy,
+  onRetry,
+  onOpen,
+}: {
+  shelf: Shelf;
+  busy: boolean;
+  onRetry: () => void;
+  onOpen: (r: CatalogReference) => void;
+}) {
+  const items = shelf.items?.filter((it): it is ReleaseTile => "release" in it);
+  const railLabel = `${shelf.title} rail`;
+  const hasRail = !!items && items.length > 0;
+  const rail = useRailNav(railLabel, hasRail);
+
+  // The retry budget belongs to one shelf answer: a reload this effect asked
+  // for lands as a new shelf object without resetting the count; any other
+  // new answer (preference change, re-entry) starts the budget over.
+  const tries = useRef(0);
+  const ownReload = useRef(false);
+  useEffect(() => {
+    if (ownReload.current) ownReload.current = false;
+    else tries.current = 0;
+  }, [shelf]);
+  useEffect(() => {
+    if (busy || (shelf.pending ?? 0) <= 0 || tries.current >= 3) return;
+    const timer = setTimeout(() => {
+      ownReload.current = true;
+      tries.current += 1;
+      onRetry();
+    }, 6000);
+    return () => clearTimeout(timer);
+  }, [shelf, busy, onRetry]);
+
+  let body: ReactNode;
+  if (shelf.error) {
+    // Retrying the page: keep the shelf slot reserved with its skeleton.
+    body = busy ? (
+      <RailSkeleton count={6} />
+    ) : (
+      <ErrorPanel
+        title={`${sourceLabel(shelf.source)} is unavailable`}
+        message={shelf.error.message}
+        onRetry={onRetry}
+      />
+    );
+  } else {
+    body = (
+      <div
+        ref={rail.ref}
+        className="discovery-rail"
+        aria-label={railLabel}
+        tabIndex={0}
+        onScroll={rail.onScroll}
+      >
+        <ReleaseTiles
+          items={items ?? []}
+          grabEnabled={shelf.grabEnabled === true}
+          onOpen={onOpen}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <section className="discovery-shelf" aria-busy={busy || undefined}>
+      <ShelfHeader title={shelf.title} nav={hasRail ? rail.nav : undefined} />
+      {body}
+    </section>
+  );
+}
+
 /* ---------- Lazy per-slider loading ---------- */
 
 /** True once the element comes near the viewport; latches (never flips back)
@@ -844,6 +929,18 @@ function LazyShelf({
   if (data && data.shelf === null) return null;
 
   if (data?.shelf) {
+    // The releases shelf carries its own grab flow and pending-retry body;
+    // every other kind keeps the generic section.
+    if (data.shelf.kind === "releases" && !data.shelf.error) {
+      return (
+        <PornolabSection
+          shelf={data.shelf}
+          busy={revalidating}
+          onRetry={reload}
+          onOpen={onOpen}
+        />
+      );
+    }
     return (
       <ShelfSection
         shelf={data.shelf}

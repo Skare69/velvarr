@@ -626,3 +626,120 @@
   gap: 0.875rem;
   padding: 0.375rem 0;
 }
+
+/* ---------- Releases rail (PornoLab) ---------- */
+
+/* One compact tile per Prowlarr release: the art frame degrades honestly
+   (catalog poster → studio art → plain text), and the info block, actions,
+   and note wrap under every variant. */
+
+.discovery-tile-release {
+  display: flex;
+  width: 160px;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+/* Shared 2:3 frame for the poster link and the plain-text fallback; relative
+   so the small chip can park in the frame's foot-left corner. */
+.discovery-release-art,
+.discovery-release-plain {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  overflow: hidden;
+  border: 1px solid var(--color-edge);
+  border-radius: 10px;
+  background: var(--color-raised);
+}
+
+.discovery-release-poster {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* Studio art: the brand mark contained on the raised panel, never cropped
+   into a poster it is not. */
+.discovery-release-studio {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.discovery-release-studio-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.discovery-release-plain {
+  padding: 0.75rem;
+}
+.discovery-release-plain-title {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 9;
+}
+
+/* Small muted chip at the frame's foot-left: the likely-match label or the
+   studio name. Ellipsis-clipped so a long name never breaks the frame. */
+.discovery-release-likely {
+  position: absolute;
+  bottom: 0.375rem;
+  left: 0.375rem;
+  max-width: calc(100% - 0.75rem);
+  padding: 0.125rem 0.4rem;
+  overflow: hidden;
+  border: 1px solid var(--color-edge);
+  border-radius: 6px;
+  background: var(--color-raised);
+  color: var(--color-muted);
+  font-size: 0.6875rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.discovery-release-info {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+.discovery-release-name {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: 0.8125rem;
+  line-height: 1.25;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.discovery-release-meta {
+  font-size: 0.75rem;
+  color: var(--color-muted);
+}
+
+/* Touch target: the rail's smallest buttons still reach 44px. */
+.discovery-release-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+.discovery-release-actions .btn {
+  min-height: 44px;
+}
+
+.discovery-release-note {
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .discovery-tile-release {
+    width: 122px;
+  }
+}

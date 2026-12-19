@@ -61,6 +61,8 @@ interface SystemStatusDto {
 
 interface IndexerDto {
   enable?: unknown;
+  id?: unknown;
+  name?: unknown;
 }
 
 // --- field validation ---
@@ -282,9 +284,13 @@ export function cachedRelease(key: string): ProwlarrRelease | null {
   return entry.release;
 }
 
-/** Tests only: forget every cached release. */
+/** Tests only: forget every cached release and the PornoLab rail's list
+ * cache, in-flight loads included. */
 export function resetReleaseCache(): void {
   releaseCache.clear();
+  pornolabListCache.clear();
+  pornolabListInFlight.clear();
+  pornolabIndexerCache.clear();
 }
 
 // --- configuration gate ---
@@ -353,13 +359,17 @@ export function setSearchTimeoutForTest(ms: number | undefined): void {
 
 /** One search against every configured indexer: normalized, deduped, ranked.
  * ponytail: the cap is enforced after dedupe, not as the request limit —
- * Prowlarr builds exist that ignore the limit parameter. */
+ * Prowlarr builds exist that ignore the limit parameter. `only` pins the
+ * search to one indexer id (the PornoLab rail's scoped query). */
 async function searchIndexers(
   config: IntegrationConfig,
   query: string,
+  only?: { indexerId: number },
 ): Promise<{ releases: ProwlarrRelease[]; truncated: boolean }> {
   const prowlarr = requireProwlarr(config);
-  const path = `/api/v1/search?query=${encodeURIComponent(query)}&type=search&limit=${SEARCH_LIMIT}`;
+  const path =
+    `/api/v1/search?query=${encodeURIComponent(query)}&type=search&limit=${SEARCH_LIMIT}` +
+    (only === undefined ? "" : `&indexerIds=${only.indexerId}`);
   const dto = await requestJson<unknown>(prowlarr.url, path, prowlarr.apiKey, {
     service: "prowlarr",
     timeoutMs: searchTimeoutMs ?? SEARCH_TIMEOUT_MS,
@@ -393,6 +403,126 @@ export async function searchReleases(
     validQuery(query),
   );
   return { releases: releases.map(releaseView), truncated };
+}
+
+// --- pornolab rail ---
+
+// Process-local 10-minute cache for the Discover rail's latest list, keyed by
+// `${prowlarr.url}#${indexerId}`. The in-flight map shares one load between
+// concurrent callers, so a burst of rail views triggers one upstream search.
+// The indexer-id resolution rides the same TTL: a list-cache hit must answer
+// with zero upstream requests, the indexer list included.
+const PORNOLAB_TTL_MS = 10 * 60 * 1000;
+
+type PornolabList = { releases: ProwlarrRelease[]; truncated: boolean };
+
+const pornolabListCache = new Map<
+  string,
+  PornolabList & { expiresAt: number }
+>();
+const pornolabListInFlight = new Map<string, Promise<PornolabList>>();
+const pornolabIndexerCache = new Map<
+  string,
+  { id: number; expiresAt: number }
+>();
+
+/** The id of the enabled indexer whose name matches /pornolab/i, or null
+ * when none is enabled. Matched by name on purpose: Prowlarr indexer ids
+ * differ per install, and the rail targets the tracker by name. */
+async function pornolabIndexerId(
+  prowlarr: ProwlarrEndpoint,
+): Promise<number | null> {
+  const cached = pornolabIndexerCache.get(prowlarr.url);
+  if (cached !== undefined && cached.expiresAt > Date.now()) {
+    return cached.id;
+  }
+  const indexers = await requestJson<unknown>(
+    prowlarr.url,
+    "/api/v1/indexer",
+    prowlarr.apiKey,
+    { service: "prowlarr" },
+  );
+  if (!Array.isArray(indexers)) {
+    throw new AppError(
+      502,
+      "upstream_bad_response",
+      "Prowlarr returned an unexpected indexer list.",
+    );
+  }
+  for (const entry of indexers) {
+    const indexer = entry as IndexerDto;
+    if (indexer.enable !== true) continue;
+    const { id, name } = indexer;
+    if (typeof id !== "number" || !Number.isInteger(id)) continue;
+    if (/pornolab/i.test(asString(name) ?? "")) {
+      pornolabIndexerCache.set(prowlarr.url, {
+        id,
+        expiresAt: Date.now() + PORNOLAB_TTL_MS,
+      });
+      return id;
+    }
+  }
+  return null;
+}
+
+/** One upstream load of the rail's list: registered in the in-flight map
+ * before its first await, so concurrent callers await a single search, then
+ * cached for the TTL. A failure is not cached — the next call retries. */
+async function loadPornolabList(
+  config: IntegrationConfig,
+  cacheKey: string,
+  indexerId: number,
+): Promise<PornolabList> {
+  const load = (async () => {
+    // An empty query is deliberate: validQuery's 2-character minimum guards
+    // user-typed searches, and the rail wants the newest releases. One empty
+    // scoped query is enough — Prowlarr ignores its own paging parameter, so
+    // the ranked cap of 50 bounds the answer, not the limit in the URL.
+    const answer = await searchIndexers(config, "", { indexerId });
+    remember(answer.releases);
+    pornolabListCache.set(cacheKey, {
+      ...answer,
+      expiresAt: Date.now() + PORNOLAB_TTL_MS,
+    });
+    return answer;
+  })();
+  pornolabListInFlight.set(cacheKey, load);
+  try {
+    return await load;
+  } finally {
+    pornolabListInFlight.delete(cacheKey);
+  }
+}
+
+/** Newest releases of the one enabled indexer whose name matches
+ * /pornolab/i, for the Discover rail: an empty list when no such indexer is
+ * enabled. Cache hits still feed the cached releases through remember(), so
+ * grab resolution keeps the full records behind the wire keys. */
+export async function latestPornolab(
+  config: IntegrationConfig,
+): Promise<{ releases: ReleaseView[]; truncated: boolean }> {
+  const prowlarr = requireProwlarr(config);
+  const indexerId = await pornolabIndexerId(prowlarr);
+  if (indexerId === null) return { releases: [], truncated: false };
+  const cacheKey = `${prowlarr.url}#${indexerId}`;
+  const cached = pornolabListCache.get(cacheKey);
+  if (cached !== undefined && cached.expiresAt > Date.now()) {
+    remember(cached.releases);
+    return {
+      releases: cached.releases.map(releaseView),
+      truncated: cached.truncated,
+    };
+  }
+  pornolabListCache.delete(cacheKey);
+  const shared = pornolabListInFlight.get(cacheKey);
+  const answer =
+    shared !== undefined
+      ? await shared
+      : await loadPornolabList(config, cacheKey, indexerId);
+  return {
+    releases: answer.releases.map(releaseView),
+    truncated: answer.truncated,
+  };
 }
 
 // --- key resolution ---

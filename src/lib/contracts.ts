@@ -2,6 +2,8 @@
 // Mostly plain records; the few functions here are choke points that must give
 // the same answer on both sides (deliverability).
 
+import type { ReleaseView } from "./releases.ts";
+
 export type Role = "admin" | "moderator" | "requester";
 
 export type CatalogProvider = "tpdb" | "stashdb";
@@ -477,6 +479,7 @@ export const DISCOVER_SHELVES = [
   { id: "studios", title: "Studios" },
   { id: "genres", title: "Genres" },
   { id: "followed-titles", title: "From performers you follow" },
+  { id: "pornolab", title: "PornoLab" },
 ] as const;
 
 export type DiscoverShelfId = (typeof DISCOVER_SHELVES)[number]["id"];
@@ -699,12 +702,17 @@ export type ShelfMorePreview = {
 export interface Shelf {
   id: string;
   title: string;
-  source: "tpdb" | "stashdb" | "jellyfin" | "velvarr";
+  source: "tpdb" | "stashdb" | "jellyfin" | "velvarr" | "prowlarr";
   /** Honest one-line provenance, e.g. trending is a StashDB-only signal. */
   description?: string;
   browse?: { view: string; params: Record<string, string> };
-  kind: "catalog" | "library" | "requests" | "facets";
-  items?: CatalogDetail[] | LibraryItem[] | RequestListItem[] | FacetItem[];
+  kind: "catalog" | "library" | "requests" | "facets" | "releases";
+  items?:
+    | CatalogDetail[]
+    | LibraryItem[]
+    | RequestListItem[]
+    | FacetItem[]
+    | ReleaseTile[];
   /** The providers whose answers this rail merges — the honest "who was
    * searched" for an empty rail. Velvarr-sourced merged rails name both
    * providers, never "Velvarr"; local surfaces (requests) omit it. */
@@ -713,6 +721,12 @@ export interface Shelf {
    * only to the kinds hidden tags filter (catalog, facets): an empty rail
    * with active hidden tags may be the filter, not the source. */
   hiddenTagCount?: number;
+  /** Releases shelf only: whether the grab flow is ready (Whisparr delivery
+   * configured and enabled). */
+  grabEnabled?: boolean;
+  /** Releases shelf only: tiles whose poster lookup has not finished. The
+   * rail asks again shortly while this is above zero. */
+  pending?: number;
   /** Per-source partial-failure evidence; items may coexist with it. */
   errors?: SourceError[];
   /** Pics of the next entries past `items` (≤4) for the rail's See More
@@ -722,7 +736,24 @@ export interface Shelf {
 }
 
 export type ShelfItems =
-  CatalogDetail[] | LibraryItem[] | RequestListItem[] | FacetItem[];
+  | CatalogDetail[]
+  | LibraryItem[]
+  | RequestListItem[]
+  | FacetItem[]
+  | ReleaseTile[];
+
+/** One Prowlarr release on the Discover rail. The poster comes down a
+ * fallback chain: `match` is a TPDB/StashDB title the release was matched
+ * to (its poster and detail page), `likely` marks the looser tier the tile
+ * labels as such, and `studio` is the recognised studio's own art when no
+ * title matched; with none of them the tile is text only. Absent fields
+ * stay absent — never a guessed poster. */
+export type ReleaseTile = {
+  release: ReleaseView;
+  match?: CatalogDetail;
+  likely?: boolean;
+  studio?: { name: string; logoUrl?: string; imageUrl?: string };
+};
 
 /** GET /api/browse/tags: both providers searched at once; judged suggestions
  * are folded into `tags` server-side, so there is no separate suggestions

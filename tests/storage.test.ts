@@ -5081,6 +5081,7 @@ test("discover order persists per account, isolates accounts, and partial saves 
     "velvarr-requests",
     "studios",
     "followed-titles",
+    "pornolab",
   ]);
 
   // Hidden-tag-only save: the saved order is untouched.

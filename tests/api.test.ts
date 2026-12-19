@@ -15762,6 +15762,7 @@ const DEFAULT_ORDER = [
   "studios",
   "genres",
   "followed-titles",
+  "pornolab",
 ];
 
 test("content preferences are session-only, self-owned, and atomic on malformed input", async () => {
@@ -15932,7 +15933,9 @@ test("discover honors a personal shelf order; contents, errors, and other accoun
     });
     assert.equal(saved.status, 200);
     const savedBody = (await saved.json()) as PreferencesBody;
-    assert.deepEqual(savedBody.discoverOrder, custom);
+    // The effective order completes the saved subset: the registered shelf
+    // the subset omits rides appended in default position.
+    assert.deepEqual(savedBody.discoverOrder, [...custom, "pornolab"]);
 
     // Absent follow rail: the chosen order applies to the PRESENT shelves
     // only — no fake followed-titles shelf appears, and hiddenTags stays.
@@ -16013,7 +16016,7 @@ test("discover honors a personal shelf order; contents, errors, and other accoun
     assert.equal(tagSave.status, 200);
     const tagSaveBody = (await tagSave.json()) as PreferencesBody;
     assert.deepEqual(tagSaveBody.hiddenTags, tags);
-    assert.deepEqual(tagSaveBody.discoverOrder, custom);
+    assert.deepEqual(tagSaveBody.discoverOrder, [...custom, "pornolab"]);
     const reorder: string[] = [
       "trending",
       "new-releases",
@@ -16030,7 +16033,7 @@ test("discover honors a personal shelf order; contents, errors, and other accoun
     assert.equal(orderSave.status, 200);
     const orderSaveBody = (await orderSave.json()) as PreferencesBody;
     assert.deepEqual(orderSaveBody.hiddenTags, tags);
-    assert.deepEqual(orderSaveBody.discoverOrder, reorder);
+    assert.deepEqual(orderSaveBody.discoverOrder, [...reorder, "pornolab"]);
 
     // The reorder save moves shelves without touching their contents: the
     // requests rail answers with the exact pre-change records (the rail is
@@ -16064,7 +16067,10 @@ test("discover honors a personal shelf order; contents, errors, and other accoun
     }
     const intact = await call("GET", "/api/me/preferences", { cookie: member });
     const intactBody = (await intact.json()) as PreferencesBody;
-    assert.deepEqual(intactBody, { hiddenTags: tags, discoverOrder: reorder });
+    assert.deepEqual(intactBody, {
+      hiddenTags: tags,
+      discoverOrder: [...reorder, "pornolab"],
+    });
 
     // An errored shelf keeps its chosen placement: trending leads even with
     // its only source unconfigured, and the failure rides the shelf itself.

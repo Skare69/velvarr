@@ -1,0 +1,970 @@
+// The PornoLab Discover rail (VELV-414): release-title parsing, the
+// conservative strict/likely match tiers, the bounded lookup engine, and the
+// shelf on the wire (presence, order, suppression, no key or download link).
+// Prowlarr is a loopback fixture; the provider search is replaced through the
+// matcher's declared test seam, so nothing leaves the machine. The property
+// tier pins the parser's structural invariants and the matcher's honesty
+// rule: an accepted match always carries the wanted title plus one agreeing
+// fact.
+//
+// Real short sleeps only where the subject is a genuine wall-clock race (the
+// 4 s budget gate): node:test here has no fake timers, and the code owns no
+// injectable clock. Every other wait is condition-driven.
+
+import assert from "node:assert/strict";
+import fc from "fast-check";
+import { after, before, test } from "node:test";
+import type { AuthContext } from "../src/app/api/[...path]/admission.ts";
+import type {
+  Account,
+  CatalogDetail,
+  ExternalUser,
+  IntegrationConfig,
+  ReleaseTile,
+} from "../src/lib/contracts.ts";
+import type { CatalogSearchQuery } from "../src/server/providers.ts";
+import type { Fixture } from "./fixture.ts";
+import { rmTempDir, testTempDir } from "./setup.ts";
+
+// Isolated storage BEFORE any src module loads: the key and the data dir
+// must exist when storage first opens its database, and the [...path] bracket
+// directory is not addressable as a static ESM specifier.
+process.env.VELVARR_SECRET_KEY = "4e".repeat(32);
+process.env.VELVARR_DATA_DIR = testTempDir("velvarr-release-shelf-");
+process.env.TPDB_API_TOKEN = "tpdb-fixture-token-0001";
+process.env.STASHDB_API_KEY = "stashdb-fixture-key-0001";
+
+const storage = await import("../src/server/storage.ts");
+const prowlarr = await import("../src/server/prowlarr.ts");
+const rm = await import("../src/server/release-match.ts");
+const discover = await import("../src/app/api/[...path]/routes/discover.ts");
+const { appError, sendJson, startFixture } = await import("./fixture.ts");
+
+const OWNER_ID = "b1".repeat(16);
+const PKEY = "p".repeat(32);
+const WHISPARR_KEY = "w".repeat(32);
+const ADMIN_KEY = "a".repeat(32);
+
+// --- loopback Prowlarr ------------------------------------------------------
+
+const upstream = {
+  indexers: [{ id: 41, name: "PornoLab", enable: true }] as Record<
+    string,
+    unknown
+  >[],
+  searchRows: [] as Record<string, unknown>[],
+  searchUrls: [] as string[],
+  searchStatus: 200,
+};
+
+let fx: Fixture | null = null;
+
+before(async () => {
+  fx = await startFixture((req, res) => {
+    const url = req.url ?? "";
+    if (url.startsWith("/api/v1/indexer")) {
+      return sendJson(res, 200, upstream.indexers);
+    }
+    if (url.startsWith("/api/v1/search")) {
+      upstream.searchUrls.push(url);
+      return sendJson(res, upstream.searchStatus, upstream.searchRows);
+    }
+    sendJson(res, 404, {});
+  });
+  storage.bootstrap(baseConfig(), externalUser(OWNER_ID, "Owner"), "jf-owner");
+});
+
+after(() => {
+  void fx?.close();
+  rmTempDir(process.env.VELVARR_DATA_DIR);
+  storage.closeStorage();
+});
+
+function externalUser(id: string, name: string): ExternalUser {
+  return {
+    id,
+    name,
+    isDisabled: false,
+    enableRemoteAccess: true,
+    enableMediaPlayback: true,
+    isAdministrator: true,
+  };
+}
+
+function baseConfig(): IntegrationConfig {
+  return {
+    jellyfin: {
+      url: fx!.origin,
+      externalUrl: fx!.origin,
+      apiKey: ADMIN_KEY,
+      serverId: "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d",
+      libraryIds: [],
+    },
+    whisparr: {
+      url: fx!.origin,
+      apiKey: WHISPARR_KEY,
+      delivery: {
+        enabled: true,
+        rootFolderPath: "/data/movies",
+        qualityProfileId: 1,
+        searchOnAdd: false,
+      },
+    },
+    prowlarr: { url: fx!.origin, apiKey: PKEY },
+  };
+}
+
+function config(
+  opts: { prowlarr?: boolean; whisparr?: boolean } = {},
+): IntegrationConfig {
+  const c = baseConfig();
+  if (opts.prowlarr === false) delete c.prowlarr;
+  if (opts.whisparr === false) delete c.whisparr;
+  return c;
+}
+
+function ctx(cfg: IntegrationConfig = config()): AuthContext {
+  return {
+    config: cfg,
+    account: storage.getAccount(OWNER_ID) as Account,
+    token: "jf-owner",
+    rawSessionToken: "session-owner",
+  };
+}
+
+function prefs() {
+  return storage.getContentPreferences(OWNER_ID);
+}
+
+function resetUpstream(): void {
+  upstream.indexers = [{ id: 41, name: "PornoLab", enable: true }];
+  upstream.searchRows = [];
+  upstream.searchUrls = [];
+  upstream.searchStatus = 200;
+  prowlarr.resetReleaseCache();
+  rm.resetMatchCache();
+}
+
+const row = (n: number, extra: Record<string, unknown> = {}) => ({
+  guid: `https://tracker.example/dl.php?t=${n}`,
+  title: `Release ${n} (Naughty America) [2026., 1080p]`,
+  indexerId: 41,
+  indexer: "PornoLab",
+  protocol: "torrent",
+  size: 1_000_000 * n,
+  seeders: n,
+  leechers: 1,
+  publishDate: new Date(Date.UTC(2026, 11, 1, 0, n)).toISOString(),
+  downloadUrl: `http://prowlarr.example/41/download?apikey=${PKEY}&t=${n}`,
+  infoUrl: `https://tracker.example/viewtopic.php?t=${n}`,
+  ...extra,
+});
+
+// --- catalog detail builder for the matcher tests --------------------------
+
+let candidateSeq = 0;
+function detail(
+  title: string,
+  extra: Partial<CatalogDetail> = {},
+): CatalogDetail {
+  candidateSeq += 1;
+  return {
+    reference: {
+      provider: "tpdb",
+      kind: "movie",
+      id: `c${candidateSeq}`,
+    },
+    title,
+    credits: [],
+    tags: [],
+    related: [],
+    links: [],
+    aliases: [],
+    ...extra,
+  };
+}
+
+// --- title parsing ----------------------------------------------------------
+
+const SAMPLE =
+  "[La Casa / SexLikeReal.com] Luziboobs - Enjoy Watching These Massive Tits " +
+  "Bouncing [Luziboobs] (98905) [2026-09-19, BBW / Fat, Big Tits, 3072p, VR] " +
+  "[Oculus Rift / Vive]";
+
+test("the sample release parses to studio, title, performer and date", () => {
+  const p = rm.parseReleaseTitle(SAMPLE);
+  assert.ok(p);
+  assert.deepEqual(p.studios, ["La Casa", "SexLikeReal"]);
+  assert.equal(
+    p.title,
+    "Luziboobs - Enjoy Watching These Massive Tits Bouncing",
+  );
+  assert.equal(p.tail, "Enjoy Watching These Massive Tits Bouncing");
+  assert.deepEqual(p.performers, ["Luziboobs"]);
+  assert.equal(p.date, "2026-09-19");
+  assert.equal(p.year, 2026);
+});
+
+test("a parenthesized studio with a bare year parses", () => {
+  const p = rm.parseReleaseTitle(
+    "My Girlfriend's Busty Friend 43 (Naughty America) [2026., Big Tits, 1080p]",
+  );
+  assert.ok(p);
+  assert.deepEqual(p.studios, ["Naughty America"]);
+  assert.equal(p.title, "My Girlfriend's Busty Friend 43");
+  assert.equal(p.tail, null);
+  assert.equal(p.date, null);
+  assert.equal(p.year, 2026);
+});
+
+test("bilingual posts keep the Latin title; Cyrillic-only posts parse to nothing", () => {
+  const a = rm.parseReleaseTitle(
+    "Моя подруга / My Friend's Hot Mom 12 (Brazzers) [2025 г., 1080p]",
+  );
+  assert.ok(a);
+  assert.equal(a.title, "My Friend's Hot Mom 12");
+  assert.deepEqual(a.studios, ["Brazzers"]);
+  assert.equal(a.date, null);
+  assert.equal(a.year, 2025);
+
+  const b = rm.parseReleaseTitle(
+    "[Blacked] Горячая ночь / Hot Night - Jane Doe [2024-05-01, 2160p]",
+  );
+  assert.ok(b);
+  assert.equal(b.title, "Hot Night - Jane Doe");
+  assert.equal(b.tail, "Jane Doe");
+  // The dash head reads as the name-like hint; the tail stays the scene
+  // title half. Nothing is invented for identity.
+  assert.deepEqual(b.performers, ["Hot Night"]);
+  assert.equal(b.date, "2024-05-01");
+
+  for (const bare of [
+    "Только русское название (Студия) [2024, 1080p]",
+    "[Studio] [2024, 1080p]",
+    "",
+  ]) {
+    assert.equal(rm.parseReleaseTitle(bare), null, JSON.stringify(bare));
+  }
+});
+
+test("a site-bracketed post with a dd.mm.yyyy date parses", () => {
+  const p = rm.parseReleaseTitle(
+    "[NewSensations.com] Alison Rey - My Hotwife Loves BBC (20.05.2025) [2025 г., Interracial, 1080p]",
+  );
+  assert.ok(p);
+  assert.deepEqual(p.studios, ["NewSensations"]);
+  assert.equal(p.tail, "My Hotwife Loves BBC");
+  assert.deepEqual(p.performers, ["Alison Rey"]);
+  assert.equal(p.date, "2025-05-20");
+});
+
+test("scene suffixes split off; ranges and collection words mark packs", () => {
+  const single = rm.parseReleaseTitle(
+    "[GirlfriendsFilms.com] Nicole Luva & Imani Valor - Women Seeking Women 197 - Scene 1 [2024, 1080p]",
+  );
+  assert.ok(single);
+  assert.deepEqual(single.studios, ["GirlfriendsFilms"]);
+  assert.deepEqual(single.performers, ["Nicole Luva", "Imani Valor"]);
+  assert.equal(single.tail, "Women Seeking Women 197");
+  assert.equal(single.pack, false);
+
+  const ranged = rm.parseReleaseTitle(
+    "[GirlfriendsFilms.com] Nicole Luva - Women Seeking Women 197 - Scene 1-4 [2024, 1080p]",
+  );
+  assert.ok(ranged);
+  assert.equal(ranged.pack, true);
+
+  const collection = rm.parseReleaseTitle(
+    "Best of 2025 Collection (Brazzers) [2025, 1080p]",
+  );
+  assert.ok(collection);
+  assert.equal(collection.pack, true);
+});
+
+// --- property tier: parser structural invariants ---------------------------
+
+// A grammar of PornoLab-style posts: an optional bracket group whose body
+// mixes Cyrillic, Latin, tech tags, dates and forum ids; a Latin or bilingual
+// core; a trailing date/tech block. The oracles are structural: nothing
+// Cyrillic, bracketed or tech-tagged may leak into a searched field, and a
+// parsed date must be a real calendar day.
+const latinWord = fc
+  .string({ minLength: 3, maxLength: 12 })
+  .filter((s) => /^[A-Za-z][A-Za-z'&\- ]*$/u.test(s));
+const cyrillicBody = fc
+  .string({ minLength: 3, maxLength: 12 })
+  .filter((s) => /^[\u0400-\u04FF ]+$/u.test(s));
+const bracketBody = fc.oneof(
+  latinWord,
+  cyrillicBody,
+  fc.constantFrom(
+    "1080p",
+    "3072p",
+    "VR",
+    "SiteRip",
+    "WEB-DL",
+    "Oculus",
+    "98905",
+    "2026-09-19",
+    "20.05.2025",
+    "2025 г.",
+    "Big Tits",
+    "BBW",
+  ),
+);
+const releaseTitleArb = fc
+  .tuple(
+    fc.option(bracketBody, { nil: null }),
+    latinWord,
+    fc.option(latinWord, { nil: null }),
+    fc.option(
+      fc.constantFrom("2026-09-19", "20.05.2025", "2025 г.", "2026.,"),
+      { nil: null },
+    ),
+  )
+  .map(([lead, core, pair, date]) => {
+    const head = lead === null ? "" : `[${lead}] `;
+    const mid = pair === null ? core : `Русское название / ${core} (${pair})`;
+    const tail = date === null ? "" : ` [${date}, 1080p]`;
+    return `${head}${mid}${tail}`;
+  });
+
+test("property: a parsed title is Latin, bracket-free and at least three characters", () => {
+  fc.assert(
+    fc.property(releaseTitleArb, (raw) => {
+      const p = rm.parseReleaseTitle(raw);
+      if (p === null) return;
+      const fields = [p.title, ...(p.tail ? [p.tail] : []), ...p.alts];
+      for (const field of fields) {
+        assert.doesNotMatch(field, /[\u0400-\u04FF]/u, raw);
+        assert.doesNotMatch(
+          field,
+          /[\[\]()]|\b(?:1080p|3072p|SiteRip|WEB-DL)\b/i,
+          field,
+        );
+        assert.ok(field.length >= 3, `${field} from ${raw}`);
+      }
+      for (const s of p.studios) {
+        assert.doesNotMatch(s, /\.(?:com|net|org|xxx)$/i, raw);
+        assert.doesNotMatch(s, /[\u0400-\u04FF]/u, raw);
+      }
+    }),
+  );
+});
+
+test("property: a parsed date is a valid ISO calendar date", () => {
+  fc.assert(
+    fc.property(releaseTitleArb, (raw) => {
+      const p = rm.parseReleaseTitle(raw);
+      if (p === null || p.date === null) return;
+      assert.match(p.date, /^\d{4}-\d{2}-\d{2}$/);
+      const parsed = new Date(`${p.date}T00:00:00Z`);
+      assert.equal(parsed.toISOString().slice(0, 10), p.date, raw);
+    }),
+  );
+});
+
+// --- the strict match threshold ---------------------------------------------
+
+const NA = { name: "Naughty America" };
+const busty = "My Girlfriend's Busty Friend 43";
+const bustyPost = rm.parseReleaseTitle(
+  "My Girlfriend's Busty Friend 43 (Naughty America) [2026., 1080p]",
+)!;
+
+test("a match needs the same title plus one independent agreement", () => {
+  // Same title, no corroboration: a coincidence, not a match.
+  assert.equal(rm.pickMatch(bustyPost, [detail(busty)]), null);
+  // Same title, wrong studio: rejected.
+  assert.equal(
+    rm.pickMatch(bustyPost, [detail(busty, { studio: { name: "Brazzers" } })]),
+    null,
+  );
+  // Same title + studio: accepted.
+  assert.ok(rm.pickMatch(bustyPost, [detail(busty, { studio: NA })]));
+  // A performer also corroborates — on a post that names one.
+  const performerPost = rm.parseReleaseTitle(
+    "Busty Friend 43 (Naughty America) [Alison Rey] [2026., 1080p]",
+  )!;
+  assert.ok(
+    rm.pickMatch(performerPost, [
+      detail("Busty Friend 43", {
+        credits: [
+          {
+            reference: { provider: "tpdb", kind: "performer", id: "p" },
+            name: "Alison Rey",
+          },
+        ],
+      }),
+    ]),
+  );
+});
+
+test("an exact date corroborates; a day off does not", () => {
+  const dated = rm.parseReleaseTitle(
+    "My Girlfriend's Busty Friend 43 (Naughty America) [2026-05-20, 1080p]",
+  )!;
+  assert.ok(
+    rm.pickMatch(dated, [detail(busty, { releaseDate: "2026-05-20" })]),
+  );
+  assert.equal(
+    rm.pickMatch(dated, [detail(busty, { releaseDate: "2026-05-21" })]),
+    null,
+  );
+});
+
+test("sequel numbers and near-miss titles are different titles", () => {
+  for (const t of [
+    "My Girlfriend's Busty Friend 42",
+    "My Girlfriend's Busty Friend",
+    "My Girlfriend's Busty Friend 43 Part 2",
+  ]) {
+    assert.equal(rm.pickMatch(bustyPost, [detail(t, { studio: NA })]), null, t);
+  }
+});
+
+test("two equally good candidates from one provider are ambiguous; the cross-provider tie goes to TPDB", () => {
+  assert.equal(
+    rm.pickMatch(bustyPost, [
+      detail(busty, {
+        studio: NA,
+        reference: { provider: "tpdb", kind: "movie", id: "a" },
+      }),
+      detail(busty, {
+        studio: NA,
+        reference: { provider: "tpdb", kind: "movie", id: "b" },
+      }),
+    ]),
+    null,
+  );
+  const both = rm.pickMatch(bustyPost, [
+    detail(busty, {
+      studio: NA,
+      reference: { provider: "stashdb", kind: "scene", id: "s" },
+    }),
+    detail(busty, {
+      studio: NA,
+      reference: { provider: "tpdb", kind: "movie", id: "a" },
+    }),
+  ]);
+  assert.equal(both?.reference.provider, "tpdb");
+});
+
+// --- property tier: the matcher's honesty rule ------------------------------
+
+const numberedTitle = fc
+  .tuple(latinWord, fc.option(fc.constantFrom(42, 43, 44), { nil: null }))
+  .map(([w, n]) => (n === null ? w : `${w} ${n}`));
+const wantedArb = fc.record({
+  postTitle: numberedTitle,
+  studio: fc.option(fc.constantFrom("Naughty America", "Brazzers", "Blacked"), {
+    nil: null,
+  }),
+  performer: fc.option(latinWord, { nil: null }),
+  releaseDate: fc.option(fc.constantFrom("2026-05-20", "2026-05-22"), {
+    nil: null,
+  }),
+  candidateTitle: numberedTitle,
+});
+
+test("property: an accepted match always names a wanted title and one agreement", () => {
+  fc.assert(
+    fc.property(wantedArb, (g) => {
+      const post = rm.parseReleaseTitle(
+        `${g.postTitle} (${g.studio ?? "Nowhere Studios"}) [${
+          g.releaseDate ?? "2026"
+        }., 1080p]` + (g.performer === null ? "" : ` [${g.performer}]`),
+      );
+      if (post === null) return;
+      const credits =
+        g.performer === null
+          ? []
+          : [
+              {
+                reference: {
+                  provider: "tpdb",
+                  kind: "performer",
+                  id: "p",
+                } as const,
+                name: g.performer,
+              },
+            ];
+      const cand = detail(g.candidateTitle, {
+        studio: g.studio === null ? undefined : { name: g.studio },
+        credits,
+        ...(g.releaseDate === null ? {} : { releaseDate: g.releaseDate }),
+      });
+      const picked = rm.pickMatch(post, [cand]);
+      if (picked === null) return;
+      // The honesty rule, restated as an oracle: the picked title folds to a
+      // wanted title, and at least one independent fact agrees.
+      const wanted = [
+        post.title,
+        ...(post.tail ? [post.tail] : []),
+        ...post.alts,
+      ].map((t) => t.toLowerCase());
+      assert.ok(
+        wanted.includes(picked.title.toLowerCase()),
+        `${JSON.stringify(post)} vs ${picked.title}`,
+      );
+      const agrees =
+        (picked.studio !== undefined && g.studio !== null) ||
+        credits.length > 0 ||
+        (picked.releaseDate !== undefined &&
+          post.date !== null &&
+          picked.releaseDate === post.date);
+      assert.ok(agrees, `${JSON.stringify(post)} vs ${picked.title}`);
+    }),
+  );
+});
+
+// --- the likely tier ---------------------------------------------------------
+
+const nsPost = rm.parseReleaseTitle(
+  "[NewSensations.com] Alison Rey - My Hotwife Loves BBC (20.05.2025) [2025 г., 1080p]",
+)!;
+const NS = { name: "New Sensations" };
+const ALISON = {
+  reference: { provider: "tpdb", kind: "performer", id: "p" } as const,
+  name: "Alison Rey",
+};
+
+test("a likely match: containment with a fact, studio + near date, or studio + performer", () => {
+  // Strict refuses; likely accepts and the tile will label it.
+  const phrase = detail("My Hotwife Loves BBC Uncut", { studio: NS });
+  assert.equal(rm.pickMatch(nsPost, [phrase]), null);
+  assert.ok(rm.pickLikely(nsPost, [phrase]));
+
+  const near = detail("Hotwife Loves Big Black Cock", {
+    studio: NS,
+    releaseDate: "2025-05-22",
+  });
+  assert.ok(rm.pickLikely(nsPost, [near]));
+  assert.equal(
+    rm.pickLikely(nsPost, [{ ...near, releaseDate: "2025-05-25" }]),
+    null,
+    "five days apart",
+  );
+
+  const perf = detail("Hotwife Loves Big Black Cock", {
+    studio: NS,
+    credits: [ALISON],
+  });
+  assert.ok(rm.pickLikely(nsPost, [perf]));
+
+  // Words alone, or a studio alone, are not enough.
+  assert.equal(rm.pickLikely(nsPost, [detail("My Hotwife Loves Pizza")]), null);
+  assert.equal(
+    rm.pickLikely(nsPost, [detail("Something Else Entirely", { studio: NS })]),
+    null,
+  );
+});
+
+test("the likely tier never crosses sequel numbers or part words", () => {
+  const seq = rm.parseReleaseTitle(
+    "[GirlfriendsFilms.com] Nicole Luva & Imani Valor - Women Seeking Women 197 (20.05.2025) [2025, 1080p]",
+  )!;
+  const gf = { name: "Girlfriends Films" };
+  assert.equal(
+    rm.pickLikely(seq, [
+      detail("Women Seeking Women 196", {
+        studio: gf,
+        releaseDate: "2025-05-20",
+      }),
+    ]),
+    null,
+  );
+  assert.ok(
+    rm.pickLikely(seq, [
+      detail("Women Seeking Women 197 Extended", {
+        studio: gf,
+        releaseDate: "2025-05-20",
+      }),
+    ]),
+    "an extra word on the same numbered title is likely",
+  );
+  assert.equal(
+    rm.pickLikely(seq, [
+      detail("Women Seeking Women 197 Part Two", { studio: gf }),
+    ]),
+    null,
+    "a part two is another title",
+  );
+  // Two equally good likely candidates are ambiguous.
+  assert.equal(
+    rm.pickLikely(nsPost, [
+      detail("My Hotwife Loves BBC Uncut", {
+        studio: NS,
+        reference: { provider: "tpdb", kind: "movie", id: "a" },
+      }),
+      detail("My Hotwife Loves BBC Uncut", {
+        studio: NS,
+        reference: { provider: "tpdb", kind: "movie", id: "b" },
+      }),
+    ]),
+    null,
+  );
+});
+
+// --- the bounded lookup engine ----------------------------------------------
+
+const searchPage = (items: CatalogDetail[], q: CatalogSearchQuery) => ({
+  provider: q.provider,
+  kind: q.kind,
+  page: 1,
+  perPage: 10,
+  hasMore: false,
+  totalCountKnown: false,
+  items,
+});
+
+const titleOf = (n: number) => `Busty Friend ${n}`;
+const post = (n: number) => `${titleOf(n)} (Naughty America) [2026., 1080p]`;
+const keyOf = (s: string) => s.padEnd(32, "0");
+
+/** A full wire view for releaseTiles: the matcher reads key and title. */
+const view = (n: number, title: string) => ({
+  key: keyOf(String(n)),
+  title,
+  indexer: "PornoLab",
+  indexerId: 41,
+  protocol: "torrent" as const,
+  size: 1_000_000,
+  seeders: n,
+  leechers: 0,
+  publishDate: null,
+  infoUrl: null,
+});
+
+test("matching runs at most three searches at a time and caches answers", async () => {
+  resetUpstream();
+  let live = 0;
+  let peak = 0;
+  const calls: CatalogSearchQuery[] = [];
+  rm.setCatalogSearchForTest(async (q) => {
+    calls.push(q);
+    live += 1;
+    peak = Math.max(peak, live);
+    await new Promise((r) => setTimeout(r, 15));
+    live -= 1;
+    // Only the TPDB movie ask answers: a duplicate row under the other
+    // provider's ask would be two candidates, not one.
+    if (q.kind !== "movie" || q.provider !== "tpdb") return searchPage([], q);
+    const n = Number(/(\d+)$/.exec(q.query ?? "")?.[1]);
+    return searchPage(
+      !Number.isNaN(n) && n % 2 === 0
+        ? [detail(titleOf(n), { studio: NA })]
+        : [],
+      q,
+    );
+  });
+  try {
+    const items = Array.from({ length: 10 }, (_, i) => view(i, post(i)));
+    const first = await rm.releaseTiles(items, []);
+    assert.ok(peak <= 3, `peak ${peak}`);
+    assert.deepEqual(
+      first.items
+        .filter((t) => t.match !== undefined)
+        .map((t) => t.release.key),
+      [0, 2, 4, 6, 8].map((n) => keyOf(String(n))),
+    );
+    const searched = calls.length;
+    const again = await rm.releaseTiles(items, []);
+    assert.equal(calls.length, searched, "the second pass reads the cache");
+    assert.equal(again.pending, 0);
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
+test("a failing provider costs only its own matches and never throws", async () => {
+  resetUpstream();
+  rm.setCatalogSearchForTest(async (q) => {
+    if (q.provider === "tpdb") throw new Error("TPDB down");
+    if (q.provider !== "stashdb" || q.kind !== "scene")
+      return searchPage([], q);
+    return searchPage(
+      [
+        detail(titleOf(2), {
+          studio: NA,
+          reference: { provider: "stashdb", kind: "scene", id: "s2" },
+        }),
+      ],
+      q,
+    );
+  });
+  try {
+    const got = await rm.releaseTiles([view(1, post(2))], []);
+    assert.equal(got.items[0]?.match?.title, titleOf(2));
+    assert.equal(got.pending, 0);
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
+test("a shelf load never waits past its budget; the background fill lands for the next load", async () => {
+  resetUpstream();
+  rm.setMatchBudgetForTest(30);
+  // The gate holds the provider search past the budget: the caller must be
+  // released with pending=1, and the background verdict must land once the
+  // search unwedges — the loop below awaits the real condition, not a guess.
+  const gate = Promise.withResolvers<void>();
+  rm.setCatalogSearchForTest(async (q) => {
+    await gate.promise;
+    return searchPage([detail(titleOf(2), { studio: NA })], q);
+  });
+  try {
+    const first = await rm.releaseTiles([view(1, post(2))], []);
+    assert.equal(first.pending, 1, "nothing yet, but the caller was not held");
+    gate.resolve();
+    for (let i = 0; i < 100; i += 1) {
+      const again = await rm.releaseTiles([view(1, post(2))], []);
+      if (again.pending === 0) {
+        assert.equal(again.items[0]?.match?.title, titleOf(2));
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.fail("the background verdict never landed");
+  } finally {
+    rm.setMatchBudgetForTest(undefined);
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
+test("packs never take a single scene's poster; studio art stands in for a known studio", async () => {
+  resetUpstream();
+  rm.setCatalogSearchForTest(async (q) => {
+    if (q.kind === "studio") {
+      return searchPage(
+        q.provider === "tpdb" && q.query === "NewSensations"
+          ? [
+              detail("New Sensations", {
+                reference: { provider: "tpdb", kind: "studio", id: "s1" },
+                logoUrl: "/api/art/ns-logo.png",
+              }),
+            ]
+          : [],
+        q,
+      );
+    }
+    if (q.kind === "scene" || q.provider !== "tpdb") return searchPage([], q);
+    if (q.query === "My Hotwife Loves BBC")
+      return searchPage(
+        [detail("My Hotwife Loves BBC Uncut", { studio: NS })],
+        q,
+      );
+    return searchPage([], q);
+  });
+  try {
+    const { items } = await rm.releaseTiles(
+      [
+        view(
+          1,
+          "[GirlfriendsFilms.com] Nicole Luva - Women Seeking Women 197 - Scene 1-4 [2024, 1080p]",
+        ),
+        view(
+          2,
+          "[NewSensations.com] Nobody - Unknown Title (01.01.2025) [2025, 1080p]",
+        ),
+        view(
+          3,
+          "[NewSensations.com] Alison Rey - My Hotwife Loves BBC (20.05.2025) [2025, 1080p]",
+        ),
+      ],
+      [],
+    );
+    const [pack, studio, matched] = items;
+    assert.equal(pack?.match, undefined, "a pack never gets a scene poster");
+    assert.equal(pack?.studio, undefined);
+    assert.deepEqual(studio?.studio, {
+      name: "New Sensations",
+      logoUrl: "/api/art/ns-logo.png",
+    });
+    assert.equal(studio?.match, undefined);
+    assert.equal(matched?.match?.title, "My Hotwife Loves BBC Uncut");
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
+// --- the shelf on the wire ---------------------------------------------------
+
+test("the shelf stub exists only with Prowlarr and honours the saved order", async () => {
+  resetUpstream();
+  const ids = async (cfg: IntegrationConfig) =>
+    (await discover.shelfStubs(ctx(cfg))).map((s) => s.id);
+  assert.ok((await ids(config())).includes("pornolab"));
+  assert.ok(!(await ids(config({ prowlarr: false }))).includes("pornolab"));
+  const stub = (await discover.shelfStubs(ctx())).find(
+    (s) => s.id === "pornolab",
+  )!;
+  assert.deepEqual(
+    { title: stub.title, source: stub.source, kind: stub.kind },
+    { title: "PornoLab", source: "prowlarr", kind: "releases" },
+  );
+  // Default position: last. Pinned first, it leads.
+  const all = await ids(config());
+  assert.equal(all[all.length - 1], "pornolab");
+  storage.saveContentPreferences(OWNER_ID, { discoverOrder: ["pornolab"] });
+  assert.equal((await ids(config()))[0], "pornolab");
+  storage.saveContentPreferences(OWNER_ID, { discoverOrder: [] });
+
+  // Without Prowlarr the shelf id is unknown, like any absent stub.
+  await assert.rejects(
+    discover.discoverShelf(
+      new Request("http://x/api/discover/shelf?id=pornolab"),
+      ctx(config({ prowlarr: false })),
+    ),
+    appError(404, "unknown_shelf"),
+  );
+});
+
+test("the shelf: newest first, matched tiles carry the catalog title, no key or link anywhere", async () => {
+  resetUpstream();
+  upstream.searchRows = Array.from({ length: 30 }, (_, i) => row(i + 1));
+  rm.setCatalogSearchForTest(async (q) => {
+    if (q.kind !== "movie" || q.provider !== "tpdb") return searchPage([], q);
+    const n = Number(/(\d+)$/.exec(q.query ?? "")?.[1]);
+    return searchPage(
+      !Number.isNaN(n) && n % 2 === 0
+        ? [
+            detail(`Release ${n}`, {
+              studio: NA,
+              imageUrl: "/api/art/x.jpg",
+            }),
+          ]
+        : [],
+      q,
+    );
+  });
+  try {
+    const ask = () =>
+      discover
+        .discoverShelf(
+          new Request("http://x/api/discover/shelf?id=pornolab"),
+          ctx(config({ whisparr: false })),
+        )
+        .then((r) => r.text());
+    const text = await ask();
+    const { shelf } = JSON.parse(text) as {
+      shelf: {
+        items: ReleaseTile[];
+        grabEnabled: boolean;
+        kind: string;
+        pending?: number;
+      };
+    };
+    assert.equal(shelf.kind, "releases");
+    assert.equal(shelf.grabEnabled, false, "Whisparr delivery off");
+    assert.equal(shelf.items.length, 30);
+    assert.equal(shelf.items[0]!.release.seeders, 30, "newest first");
+    // The eager window (first 24) is matched in the first answer; the tail
+    // fills in the background, so the settled pattern is read after the
+    // shelf reports pending 0.
+    let settled = shelf;
+    for (let i = 0; i < 100 && (settled.pending ?? 0) > 0; i += 1) {
+      settled = (JSON.parse(await ask()) as { shelf: typeof settled }).shelf;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(settled.pending ?? 0, 0, "background fill settled");
+    for (const t of settled.items) {
+      const n = t.release.seeders!;
+      assert.equal(t.match !== undefined, n % 2 === 0, `tile ${n}`);
+      // The wire view carries no download URL, guid or host of its own.
+      assert.equal("downloadUrl" in t.release, false);
+      assert.equal("guid" in t.release, false);
+    }
+    for (const secret of [PKEY, "apikey", "downloadUrl", "prowlarr.example"]) {
+      assert.ok(!text.includes(secret), secret);
+    }
+    // Every Prowlarr search was scoped to the PornoLab indexer.
+    assert.ok(
+      upstream.searchUrls.length > 0 &&
+        upstream.searchUrls.every((u) => u.includes("indexerIds=41")),
+    );
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
+test("hidden titles show as text tiles with no art of any kind", async () => {
+  resetUpstream();
+  upstream.searchRows = [row(1), row(2)];
+  rm.setCatalogSearchForTest(async (q) => {
+    if (q.kind !== "movie" || q.provider !== "tpdb") return searchPage([], q);
+    const n = Number(/(\d+)$/.exec(q.query ?? "")?.[1]);
+    return searchPage(
+      n === 2
+        ? [
+            detail(`Release ${n}`, {
+              studio: NA,
+              imageUrl: "/api/art/x.jpg",
+              logoUrl: "/api/art/x-logo.png",
+              tags: [{ id: "t1", name: "Hidden Thing" }],
+            }),
+          ]
+        : [],
+      q,
+    );
+  });
+  try {
+    storage.saveContentPreferences(OWNER_ID, {
+      hiddenTags: [{ name: "Hidden Thing" }],
+    });
+    const shelf = await discover.buildShelf(
+      "pornolab",
+      ctx(),
+      prefs(),
+      "2026-12-19",
+    );
+    assert.ok(shelf);
+    const tiles = shelf.items as ReleaseTile[];
+    assert.equal(tiles.length, 2);
+    const hiddenTile = tiles.find((t) => t.release.seeders === 2)!;
+    assert.equal(hiddenTile.match, undefined);
+    assert.equal(hiddenTile.studio, undefined);
+    const other = tiles.find((t) => t.release.seeders === 1)!;
+    assert.equal(other.match, undefined);
+    assert.equal(other.studio, undefined);
+    storage.saveContentPreferences(OWNER_ID, { hiddenTags: [] });
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
+test("absent, disabled or empty PornoLab yields no shelf; an outage names itself", async () => {
+  resetUpstream();
+  rm.setCatalogSearchForTest(async (q) => searchPage([], q));
+  try {
+    for (const list of [
+      [],
+      [{ id: 41, name: "PornoLab", enable: false }],
+      [{ id: 7, name: "Other", enable: true }],
+    ]) {
+      upstream.indexers = list;
+      upstream.searchRows = [row(1)];
+      assert.equal(await rm.pornolabShelf(config(), []), null);
+    }
+    upstream.indexers = [{ id: 41, name: "PornoLab", enable: true }];
+    upstream.searchRows = [];
+    assert.equal(await rm.pornolabShelf(config(), []), null, "no releases");
+
+    upstream.searchRows = [row(1)];
+    const down: IntegrationConfig = {
+      ...config(),
+      prowlarr: { url: "http://127.0.0.1:1", apiKey: PKEY },
+    };
+    const shelf = await discover.buildShelf(
+      "pornolab",
+      ctx(down),
+      prefs(),
+      "2026-12-19",
+    );
+    assert.equal(shelf?.error?.code, "upstream_unavailable");
+    assert.equal(shelf?.items, undefined);
+    assert.ok(!JSON.stringify(shelf).includes(PKEY));
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
