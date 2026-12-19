@@ -1,6 +1,5 @@
 "use client";
 
-import { useCallback, useId, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   api,
@@ -275,6 +274,27 @@ function ReleaseRow({
 
 /* ---------- The Releases section under the catalog results ---------- */
 
+/* Elapsed whole seconds while `active` holds, reset when `resetKey` changes
+   (a new query restarts the wait). The Prowlarr fan-out can hold the section
+   for up to 30 s (SEARCH_TIMEOUT_MS in src/server/prowlarr.ts); a static
+   status line reads as stuck, so the line counts seconds once it runs long. */
+function useElapsedSeconds(active: boolean, resetKey: string): number {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    if (!active) return;
+    setSeconds(0);
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      setSeconds(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [active, resetKey]);
+  return seconds;
+}
+
+// The counter appears only once the wait is clearly long, not on every blip.
+const ELAPSED_SHOWN_FROM_S = 5;
+
 export function ReleasesSection({ query }: { query: string }) {
   const { account } = useSession();
   const headingId = useId();
@@ -290,6 +310,11 @@ export function ReleasesSection({ query }: { query: string }) {
     [query],
     { fresh: true },
   );
+
+  // The search is in flight while it has neither data nor an error — the
+  // only render the user sees for up to 30 s on a slow indexer fleet.
+  const searching = search.error === null && search.data === null;
+  const elapsed = useElapsedSeconds(searching, query);
 
   // An administrator, or an account with the auto-approve grant, is approved
   // at once (server rule); the dialog wording and the confirm label follow.
@@ -342,6 +367,7 @@ export function ReleasesSection({ query }: { query: string }) {
       ) : data === null ? (
         <p className="mt-3 text-sm text-muted" role="status">
           Searching your indexers…
+          {elapsed >= ELAPSED_SHOWN_FROM_S ? ` ${elapsed} s` : ""}
         </p>
       ) : (
         <>
