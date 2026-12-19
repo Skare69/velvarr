@@ -28,9 +28,12 @@ tooling, CI, contributor docs — uses `chore`, `docs`, `test` or `ci`, so it
 stays out of the notes. When a commit replaces an earlier commit's change
 instead of fixing it, its body carries a `Supersedes: <sha>` line. Ottr
 composes the notes, and `scripts/release.mjs --ottr` creates the GitHub
-release from that notes file unchanged. Until the composer applies the line
-itself, the drop is a manual step. The operator removes the superseded
-commit's bullet from the notes before the release is created.
+release from that notes file unchanged. The composer applies the drop
+itself: when the superseding and superseded commits are in the same
+release range, the superseded commit gets no bullet. A target outside the
+range is ignored, and its bullet ships in the earlier release that already
+carries it. Notes that you write or edit by hand keep the manual step:
+remove the superseded commit's bullet yourself.
 
 [`docs/how-it-works.md`](how-it-works.md) explains how the code is
 put together: the architecture map, the request-to-playback flow, and
