@@ -26,8 +26,11 @@ notes. Notes describe the app, never the landing page (`docs(site)`,
 A change that only a contributor can observe — build, test and mutation
 tooling, CI, contributor docs — uses `chore`, `docs`, `test` or `ci`, so it
 stays out of the notes. When a commit replaces an earlier commit's change
-instead of fixing it, its body carries a `Supersedes: <sha>` line; the notes
-then drop the replaced commit's bullet.
+instead of fixing it, its body carries a `Supersedes: <sha>` line. Ottr
+composes the notes, and `scripts/release.mjs --ottr` creates the GitHub
+release from that notes file unchanged. Until the composer applies the line
+itself, the drop is a manual step. The operator removes the superseded
+commit's bullet from the notes before the release is created.
 
 [`docs/how-it-works.md`](how-it-works.md) explains how the code is
 put together: the architecture map, the request-to-playback flow, and
