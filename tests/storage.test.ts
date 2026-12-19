@@ -4819,18 +4819,12 @@ test("a linked pair is one entry in the list, both rows for the shelves, and one
   const grant = storage.bootstrap(testConfig(), ownerUser(), "jf-owner-token");
   // What the route does for one Follow press: the asked-for performer names
   // her published counterpart, and the counterpart is stored plainly.
-  const primary = storage.followPerformer(
+  const primary = storage.followPerformerPair(
     grant.account.id,
     FOLLOW_TPDB_A,
     "Fixture Performer",
     null,
-    FOLLOW_STASH_A,
-  );
-  storage.followPerformer(
-    grant.account.id,
-    FOLLOW_STASH_A,
-    "Fixture Performer",
-    null,
+    { reference: FOLLOW_STASH_A, name: "Fixture Performer", imageUrl: null },
   );
 
   // One person, one tile: the row the user actually followed survives.
@@ -4853,18 +4847,16 @@ test("a linked pair's tile shows the TPDB photo whichever side was followed", ()
   freshDir();
   const grant = storage.bootstrap(testConfig(), ownerUser(), "jf-owner-token");
   // She was followed from StashDB; the counterpart row is TPDB's.
-  const followed = storage.followPerformer(
+  const followed = storage.followPerformerPair(
     grant.account.id,
     FOLLOW_STASH_A,
     "Fixture Performer",
     "https://stashdb.example/cosplay.jpg",
-    FOLLOW_TPDB_A,
-  );
-  storage.followPerformer(
-    grant.account.id,
-    FOLLOW_TPDB_A,
-    "Fixture Performer",
-    "https://tpdb.example/portrait.jpg",
+    {
+      reference: FOLLOW_TPDB_A,
+      name: "Fixture Performer",
+      imageUrl: "https://tpdb.example/portrait.jpg",
+    },
   );
   const [tile] = storage.listFollows(grant.account.id);
   assert.deepEqual(tile?.reference, followed.reference);

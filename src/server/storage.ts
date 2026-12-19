@@ -2318,15 +2318,14 @@ function assertPerformerUnlinked(
 }
 
 /** Records one account's performer follow. Admission is read from the current
- * stored account, never from a caller-supplied stale Account. `linked` is the
- * same performer on the other provider, resolved by the caller from published
- * provider URLs; it is stored, never guessed here. */
+ * stored account, never from a caller-supplied stale Account. This writer
+ * never stores a link: followPerformerPair and mergePerformerFollows record
+ * links, and both run the one-identity guard inside their transaction. */
 export function followPerformer(
   accountId: string,
   reference: CatalogReference,
   name: string,
   imageUrl: string | null,
-  linked: CatalogReference | null = null,
 ): PerformerFollow {
   if (!validCatalogRef(reference, ["performer"])) {
     throw new AppError(
@@ -2342,7 +2341,7 @@ export function followPerformer(
   const d = open();
   return inTransaction(d, () =>
     rowToPerformerFollow(
-      insertFollowRow(accountId, reference, trimmed, imageUrl, linked),
+      insertFollowRow(accountId, reference, trimmed, imageUrl, null),
     ),
   );
 }
