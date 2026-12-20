@@ -755,6 +755,16 @@ export type ReleaseTile = {
   studio?: { name: string; logoUrl?: string; imageUrl?: string };
 };
 
+/** GET /api/discover/pornolab?q= : a search scoped to the PornoLab rail's
+ * one indexer. Same tiles as the rail, newest first; `pending` counts tiles
+ * whose poster lookup has not finished. */
+export type PornolabSearchResponse = {
+  query: string;
+  items: ReleaseTile[];
+  grabEnabled: boolean;
+  pending: number;
+};
+
 /** GET /api/browse/tags: both providers searched at once; judged suggestions
  * are folded into `tags` server-side, so there is no separate suggestions
  * field. Missing sources and partial failures come back as `errors`. */

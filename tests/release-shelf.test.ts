@@ -1,6 +1,8 @@
 // The PornoLab Discover rail (VELV-414): release-title parsing, the
-// conservative strict/likely match tiers, the bounded lookup engine, and the
-// shelf on the wire (presence, order, suppression, no key or download link).
+// conservative strict/likely match tiers, the bounded lookup engine, the
+// shelf on the wire (presence, order, suppression, no key or download link),
+// and the rail search (query validation first, indexer-scoped wires, empty
+// answers for misses).
 // Prowlarr is a loopback fixture; the provider search is replaced through the
 // matcher's declared test seam, so nothing leaves the machine. The property
 // tier pins the parser's structural invariants and the matcher's honesty
@@ -967,4 +969,181 @@ test("absent, disabled or empty PornoLab yields no shelf; an outage names itself
   } finally {
     rm.setCatalogSearchForTest(undefined);
   }
+});
+
+// --- the rail search on the wire ---------------------------------------------
+
+test("the rail search validates the query before anything else", async () => {
+  resetUpstream();
+  rm.setCatalogSearchForTest(async (q) => searchPage([], q));
+  try {
+    // No Prowlarr at all: validation must fire before any upstream contact.
+    await assert.rejects(
+      discover.pornolabSearch(
+        new Request("http://x/api/discover/pornolab?q="),
+        ctx(config({ prowlarr: false })),
+      ),
+      appError(400, "invalid_query"),
+    );
+    assert.equal(upstream.searchUrls.length, 0);
+    await assert.rejects(
+      discover.pornolabSearch(
+        new Request("http://x/api/discover/pornolab?q=a"),
+        ctx(),
+      ),
+      appError(400, "invalid_query"),
+    );
+    await assert.rejects(
+      discover.pornolabSearch(
+        new Request("http://x/api/discover/pornolab?q=x%00y"),
+        ctx(),
+      ),
+      appError(400, "invalid_query"),
+    );
+    assert.equal(upstream.searchUrls.length, 0, "a bad query never searches");
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
+test("the rail search is scoped to the PornoLab indexer on the wire", async () => {
+  resetUpstream();
+  // row(1) holds the most seeders but the oldest date: a seeders-first sort
+  // or the untouched wire order would lead with something else than row(3).
+  upstream.searchRows = [row(3), row(1, { seeders: 99 }), row(2)];
+  rm.setCatalogSearchForTest(async (q) => searchPage([], q));
+  try {
+    const read = async (cfg: IntegrationConfig) => {
+      const res = await discover.pornolabSearch(
+        new Request("http://x/api/discover/pornolab?q=Release"),
+        ctx(cfg),
+      );
+      return JSON.parse(await res.text()) as {
+        query: string;
+        items: ReleaseTile[];
+        grabEnabled: boolean;
+        pending: number;
+      };
+    };
+    const body = await read(config({ whisparr: false }));
+    assert.equal(body.query, "Release");
+    assert.ok(Array.isArray(body.items));
+    assert.ok(
+      upstream.searchUrls.length > 0 &&
+        upstream.searchUrls.every(
+          (u) => u.includes("indexerIds=41") && u.includes("query=Release"),
+        ),
+      JSON.stringify(upstream.searchUrls),
+    );
+    assert.equal(body.items[0]!.release.seeders, 3, "newest first");
+    assert.deepEqual(
+      body.items.map((t) => t.release.seeders),
+      [3, 2, 99],
+      "publishDate order, not seeders or fixture order",
+    );
+    for (const t of body.items) {
+      assert.equal("downloadUrl" in t.release, false);
+      assert.equal("guid" in t.release, false);
+      assert.equal("infoHash" in t.release, false);
+    }
+    assert.equal(typeof body.pending, "number");
+    assert.ok(body.pending >= 0);
+    assert.equal(body.grabEnabled, false, "Whisparr delivery off");
+
+    assert.equal((await read(config())).grabEnabled, true);
+
+    const text = JSON.stringify(body);
+    for (const secret of [PKEY, "apikey", "downloadUrl", "prowlarr.example"]) {
+      assert.ok(!text.includes(secret), secret);
+    }
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
+test("the rail search: no results and a missing indexer answer empty, not an error", async () => {
+  resetUpstream();
+  rm.setCatalogSearchForTest(async (q) => searchPage([], q));
+  try {
+    const ask = async () => {
+      const res = await discover.pornolabSearch(
+        new Request("http://x/api/discover/pornolab?q=Release"),
+        ctx(),
+      );
+      return JSON.parse(await res.text()) as {
+        items: ReleaseTile[];
+        pending: number;
+      };
+    };
+    upstream.searchRows = [];
+    const empty = await ask();
+    assert.deepEqual(empty.items, []);
+    assert.equal(empty.pending, 0);
+
+    upstream.indexers = [{ id: 7, name: "Other", enable: true }];
+    // The indexer id rides the landed 10-minute cache, on purpose: a cache
+    // hit answers with zero upstream requests, indexer list included. The
+    // first ask cached id 41, so drop the caches to exercise the
+    // missing-indexer path instead of the TTL.
+    prowlarr.resetReleaseCache();
+    upstream.searchUrls = []; // only the missing-indexer ask counts below
+    const missing = await ask();
+    assert.deepEqual(missing.items, []);
+    assert.equal(upstream.searchUrls.length, 0, "no search fired at all");
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
+// --- property tier: the rail search's indexer pick ---------------------------
+
+test("property: the PornoLab matcher picks only an enabled /pornolab/i name", () => {
+  const indexerArb = fc.record({
+    id: fc.oneof(
+      fc.integer({ min: 1, max: 99999 }),
+      fc.constant("junk"),
+      fc.constant(null),
+    ),
+    name: fc.oneof(
+      fc.constantFrom(
+        "PornoLab",
+        "pornolab",
+        "PORNOlab",
+        "Other",
+        "Another Indexer",
+      ),
+      fc.string({ maxLength: 30 }),
+    ),
+    enable: fc.oneof(
+      fc.constant(true),
+      fc.constant(false),
+      fc.constant("yes"),
+      fc.constant(undefined),
+    ),
+  });
+  fc.assert(
+    fc.property(fc.array(indexerArb, { maxLength: 12 }), (list) => {
+      const picked = prowlarr.pornolabIndexerOf(list);
+      const eligible = list.filter(
+        (e) =>
+          e.enable === true &&
+          typeof e.id === "number" &&
+          Number.isInteger(e.id) &&
+          /pornolab/i.test(String(e.name)),
+      );
+      if (eligible.length === 0) {
+        assert.equal(picked, null);
+        return;
+      }
+      // The oracle: the pick is the id of a record that is enabled,
+      // integer-id and Pornolab-named, and the contract names the first
+      // such record, not any of them.
+      assert.ok(picked !== null);
+      assert.ok(
+        eligible.some((e) => e.id === picked),
+        `picked ${String(picked)} matches no eligible record`,
+      );
+      assert.equal(picked, eligible[0]!.id);
+    }),
+  );
 });

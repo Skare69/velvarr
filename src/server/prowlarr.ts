@@ -426,9 +426,25 @@ const pornolabIndexerCache = new Map<
   { id: number; expiresAt: number }
 >();
 
-/** The id of the enabled indexer whose name matches /pornolab/i, or null
- * when none is enabled. Matched by name on purpose: Prowlarr indexer ids
- * differ per install, and the rail targets the tracker by name. */
+/** The id of the first enabled indexer whose name matches /pornolab/i, or
+ * null when none is enabled. Matched by name on purpose: Prowlarr indexer
+ * ids differ per install, and the rail targets the tracker by name. Pure
+ * matcher: the trust boundary for upstream indexer JSON, hit by tests. */
+export function pornolabIndexerOf(indexers: unknown[]): number | null {
+  for (const entry of indexers) {
+    const indexer = entry as IndexerDto;
+    if (indexer.enable !== true) continue;
+    const { id, name } = indexer;
+    if (typeof id !== "number" || !Number.isInteger(id)) continue;
+    if (/pornolab/i.test(asString(name) ?? "")) return id;
+  }
+  return null;
+}
+
+/** Cached name-to-id resolution for the rail and the scoped search: the
+ * indexer list rides the same TTL as the rail's list cache, so a list-cache
+ * hit answers with zero upstream requests. A miss is not cached — the next
+ * call retries. */
 async function pornolabIndexerId(
   prowlarr: ProwlarrEndpoint,
 ): Promise<number | null> {
@@ -449,20 +465,14 @@ async function pornolabIndexerId(
       "Prowlarr returned an unexpected indexer list.",
     );
   }
-  for (const entry of indexers) {
-    const indexer = entry as IndexerDto;
-    if (indexer.enable !== true) continue;
-    const { id, name } = indexer;
-    if (typeof id !== "number" || !Number.isInteger(id)) continue;
-    if (/pornolab/i.test(asString(name) ?? "")) {
-      pornolabIndexerCache.set(prowlarr.url, {
-        id,
-        expiresAt: Date.now() + PORNOLAB_TTL_MS,
-      });
-      return id;
-    }
+  const id = pornolabIndexerOf(indexers);
+  if (id !== null) {
+    pornolabIndexerCache.set(prowlarr.url, {
+      id,
+      expiresAt: Date.now() + PORNOLAB_TTL_MS,
+    });
   }
-  return null;
+  return id;
 }
 
 /** One upstream load of the rail's list: registered in the in-flight map
@@ -523,6 +533,24 @@ export async function latestPornolab(
     releases: answer.releases.map(releaseView),
     truncated: answer.truncated,
   };
+}
+
+/** A search restricted to the one enabled indexer whose name matches
+ * /pornolab/i, newest first like the rail: an empty answer when no such
+ * indexer is enabled, like latestPornolab. No list cache — each search is
+ * its own upstream question; remember() inside searchIndexers already keeps
+ * the full records behind the wire keys for grabs. The shared search's cap
+ * applies (50 newest rows). ponytail: a truncation note needs a wire field
+ * and a UI line; add them if searches feel short. */
+export async function searchPornolab(
+  config: IntegrationConfig,
+  query: string,
+): Promise<{ releases: ReleaseView[] }> {
+  const prowlarr = requireProwlarr(config);
+  const indexerId = await pornolabIndexerId(prowlarr);
+  if (indexerId === null) return { releases: [] };
+  const { releases } = await searchIndexers(config, query, { indexerId });
+  return { releases: releases.slice().sort(byNewest).map(releaseView) };
 }
 
 // --- key resolution ---

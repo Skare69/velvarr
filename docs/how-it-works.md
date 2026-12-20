@@ -329,6 +329,13 @@ releases, the shelf is absent. The list is the newest 50 from one empty
 query, cached for 10 minutes with in-flight sharing, so two loads do not
 call Prowlarr twice.
 
+`GET /api/discover/pornolab?q=` is the rail's search: the same query rules
+as the Releases search (2–200 characters, `400 invalid_query` otherwise),
+Prowlarr scoped to that one indexer (`indexerIds=`), newest first, at most
+50 rows. The answer carries the same tiles through the same poster chain,
+with the account's hidden tags applied and the same grab readiness. A
+missing or disabled PornoLab indexer answers an empty list, like the shelf.
+
 Each release gets the best poster the catalogs can honestly offer
 (`src/server/release-match.ts`), in this order:
 

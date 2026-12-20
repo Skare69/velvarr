@@ -8,6 +8,7 @@ import type {
   ContentPreferences,
   DiscoverShelfId,
   FacetItem,
+  PornolabSearchResponse,
   Shelf,
   ShelfError,
   ShelfItems,
@@ -27,11 +28,19 @@ import {
   cachedFollowed,
 } from "../../../../server/discovery.ts";
 import { AppError, shelfError, sourceError } from "../../../../server/http.ts";
-import { prowlarrConfigured, scrubKey } from "../../../../server/prowlarr.ts";
+import {
+  prowlarrConfigured,
+  searchPornolab,
+  scrubKey,
+  validQuery,
+} from "../../../../server/prowlarr.ts";
 import {
   PORNOLAB_SHELF_BASE,
   pornolabShelf,
+  releaseTiles,
 } from "../../../../server/release-match.ts";
+import { releasePushReady } from "../../../../server/whisparr.ts";
+import { transmissionConfigured } from "../../../../server/transmission.ts";
 import { listRecentlyAddedItems } from "../../../../server/jellyfin.ts";
 import { groupMergedLibraryItems } from "../../../../server/movie-merge.ts";
 import {
@@ -929,6 +938,29 @@ export async function discoverShelf(
   });
 }
 
+// GET /api/discover/pornolab?q= : a search inside the PornoLab rail. The
+// query is validated before anything else, so a malformed q is a 400 even
+// without a configured connection. The search targets the rail's one
+// indexer, found by name; the answer carries the rail's own tiles, newest
+// first, so the rail header can swap tiles for results and back.
+export async function pornolabSearch(
+  request: Request,
+  ctx: AuthContext,
+): Promise<Response> {
+  const query = validQuery(new URL(request.url).searchParams.get("q"));
+  const { releases } = await searchPornolab(ctx.config, query);
+  const { hiddenTags } = getContentPreferences(ctx.account.id);
+  const { items, pending } = await releaseTiles(releases, hiddenTags);
+  return json({
+    query,
+    items,
+    // Either target enables grabs, as the releases route computes it.
+    grabEnabled:
+      transmissionConfigured(ctx.config) || releasePushReady(ctx.config),
+    pending,
+  } satisfies PornolabSearchResponse);
+}
+
 import { listRequestItems } from "./requests.ts";
 import type { RouteDef } from "../admission.ts";
 
@@ -944,6 +976,12 @@ export const routes: RouteDef[] = [
     segments: ["discover", "shelf"],
     auth: "session",
     run: async (ctx, request) => discoverShelf(request, ctx),
+  },
+  {
+    method: "GET",
+    segments: ["discover", "pornolab"],
+    auth: "session",
+    run: async (ctx, request) => pornolabSearch(request, ctx),
   },
   {
     method: "GET",
