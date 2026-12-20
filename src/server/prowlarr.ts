@@ -229,6 +229,22 @@ function compareReleases(a: ProwlarrRelease, b: ProwlarrRelease): number {
   return dateB - dateA;
 }
 
+/** Newest first for the PornoLab rail's search: a missing date ranks
+ * oldest, ties break by seeders then key, so one query has one order. */
+function byNewest(a: ProwlarrRelease, b: ProwlarrRelease): number {
+  const dateA =
+    a.publishDate === null
+      ? Number.NEGATIVE_INFINITY
+      : Date.parse(a.publishDate);
+  const dateB =
+    b.publishDate === null
+      ? Number.NEGATIVE_INFINITY
+      : Date.parse(b.publishDate);
+  if (dateA !== dateB) return dateB - dateA;
+  const seeders = seedersOf(b) - seedersOf(a);
+  return seeders !== 0 ? seeders : a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+}
+
 // --- wire projection ---
 
 /** The only release shape that crosses to a browser. Field copy, never a

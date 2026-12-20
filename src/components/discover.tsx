@@ -812,7 +812,43 @@ function PornolabSection({
   onRetry: () => void;
   onOpen: (r: CatalogReference) => void;
 }) {
-  const items = shelf.items?.filter((it): it is ReleaseTile => "release" in it);
+  const [text, setText] = useState("");
+  const [q, setQ] = useState("");
+  const inputId = useId();
+  const searching = q !== "";
+  const search = useApiGet<PornolabSearchResponse>(
+    searching ? `/api/discover/pornolab?q=${encodeURIComponent(q)}` : null,
+    [q],
+    { fresh: true },
+  );
+  // A stale answer never renders: the response echoes its query, and only
+  // the one matching the committed query is shown.
+  const result = searching && search.data?.query === q ? search.data : null;
+
+  // Typing searches after a pause; Enter does not wait. Below the
+  // two-character minimum the field returns to the rail, never an error.
+  useEffect(() => {
+    const t = text.trim();
+    if (t === q || (t.length < RELEASE_QUERY_MIN && q === "")) return;
+    const id = setTimeout(
+      () => setQ(t.length >= RELEASE_QUERY_MIN ? t : ""),
+      400,
+    );
+    return () => clearTimeout(id);
+  }, [text, q]);
+
+  const clear = () => {
+    setText("");
+    setQ("");
+  };
+
+  const items = (
+    searching ? (result?.items ?? []) : (shelf.items ?? [])
+  ).filter((it): it is ReleaseTile => "release" in it);
+  const grabEnabled = searching
+    ? result?.grabEnabled === true
+    : shelf.grabEnabled === true;
+  const pending = searching ? (result?.pending ?? 0) : (shelf.pending ?? 0);
   const railLabel = `${shelf.title} rail`;
   const hasRail = items.length > 0;
   const rail = useRailNav(railLabel, hasRail);
@@ -868,11 +904,21 @@ function PornolabSection({
         tabIndex={0}
         onScroll={rail.onScroll}
       >
-        <ReleaseTiles
-          items={items ?? []}
-          grabEnabled={shelf.grabEnabled === true}
-          onOpen={onOpen}
-        />
+        <ReleaseTiles items={items} grabEnabled={grabEnabled} onOpen={onOpen} />
+      </div>
+    );
+  } else if (searching) {
+    body = (
+      <p className="discovery-release-note" role="status">
+        No PornoLab releases for “{q}”.
+      </p>
+    );
+  } else {
+    // Defensive: a releases shelf without items has no layout of its own
+    // (the server answers null for empty), so keep the tiles container.
+    body = (
+      <div ref={rail.ref} className="discovery-rail" aria-label={railLabel}>
+        <ReleaseTiles items={[]} grabEnabled={grabEnabled} onOpen={onOpen} />
       </div>
     );
   }
