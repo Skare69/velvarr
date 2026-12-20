@@ -24,12 +24,13 @@ scenario(
     check,
   }) => {
     await fresh();
+    // VELV-427 added the read-only Rate limits tab after AI.
     expect(
       await page
         .getByRole("navigation", { name: "Settings sections" })
         .getByRole("button")
         .allTextContents(),
-    ).toEqual(["Connections", "Metadata providers", "AI"]);
+    ).toEqual(["Connections", "Metadata providers", "AI", "Rate limits"]);
     await expect(edit(jf)).toBeEnabled();
     await expect(edit(w)).toBeEnabled();
     assert.equal(
