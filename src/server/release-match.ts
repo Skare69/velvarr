@@ -14,11 +14,16 @@
 // Bounds: at most 3 concurrent lookups process-wide, with foreground
 // callers admitted ahead of background fill; the first PORNOLAB_EAGER tiles
 // wait at most 4 s for their verdicts (setMatchBudgetForTest overrides)
-// while the rest keep filling; verdicts cache per release key (6 h when a
-// strict match or studio art landed, 30 min on a clean miss, 2 min when a
-// provider threw and nothing matched; FIFO cap 500); per-studio art caches
-// 24 h on a hit and 6 h on a miss. Only TPDB movies, TPDB studios, StashDB
-// scenes and StashDB studios are ever searched — TPDB rejects scene
+// while the rest keep filling from a bounded queue (12 tail releases, the
+// rest wait for the rail's next ask); verdicts cache per release key (6 h
+// when a strict match or studio art landed, 30 min on a clean miss, 2 min
+// when a provider threw and nothing matched; FIFO cap 500); per-studio art
+// caches 24 h on a hit and 6 h on a miss. TPDB carries a matcher-own budget
+// below the process-wide provider gate (16 per 10 s), and one load stops
+// asking TPDB once that window is spent or the shared gate refused once:
+// skipped releases come back pending (never cached as failed or as a miss)
+// and the rail's next ask retries them. Only TPDB movies, TPDB studios,
+// StashDB scenes and StashDB studios are ever searched — TPDB rejects scene
 // searches upstream. Provider payloads are untrusted: parsing and matching
 // never throw, and a thrown search degrades that provider to "failed" for
 // the verdict instead of failing the release or the shelf.
@@ -35,6 +40,7 @@ import {
 import type { ReleaseView } from "../lib/releases.ts";
 import { hiddenTitleMatcher } from "./catalog-visibility.ts";
 import { normalizePerformerName } from "./performer-match.ts";
+import { AppError } from "./http.ts";
 import {
   providerConfigured,
   searchCatalog,
@@ -747,6 +753,30 @@ const EMPTY_VERDICT: Verdict = {
   failed: [],
 };
 
+/** One load's TPDB lane, shared by its eager wave and its background fill.
+ * Closed for the rest of the load once the matcher's own window is spent
+ * or the shared provider gate refused once. */
+type MatchBatch = { tpdbOpen: boolean };
+
+/** A load that never finished its lookups: nothing is cached, the release
+ * stays pending, and the rail's next ask retries it. Never surfaced as a
+ * failed verdict, which would read as a looked-up miss for 2 minutes. */
+const DEFERRED = Symbol("verdict deferred");
+type MatchOutcome = Verdict | typeof DEFERRED;
+
+// The matcher's own TPDB budget, below the process-wide provider gate (20
+// per 10 s, docs/how-it-works.md): one rail load must not spend the shared
+// window that other users' TPDB calls need. Timestamps of the matcher's
+// own TPDB dispatches, process-wide across loads, pruned per ask.
+const MATCHER_TPDB_WINDOW_MS = 10_000;
+const MATCHER_TPDB_WINDOW_MAX = 16;
+let tpdbStarts: number[] = [];
+
+// The background fill is a bounded queue, not an unbounded backlog: a load
+// queues at most this many tail releases, and the rest wait for the rail's
+// next ask instead of stacking behind the response.
+const BACKGROUND_QUEUE_MAX = 12;
+
 const TITLE_ASKS: SearchAsk[] = [
   { provider: "tpdb", kind: "movie" },
   { provider: "stashdb", kind: "scene" },
@@ -781,11 +811,13 @@ export function setMatchBudgetForTest(ms: number | undefined): void {
 }
 
 /** Test seam: drops every cached verdict, in-flight lookup handle and
- * studio-art entry. The process-wide gate keeps running. */
+ * studio-art entry, and clears the matcher's own TPDB window. The
+ * process-wide gate keeps running. */
 export function resetMatchCache(): void {
   verdictCache.clear();
   verdictInFlight.clear();
   studioCache.clear();
+  tpdbStarts = [];
 }
 
 function buildSearchQuery(ask: SearchAsk, query: string): CatalogSearchQuery {
@@ -807,6 +839,47 @@ async function searchFor(
   const seam = catalogSearchForTest;
   if (seam !== undefined) return seam(q);
   return searchCatalog(q);
+}
+
+/** One catalog search inside a load. A TPDB ask first passes the matcher's
+ * own window: a spent window closes the load's TPDB lane and the ask is
+ * skipped. Returns null when the ask was skipped — the caller treats that
+ * as deferred, never as a failed search. The shared gate's refusal
+ * (`upstream_rate_limited`) also closes the lane and comes back as null;
+ * every other error propagates to the caller's own handling. */
+async function batchSearch(
+  batch: MatchBatch,
+  ask: SearchAsk,
+  query: string,
+): Promise<CatalogSearchPage | null> {
+  if (ask.provider === "tpdb") {
+    if (!batch.tpdbOpen) return null;
+    const now = Date.now();
+    while (
+      tpdbStarts[0] !== undefined &&
+      tpdbStarts[0]! <= now - MATCHER_TPDB_WINDOW_MS
+    ) {
+      tpdbStarts.shift();
+    }
+    if (tpdbStarts.length >= MATCHER_TPDB_WINDOW_MAX) {
+      batch.tpdbOpen = false;
+      return null;
+    }
+    tpdbStarts.push(now);
+  }
+  try {
+    return await searchFor(ask, query);
+  } catch (error) {
+    if (
+      ask.provider === "tpdb" &&
+      error instanceof AppError &&
+      error.code === "upstream_rate_limited"
+    ) {
+      batch.tpdbOpen = false;
+      return null;
+    }
+    throw error;
+  }
 }
 
 // Process-wide gate: at most MATCH_CONCURRENCY lookups run at once, and a
@@ -842,7 +915,7 @@ async function runGated<T>(
 }
 
 const verdictCache = new Map<string, { verdict: Verdict; at: number }>();
-const verdictInFlight = new Map<string, Promise<Verdict>>();
+const verdictInFlight = new Map<string, Promise<MatchOutcome>>();
 const studioCache = new Map<string, { art: StudioArt | null; at: number }>();
 
 function verdictTtlMs(verdict: Verdict): number {
@@ -897,58 +970,84 @@ function pickStudioArt(rows: CatalogDetail[], key: string): StudioArt | null {
 }
 
 /** Per-studio art lookup: hit 24 h, miss 6 h; a thrown search with no rows
- * is never cached, so the short verdict TTL retries it. */
+ * is never cached, so the short verdict TTL retries it. A skipped TPDB ask
+ * (deferred) is never cached as a miss either: nothing was searched. */
 async function studioArt(
   name: string,
-): Promise<{ art: StudioArt | null; failed: CatalogProvider[] }> {
+  batch: MatchBatch,
+): Promise<{
+  art: StudioArt | null;
+  failed: CatalogProvider[];
+  deferred: boolean;
+}> {
   const key = normalizeFacetName(name);
-  if (key.length < STUDIO_FOLD_MIN) return { art: null, failed: [] };
+  if (key.length < STUDIO_FOLD_MIN) {
+    return { art: null, failed: [], deferred: false };
+  }
   const cached = studioCache.get(key);
   const now = Date.now();
   if (cached !== undefined) {
     const ttl = cached.art !== null ? STUDIO_TTL_HIT_MS : STUDIO_TTL_MISS_MS;
-    if (now - cached.at < ttl) return { art: cached.art, failed: [] };
+    if (now - cached.at < ttl) {
+      return { art: cached.art, failed: [], deferred: false };
+    }
   }
   const rows: CatalogDetail[] = [];
   const threw = new Set<CatalogProvider>();
+  let deferred = false;
   for (const ask of STUDIO_ASKS) {
     if (!providerConfigured(ask.provider)) continue;
+    let page: CatalogSearchPage | null;
     try {
-      const page = await searchFor(ask, name);
-      rows.push(...page.items);
+      page = await batchSearch(batch, ask, name);
     } catch {
       threw.add(ask.provider);
+      continue;
     }
+    if (page === null) {
+      deferred = true;
+      continue;
+    }
+    rows.push(...page.items);
   }
   const art = pickStudioArt(rows, key);
-  if (art !== null || threw.size === 0) {
+  if (art !== null || (threw.size === 0 && !deferred)) {
     studioCache.set(key, { art, at: now });
   }
   // Art covers the failure: with art to show, no provider is named failed.
-  return { art, failed: art === null ? [...threw] : [] };
+  return { art, failed: art === null ? [...threw] : [], deferred };
 }
 
 /** One release's verdict: strict match first (searching stops the moment
  * one exists), then the likely tier for non-packs, then the studio-art
  * fallback. A thrown search marks that provider failed but never aborts
- * the release. */
-async function matchRelease(release: ReleaseView): Promise<Verdict> {
+ * the release. A skipped TPDB ask (the load's TPDB lane closed) makes an
+ * unfinished release come back as DEFERRED once nothing was found. */
+async function matchRelease(
+  release: ReleaseView,
+  batch: MatchBatch,
+): Promise<MatchOutcome> {
   const parsed = parseReleaseTitle(release.title);
   if (parsed === null) return EMPTY_VERDICT;
 
   const found: CatalogDetail[] = [];
   const failed = new Set<CatalogProvider>();
   let strict: CatalogDetail | null = null;
+  let deferred = false;
 
   const queries = dedupeQueries([parsed.tail ?? parsed.title, parsed.alts[0]]);
   lookup: for (const query of queries) {
     for (const ask of TITLE_ASKS) {
       if (!providerConfigured(ask.provider)) continue;
-      let page: CatalogSearchPage;
+      let page: CatalogSearchPage | null;
       try {
-        page = await searchFor(ask, query);
+        page = await batchSearch(batch, ask, query);
       } catch {
         failed.add(ask.provider);
+        continue;
+      }
+      if (page === null) {
+        deferred = true;
         continue;
       }
       found.push(...page.items);
@@ -968,12 +1067,20 @@ async function matchRelease(release: ReleaseView): Promise<Verdict> {
 
   const studioFailed = new Set<CatalogProvider>();
   for (const name of parsed.studios.slice(0, STUDIO_NAMES_MAX)) {
-    const { art, failed: artFailed } = await studioArt(name);
+    const {
+      art,
+      failed: artFailed,
+      deferred: artDeferred,
+    } = await studioArt(name, batch);
     if (art !== null) {
       return { match: null, likely: null, studio: art, failed: [...failed] };
     }
     for (const provider of artFailed) studioFailed.add(provider);
+    if (artDeferred) deferred = true;
   }
+  // The release never got its real answer: stay pending (DEFERRED, not
+  // cached) instead of reading as a clean miss or a failed lookup.
+  if (deferred) return DEFERRED;
   return {
     match: null,
     likely: null,
@@ -986,9 +1093,12 @@ async function matchRelease(release: ReleaseView): Promise<Verdict> {
  * empty verdict (the short TTL), never surfaced to the shelf. The failing
  * provider is unknown there, so both are named — the rail still degrades
  * honestly instead of reading as complete. */
-async function matchOne(release: ReleaseView): Promise<Verdict> {
+async function matchOne(
+  release: ReleaseView,
+  batch: MatchBatch,
+): Promise<MatchOutcome> {
   try {
-    return await matchRelease(release);
+    return await matchRelease(release, batch);
   } catch {
     return {
       match: null,
@@ -1000,18 +1110,24 @@ async function matchOne(release: ReleaseView): Promise<Verdict> {
 }
 
 /** Joins the fresh cache, an identical in-flight lookup, or starts one
- * under the gate — one release is never matched twice concurrently. */
+ * under the gate — one release is never matched twice concurrently. A
+ * background start beyond the queue bound comes back DEFERRED at once:
+ * the rail's next ask re-queues it. */
 function ensureVerdict(
   release: ReleaseView,
   foreground: boolean,
-): Promise<Verdict> {
+  batch: MatchBatch,
+): Promise<MatchOutcome> {
   const fresh = freshVerdict(release.key);
   if (fresh !== undefined) return Promise.resolve(fresh);
   const inFlight = verdictInFlight.get(release.key);
   if (inFlight !== undefined) return inFlight;
-  const pending = runGated(foreground, () => matchOne(release)).then(
+  if (!foreground && gateBackground.length >= BACKGROUND_QUEUE_MAX) {
+    return Promise.resolve(DEFERRED);
+  }
+  const pending = runGated(foreground, () => matchOne(release, batch)).then(
     (verdict) => {
-      cacheVerdict(release.key, verdict);
+      if (verdict !== DEFERRED) cacheVerdict(release.key, verdict);
       return verdict;
     },
   );
@@ -1028,16 +1144,19 @@ function ensureVerdict(
 /** Verdicts for one rail load: the first `eager` releases run in the
  * foreground, the rest fill in behind; the foreground wave is awaited only
  * for the budget, and `pending` counts the releases with no fresh verdict
- * yet (the rail retries against it). */
+ * yet (the rail retries against it). Both waves share one MatchBatch, so a
+ * spent TPDB window or one shared-gate refusal stops the whole load's TPDB
+ * lookups. */
 async function releaseVerdicts(
   releases: ReleaseView[],
   eager: number,
 ): Promise<{ verdicts: (Verdict | undefined)[]; pending: number }> {
+  const batch: MatchBatch = { tpdbOpen: true };
   const foreground = releases
     .slice(0, eager)
-    .map((release) => ensureVerdict(release, true));
+    .map((release) => ensureVerdict(release, true, batch));
   for (const release of releases.slice(eager)) {
-    void ensureVerdict(release, false).catch(() => {});
+    void ensureVerdict(release, false, batch).catch(() => {});
   }
   const budgetMs = matchBudgetForTest ?? DEFAULT_MATCH_BUDGET_MS;
   const { promise: budget, resolve: budgetElapsed } =

@@ -25,6 +25,7 @@ import type {
   ReleaseTile,
 } from "../src/lib/contracts.ts";
 import type { CatalogSearchQuery } from "../src/server/providers.ts";
+import { AppError } from "../src/server/http.ts";
 import type { Fixture } from "./fixture.ts";
 import { rmTempDir, testTempDir } from "./setup.ts";
 
@@ -734,6 +735,103 @@ test("a shelf load never waits past its budget; the background fill lands for th
   }
 });
 
+test("one rail load keeps its TPDB searches inside the shared 20-per-10 s window", async () => {
+  resetUpstream();
+  const calls: CatalogSearchQuery[] = [];
+  rm.setCatalogSearchForTest(async (q) => {
+    calls.push(q);
+    // Nothing ever matches: every release runs its full ask ladder, the
+    // shape that spent the whole shared budget before the matcher had
+    // its own budget.
+    return searchPage([], q);
+  });
+  try {
+    const items = Array.from({ length: 50 }, (_, i) => view(i, post(i)));
+    const got = await rm.releaseTiles(items, []);
+    const tpdb = calls.filter((q) => q.provider === "tpdb").length;
+    assert.ok(tpdb > 0, "the load did search");
+    assert.ok(tpdb <= 20, `tpdb ${tpdb} over the shared 20-per-10 s window`);
+    assert.ok(
+      got.pending > 0,
+      "budget-stopped releases stay pending, not failed",
+    );
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
+test("a rate-limited TPDB answer stops further TPDB lookups in the batch", async () => {
+  resetUpstream();
+  const calls: CatalogSearchQuery[] = [];
+  rm.setCatalogSearchForTest(async (q) => {
+    calls.push(q);
+    if (q.provider === "tpdb") {
+      throw new AppError(
+        503,
+        "upstream_rate_limited",
+        "TPDB allows 20 requests per 10 seconds. Velvarr paused new requests.",
+      );
+    }
+    return searchPage([], q);
+  });
+  try {
+    const items = Array.from({ length: 10 }, (_, i) => view(i, post(i)));
+    const got = await rm.releaseTiles(items, []);
+    const tpdb = calls.filter((q) => q.provider === "tpdb").length;
+    const stashdb = calls.filter((q) => q.provider === "stashdb").length;
+    assert.equal(tpdb, 1, "only the first TPDB ask ran");
+    assert.ok(stashdb > 0, "the stop is TPDB-scoped, stashdb keeps searching");
+    assert.equal(
+      got.pending,
+      items.length,
+      "every deferred release stays pending, not cached as failed",
+    );
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
+test("a load the window stopped settles over the rail's later asks", async () => {
+  resetUpstream();
+  rm.setCatalogSearchForTest(async (q) => {
+    if (q.kind !== "movie" || q.provider !== "tpdb") return searchPage([], q);
+    const n = Number(/(\d+)$/.exec(q.query ?? "")?.[1]);
+    return searchPage(
+      !Number.isNaN(n) && n % 2 === 0
+        ? [detail(`Release ${n}`, { studio: NA })]
+        : [],
+      q,
+    );
+  });
+  try {
+    // Seventeen releases need two TPDB asks more than the matcher's own
+    // window allows: the last tiles stay pending in the first answer and
+    // complete on a later ask once the window has freed. The 10 s window
+    // boundary is real wall clock, like the 4 s budget gate.
+    const items = Array.from({ length: 17 }, (_, i) =>
+      view(i, `Release ${i} (Naughty America) [2026., 1080p]`),
+    );
+    const first = await rm.releaseTiles(items, []);
+    assert.ok(first.pending > 0, "the window stopped the last tiles");
+    for (let i = 0; i < 60; i += 1) {
+      const again = await rm.releaseTiles(items, []);
+      if (again.pending === 0) {
+        const last = again.items.find((t) => t.release.key === keyOf("16"));
+        assert.equal(
+          last?.match?.title,
+          "Release 16",
+          "the stopped tile completed",
+        );
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.fail("the budget-stopped tiles never settled");
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
 test("packs never take a single scene's poster; studio art stands in for a known studio", async () => {
   resetUpstream();
   rm.setCatalogSearchForTest(async (q) => {
@@ -824,7 +922,10 @@ test("the shelf stub exists only with Prowlarr and honours the saved order", asy
 
 test("the shelf: newest first, matched tiles carry the catalog title, no key or link anywhere", async () => {
   resetUpstream();
-  upstream.searchRows = Array.from({ length: 30 }, (_, i) => row(i + 1));
+  // Eight rows: every ask ladder of the whole load fits inside the
+  // matcher's own TPDB window (VELV-441), so the settled pattern is read
+  // from one answer. The budget-paced fill across loads has its own test.
+  upstream.searchRows = Array.from({ length: 8 }, (_, i) => row(i + 1));
   rm.setCatalogSearchForTest(async (q) => {
     if (q.kind !== "movie" || q.provider !== "tpdb") return searchPage([], q);
     const n = Number(/(\d+)$/.exec(q.query ?? "")?.[1]);
@@ -859,11 +960,11 @@ test("the shelf: newest first, matched tiles carry the catalog title, no key or 
     };
     assert.equal(shelf.kind, "releases");
     assert.equal(shelf.grabEnabled, false, "Whisparr delivery off");
-    assert.equal(shelf.items.length, 30);
-    assert.equal(shelf.items[0]!.release.seeders, 30, "newest first");
-    // The eager window (first 24) is matched in the first answer; the tail
-    // fills in the background, so the settled pattern is read after the
-    // shelf reports pending 0.
+    assert.equal(shelf.items.length, 8);
+    assert.equal(shelf.items[0]!.release.seeders, 8, "newest first");
+    // Eight eager releases match in the first answer; the background fill
+    // of a bigger load is budget-paced and settles over later asks, which
+    // the window test below pins.
     let settled = shelf;
     for (let i = 0; i < 100 && (settled.pending ?? 0) > 0; i += 1) {
       settled = (JSON.parse(await ask()) as { shelf: typeof settled }).shelf;

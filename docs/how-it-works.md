@@ -357,11 +357,15 @@ id, the Russian half of a bilingual title, and resolution tags. A title the
 account hides by tag shows as a text tile: no poster, no studio art, no
 trace of it. The providers' own rate gates hold; matching runs three
 releases at a time process-wide, a load waits at most four seconds for the
-first 24, and the rest fill the cache in the background. The rail asks
-again a few times while tiles are pending. Results are cached per release
-(6 hours for a match, 30 minutes for none, 2 minutes after a failed
-lookup). A tile carries only the wire release view: no Prowlarr key, no
-download URL.
+first 24, and the rest fill the cache in the background from a bounded
+queue. Matching also keeps its own TPDB budget below the process-wide gate
+(16 requests per 10 seconds), and one load stops asking TPDB once that
+window is spent or the shared gate refused once. Releases whose TPDB
+lookups were skipped stay pending, and the rail asks again a few times
+while tiles are pending, so the fill continues across those asks. Results
+are cached per release (6 hours for a match, 30 minutes for none, 2
+minutes after a failed lookup). A tile carries only the wire release view:
+no Prowlarr key, no download URL.
 
 ## Acquisition life cycle
 
