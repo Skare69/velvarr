@@ -1218,6 +1218,107 @@ test("the Transmission card saves credentials and the shape never echoes the pas
   assert.equal(cfg().transmission, undefined);
 });
 
+test("a saved Transmission edit with one changed field saves through transmissionPatch's body (VELV-438)", async () => {
+  // A saved connection to edit: the state the card's first save leaves.
+  const first = await adminRoutes.adminUpdateIntegrations(
+    req("PATCH", "/api/admin/integrations", {
+      transmissionUrl: `${origin}/`,
+      transmissionUsername: "admin",
+      transmissionPassword: TRANSMISSION_PASSWORD,
+      transmissionDownloadDir: "/downloads/velvarr",
+    }),
+    adminCtx(),
+  );
+  assert.equal(first.status, 200);
+  const firstBody = (await first.json()) as {
+    transmission: TransmissionSettingsInfo;
+  };
+  const saved = firstBody.transmission;
+  assert.ok(saved);
+
+  // A directory-only edit rides in the client's real patch body: the url
+  // and the download directory always travel, so the new directory is
+  // stored and the url, username and password all stay.
+  const dirDraft = {
+    ...transmissionDraft(saved),
+    downloadDir: "/downloads/b",
+  };
+  const dirRes = await adminRoutes.adminUpdateIntegrations(
+    req("PATCH", "/api/admin/integrations", transmissionPatch(dirDraft, saved)),
+    adminCtx(),
+  );
+  assert.equal(dirRes.status, 200);
+  const dirText = await dirRes.text();
+  scrubProof(dirText);
+  scrubProofPassword(dirText);
+  const dirBody = JSON.parse(dirText) as {
+    transmission: {
+      url: string;
+      username: string | null;
+      downloadDir: string;
+      passwordConfigured: boolean;
+    } | null;
+  };
+  assert.deepEqual(dirBody.transmission, {
+    url: origin,
+    username: "admin",
+    downloadDir: "/downloads/b",
+    passwordConfigured: true,
+  });
+  assert.deepEqual(cfg().transmission, {
+    url: origin,
+    username: "admin",
+    password: TRANSMISSION_PASSWORD,
+    downloadDir: "/downloads/b",
+  });
+
+  // A username-only edit is refused, never silently lost: the stored
+  // password follows its origin and username only, and the save stands.
+  // Later drafts read the freshly stored shape, like the editor does after
+  // each save.
+  assert.ok(dirBody.transmission);
+  const fresh = dirBody.transmission;
+  const userDraft = { ...transmissionDraft(fresh), username: "ops" };
+  await assert.rejects(
+    adminRoutes.adminUpdateIntegrations(
+      req(
+        "PATCH",
+        "/api/admin/integrations",
+        transmissionPatch(userDraft, saved),
+      ),
+      adminCtx(),
+    ),
+    appError(400, "invalid_field"),
+  );
+  assert.equal(cfg().transmission?.username, "admin");
+  assert.equal(cfg().transmission?.downloadDir, "/downloads/b");
+
+  // A password-only edit stores the typed password and keeps the rest: the
+  // url and directory always ride, so the route never sees a lone password.
+  const pwDraft = {
+    ...transmissionDraft(fresh),
+    password: TRANSMISSION_PASSWORD_NEW,
+  };
+  const pwRes = await adminRoutes.adminUpdateIntegrations(
+    req("PATCH", "/api/admin/integrations", transmissionPatch(pwDraft, saved)),
+    adminCtx(),
+  );
+  assert.equal(pwRes.status, 200);
+  const pwText = await pwRes.text();
+  assert.ok(
+    !pwText.includes(TRANSMISSION_PASSWORD_NEW),
+    "text carries the new Transmission password",
+  );
+  scrubProof(pwText);
+  scrubProofPassword(pwText);
+  assert.deepEqual(cfg().transmission, {
+    url: origin,
+    username: "admin",
+    password: TRANSMISSION_PASSWORD_NEW,
+    downloadDir: "/downloads/b",
+  });
+});
+
 test("the Transmission status routes probe over the real 409 handshake", async () => {
   await adminRoutes.adminUpdateIntegrations(
     req("PATCH", "/api/admin/integrations", {
