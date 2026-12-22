@@ -483,6 +483,7 @@ async function grabViaTransmission(
   // match against.
   let source: { bytes: Uint8Array } | { magnet: string } | null = null;
   let hash: string | null = null;
+  let fetchFailure: string | null = null;
   if (release.downloadUrl && config.prowlarr) {
     try {
       const fetched = await fetchTransmissionTorrent(
@@ -501,8 +502,11 @@ async function grabViaTransmission(
         source = fetched;
         hash = magnetInfoHash(fetched.magnet);
       }
-    } catch {
+    } catch (e) {
       // Unavailable, too large, or invalid: the magnet is the fallback.
+      // Without one, the row must name the real cause instead of claiming
+      // the release has no torrent file at all.
+      fetchFailure = e instanceof AppError ? e.message : errorReason(e);
     }
   }
   if (!source && release.magnetUrl) {
@@ -512,12 +516,16 @@ async function grabViaTransmission(
   if (!source || !hash) {
     // Proven non-send: either nothing was handed to Transmission, or the
     // source carries no identity (a magnet without btih) and could never
-    // be settled.
+    // be settled. A caught fetch failure names itself; the fixed text is
+    // for a release that genuinely carried neither a fetchable file nor a
+    // magnet.
     finish(
       id,
       "failed",
       scrubKey(
-        "The release has no usable torrent file or magnet link.",
+        fetchFailure === null
+          ? "The release has no usable torrent file or magnet link."
+          : `${fetchFailure} No magnet link to fall back on.`,
         config,
       ),
     );

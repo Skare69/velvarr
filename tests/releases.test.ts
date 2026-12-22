@@ -2127,10 +2127,38 @@ test("a download link off the Prowlarr origin is never fetched; the magnet or no
   const second = await fileRelease(withoutMagnet.key);
   const failed = await decide(MOD_ID, second.request.id, "approved");
   assert.equal(failed.status, "failed");
-  assert.match(failed.detail ?? "", /no usable torrent file or magnet link/);
+  // The refused fetch names its real cause now (the row used to claim the
+  // release had no usable torrent file at all); the proven non-send is
+  // unchanged.
+  assert.match(
+    failed.detail ?? "",
+    /download link does not point at the configured Prowlarr/,
+  );
+  assert.match(failed.detail ?? "", /No magnet link to fall back on/);
   scrubProof(failed.detail ?? "");
   assert.equal(upstream.transmission.adds.length, 0);
   assert.equal(upstream.transmission.calls.length, 0);
+});
+
+test("a failed torrent fetch with no magnet names the real cause", async () => {
+  storage.saveConfig(cfgWithTransmission());
+  // Prowlarr 404s the torrent file and the release carries no magnet: the
+  // row must name the 404, not claim the release has no torrent file.
+  upstream.downloadMode = "notfound";
+  const missing = await searchOne({
+    guid: "tx-notfound-1",
+    downloadUrl: `${origin}/dl/tx-notfound-1?apikey=${PW_KEY}`,
+  });
+  const filed = await fileRelease(missing.key);
+  const failed = await decide(MOD_ID, filed.request.id, "approved");
+  assert.equal(failed.status, "failed");
+  assert.match(
+    failed.detail ?? "",
+    /Prowlarr reported HTTP 404 for the torrent file/,
+  );
+  assert.match(failed.detail ?? "", /No magnet link to fall back on/);
+  scrubProof(failed.detail ?? "");
+  assert.equal(upstream.transmission.adds.length, 0);
 });
 
 test("a rejected row does not hold its release: the same release can be grabbed again", async () => {
