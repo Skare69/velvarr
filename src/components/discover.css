@@ -630,8 +630,8 @@
 /* ---------- Releases rail (PornoLab) ---------- */
 
 /* One compact tile per Prowlarr release: the art frame degrades honestly
-   (catalog poster → studio art → plain text), and the info block, actions,
-   and note wrap under every variant. */
+   (catalog poster → plain text), and the info block, actions, and note wrap
+   under every variant. */
 
 .discovery-tile-release {
   display: flex;
@@ -640,11 +640,9 @@
   gap: 0.5rem;
 }
 
-/* Shared 2:3 frame for the poster link and the plain-text fallback; relative
-   so the small chip can park in the frame's foot-left corner. */
+/* Shared 2:3 frame for the poster link and the plain-text fallback. */
 .discovery-release-art,
 .discovery-release-plain {
-  position: relative;
   display: block;
   width: 100%;
   aspect-ratio: 2 / 3;
@@ -660,19 +658,6 @@
   object-fit: cover;
 }
 
-/* Studio art: the brand mark contained on the raised panel, never cropped
-   into a poster it is not. */
-.discovery-release-studio {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.discovery-release-studio-img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-}
-
 .discovery-release-plain {
   padding: 0.75rem;
 }
@@ -683,24 +668,6 @@
   overflow-wrap: anywhere;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 9;
-}
-
-/* Small muted chip at the frame's foot-left: the likely-match label or the
-   studio name. Ellipsis-clipped so a long name never breaks the frame. */
-.discovery-release-likely {
-  position: absolute;
-  bottom: 0.375rem;
-  left: 0.375rem;
-  max-width: calc(100% - 0.75rem);
-  padding: 0.125rem 0.4rem;
-  overflow: hidden;
-  border: 1px solid var(--color-edge);
-  border-radius: 6px;
-  background: var(--color-raised);
-  color: var(--color-muted);
-  font-size: 0.6875rem;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .discovery-release-info {

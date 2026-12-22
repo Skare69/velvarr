@@ -746,17 +746,15 @@ export type ShelfItems =
   | FacetItem[]
   | ReleaseTile[];
 
-/** One Prowlarr release on the Discover rail. The poster comes down a
- * fallback chain: `match` is a TPDB/StashDB title the release was matched
- * to (its poster and detail page), `likely` marks the looser tier the tile
- * labels as such, and `studio` is the recognised studio's own art when no
- * title matched; with none of them the tile is text only. Absent fields
- * stay absent — never a guessed poster. */
+/** One Prowlarr release on the Discover rail. The poster comes down one
+ * step: `match` is a TPDB/StashDB title the release matched strictly —
+ * folded-title equality plus one independent fact — and carries its poster
+ * and detail page; with none the tile is text only (VELV-445 removed the
+ * `likely` tier and the studio art). Absent fields stay absent — never a
+ * guessed poster. */
 export type ReleaseTile = {
   release: ReleaseView;
   match?: CatalogDetail;
-  likely?: boolean;
-  studio?: { name: string; logoUrl?: string; imageUrl?: string };
 };
 
 /** GET /api/discover/pornolab?q= : a search scoped to the PornoLab rail's

@@ -343,19 +343,13 @@ Each release gets the best poster the catalogs can honestly offer
    and one independent fact agrees: the studio, a performer, or the exact
    date. Two equally good candidates from one provider are ambiguous and
    give none. The poster links the catalog detail page.
-2. **Likely match.** A looser candidate (one title contains the other, or
-   the studio with a date within three days, or the studio with a
-   performer, with shared title words) shows the poster with a visible
-   "Likely match" label. A sequel number must be equal, and a pack
-   ("Scene 1-4", "Collection") never gets a single scene's poster.
-3. **Studio art.** The recognised studio's own logo or poster, from a
-   studio entity with the exact published name.
-4. **Text tile.** The release title only.
+2. **Text tile.** The release title only. There is no name-similarity tier
+   and no studio art: a looser candidate never earns a poster.
 
 `parseReleaseTitle` strips the bracketed site, tag and date blocks, a forum
 id, the Russian half of a bilingual title, and resolution tags. A title the
-account hides by tag shows as a text tile: no poster, no studio art, no
-trace of it. The providers' own rate gates hold; matching runs three
+account hides by tag shows as a text tile: no poster, no trace of it. The
+providers' own rate gates hold; matching runs three
 releases at a time process-wide, a load waits at most four seconds for the
 first 24, and the rest fill the cache in the background from a bounded
 queue. Matching also keeps its own TPDB budget below the process-wide gate

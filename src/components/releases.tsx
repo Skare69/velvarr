@@ -456,9 +456,8 @@ function ReleaseRow({
 /* ---------- Release tiles (the PornoLab Discover rail) ---------- */
 
 /** One tile's art frame, honest by construction: a catalog poster only when
- * the release matched a title ("Likely match" labels the looser tier), the
- * recognised studio's own art when no title matched, and plain text when
- * there is nothing to show. */
+ * the release matched a title, and plain text when there is nothing to
+ * show. */
 function ReleaseTileArt({
   tile,
   onOpen,
@@ -466,7 +465,7 @@ function ReleaseTileArt({
   tile: ReleaseTile;
   onOpen: (r: CatalogReference) => void;
 }) {
-  const { release, match, likely, studio } = tile;
+  const { release, match } = tile;
   if (match) {
     return (
       <a
@@ -482,30 +481,7 @@ function ReleaseTileArt({
           sizes="160px"
           className="discovery-release-poster"
         />
-        {likely && (
-          <span className="discovery-release-likely">Likely match</span>
-        )}
       </a>
-    );
-  }
-  // No matched title: the studio's own art labels the tile — never a poster
-  // that might belong to another title.
-  const studioArt = studio?.logoUrl ?? studio?.imageUrl;
-  if (studio !== undefined && studioArt !== undefined) {
-    return (
-      <div
-        className="discovery-release-art discovery-release-studio"
-        role="img"
-        aria-label={`${studio.name} artwork; no catalog title found for this release`}
-      >
-        <ItemImage
-          name={studio.name}
-          src={imgSrc(studioArt)}
-          srcSet={artSrcSet(studioArt)}
-          className="discovery-release-studio-img"
-        />
-        <span className="discovery-release-likely">{studio.name}</span>
-      </div>
     );
   }
   return (
@@ -526,7 +502,7 @@ function ReleaseTileCard({
   grab: ReleaseGrab;
   onOpen: (r: CatalogReference) => void;
 }) {
-  const { release, match, studio } = tile;
+  const { release, match } = tile;
   const request = grab.own.get(release.key) ?? null;
   // This tile's slice of the shared flow: busy only while its own flight
   // runs, failed only when its own submit or check failed.
@@ -569,9 +545,9 @@ function ReleaseTileCard({
     <div className="discovery-tile discovery-tile-release">
       <ReleaseTileArt tile={tile} onOpen={onOpen} />
       <div className="discovery-release-info">
-        {/* The plain tile already shows the title in its frame; the art
-            frames repeat it here, where the full text sits in the attr. */}
-        {(match !== undefined || studio !== undefined) && (
+        {/* The plain tile already shows the title in its frame; the poster
+            frame repeats it here, where the full text sits in the attr. */}
+        {match !== undefined && (
           <span className="discovery-release-name" title={release.title}>
             {release.title}
           </span>

@@ -1,5 +1,5 @@
 // The PornoLab Discover rail (VELV-414): release-title parsing, the
-// conservative strict/likely match tiers, the bounded lookup engine, the
+// conservative strict match tier, the bounded lookup engine, the
 // shelf on the wire (presence, order, suppression, no key or download link),
 // and the rail search (query validation first, indexer-scoped wires, empty
 // answers for misses).
@@ -261,7 +261,7 @@ test("a site-bracketed post with a dd.mm.yyyy date parses", () => {
   assert.equal(p.date, "2025-05-20");
 });
 
-test("scene suffixes split off; ranges and collection words mark packs", () => {
+test("scene suffixes split off, ranges included (the pack flag is gone — VELV-445)", () => {
   const single = rm.parseReleaseTitle(
     "[GirlfriendsFilms.com] Nicole Luva & Imani Valor - Women Seeking Women 197 - Scene 1 [2024, 1080p]",
   );
@@ -269,19 +269,12 @@ test("scene suffixes split off; ranges and collection words mark packs", () => {
   assert.deepEqual(single.studios, ["GirlfriendsFilms"]);
   assert.deepEqual(single.performers, ["Nicole Luva", "Imani Valor"]);
   assert.equal(single.tail, "Women Seeking Women 197");
-  assert.equal(single.pack, false);
 
   const ranged = rm.parseReleaseTitle(
     "[GirlfriendsFilms.com] Nicole Luva - Women Seeking Women 197 - Scene 1-4 [2024, 1080p]",
   );
   assert.ok(ranged);
-  assert.equal(ranged.pack, true);
-
-  const collection = rm.parseReleaseTitle(
-    "Best of 2025 Collection (Brazzers) [2025, 1080p]",
-  );
-  assert.ok(collection);
-  assert.equal(collection.pack, true);
+  assert.equal(ranged.tail, "Women Seeking Women 197");
 });
 
 // --- property tier: parser structural invariants ---------------------------
@@ -521,93 +514,9 @@ test("property: an accepted match always names a wanted title and one agreement"
   );
 });
 
-// --- the likely tier ---------------------------------------------------------
+// --- strict-tier fixtures (the loose tiers are gone — VELV-445) -------------
 
-const nsPost = rm.parseReleaseTitle(
-  "[NewSensations.com] Alison Rey - My Hotwife Loves BBC (20.05.2025) [2025 г., 1080p]",
-)!;
 const NS = { name: "New Sensations" };
-const ALISON = {
-  reference: { provider: "tpdb", kind: "performer", id: "p" } as const,
-  name: "Alison Rey",
-};
-
-test("a likely match: containment with a fact, studio + near date, or studio + performer", () => {
-  // Strict refuses; likely accepts and the tile will label it.
-  const phrase = detail("My Hotwife Loves BBC Uncut", { studio: NS });
-  assert.equal(rm.pickMatch(nsPost, [phrase]), null);
-  assert.ok(rm.pickLikely(nsPost, [phrase]));
-
-  const near = detail("Hotwife Loves Big Black Cock", {
-    studio: NS,
-    releaseDate: "2025-05-22",
-  });
-  assert.ok(rm.pickLikely(nsPost, [near]));
-  assert.equal(
-    rm.pickLikely(nsPost, [{ ...near, releaseDate: "2025-05-25" }]),
-    null,
-    "five days apart",
-  );
-
-  const perf = detail("Hotwife Loves Big Black Cock", {
-    studio: NS,
-    credits: [ALISON],
-  });
-  assert.ok(rm.pickLikely(nsPost, [perf]));
-
-  // Words alone, or a studio alone, are not enough.
-  assert.equal(rm.pickLikely(nsPost, [detail("My Hotwife Loves Pizza")]), null);
-  assert.equal(
-    rm.pickLikely(nsPost, [detail("Something Else Entirely", { studio: NS })]),
-    null,
-  );
-});
-
-test("the likely tier never crosses sequel numbers or part words", () => {
-  const seq = rm.parseReleaseTitle(
-    "[GirlfriendsFilms.com] Nicole Luva & Imani Valor - Women Seeking Women 197 (20.05.2025) [2025, 1080p]",
-  )!;
-  const gf = { name: "Girlfriends Films" };
-  assert.equal(
-    rm.pickLikely(seq, [
-      detail("Women Seeking Women 196", {
-        studio: gf,
-        releaseDate: "2025-05-20",
-      }),
-    ]),
-    null,
-  );
-  assert.ok(
-    rm.pickLikely(seq, [
-      detail("Women Seeking Women 197 Extended", {
-        studio: gf,
-        releaseDate: "2025-05-20",
-      }),
-    ]),
-    "an extra word on the same numbered title is likely",
-  );
-  assert.equal(
-    rm.pickLikely(seq, [
-      detail("Women Seeking Women 197 Part Two", { studio: gf }),
-    ]),
-    null,
-    "a part two is another title",
-  );
-  // Two equally good likely candidates are ambiguous.
-  assert.equal(
-    rm.pickLikely(nsPost, [
-      detail("My Hotwife Loves BBC Uncut", {
-        studio: NS,
-        reference: { provider: "tpdb", kind: "movie", id: "a" },
-      }),
-      detail("My Hotwife Loves BBC Uncut", {
-        studio: NS,
-        reference: { provider: "tpdb", kind: "movie", id: "b" },
-      }),
-    ]),
-    null,
-  );
-});
 
 // --- the bounded lookup engine ----------------------------------------------
 
@@ -623,7 +532,12 @@ const searchPage = (items: CatalogDetail[], q: CatalogSearchQuery) => ({
 
 const titleOf = (n: number) => `Busty Friend ${n}`;
 const post = (n: number) => `${titleOf(n)} (Naughty America) [2026., 1080p]`;
-const keyOf = (s: string) => s.padEnd(32, "0");
+/** Unique per release: padEnd alone collides two release numbers whose
+ * digits one zero apart ("1" and "10" both become '1' + 31 zeros), which
+ * once made a deferred release read as settled under its neighbour's
+ * cached verdict. The raw number rides after a separator, so no two keys
+ * of this fixture can ever be equal. */
+const keyOf = (s: string) => `${s.padEnd(30, "0")}|${s}`;
 
 /** A full wire view for releaseTiles: the matcher reads key and title. */
 const view = (n: number, title: string) => ({
@@ -804,9 +718,10 @@ test("a load the window stopped settles over the rail's later asks", async () =>
     );
   });
   try {
-    // Seventeen releases need two TPDB asks more than the matcher's own
-    // window allows: the last tiles stay pending in the first answer and
-    // complete on a later ask once the window has freed. The 10 s window
+    // Seventeen releases need one TPDB ask more than the matcher's own
+    // window allows (VELV-445 removed the studio-art ask, so each release
+    // spends one): the last tile stays pending in the first answer and
+    // completes on a later ask once the window has freed. The 10 s window
     // boundary is real wall clock, like the 4 s budget gate.
     const items = Array.from({ length: 17 }, (_, i) =>
       view(i, `Release ${i} (Naughty America) [2026., 1080p]`),
@@ -832,28 +747,50 @@ test("a load the window stopped settles over the rail's later asks", async () =>
   }
 });
 
-test("packs never take a single scene's poster; studio art stands in for a known studio", async () => {
+// --- option B pins (VELV-445): the loose tiers are gone ---------------------
+
+test("a looser title candidate earns a plain text tile", async () => {
   resetUpstream();
+  rm.setCatalogSearchForTest(async (q) =>
+    q.kind === "movie" && q.provider === "tpdb"
+      ? searchPage([detail("My Hotwife Loves BBC Uncut", { studio: NS })], q)
+      : searchPage([], q),
+  );
+  try {
+    const { items } = await rm.releaseTiles(
+      [
+        view(
+          1,
+          "[NewSensations.com] Alison Rey - My Hotwife Loves BBC (20.05.2025) [2025 г., 1080p]",
+        ),
+      ],
+      [],
+    );
+    const tile = items[0]!;
+    assert.equal(tile.match, undefined, "a looser candidate earns no poster");
+    assert.equal("likely" in tile, false, "the likely tier is gone");
+    assert.equal("studio" in tile, false, "studio art is gone");
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
+test("a known studio earns no studio art and no studio search", async () => {
+  resetUpstream();
+  const calls: CatalogSearchQuery[] = [];
   rm.setCatalogSearchForTest(async (q) => {
+    calls.push(q);
     if (q.kind === "studio") {
       return searchPage(
-        q.provider === "tpdb" && q.query === "NewSensations"
-          ? [
-              detail("New Sensations", {
-                reference: { provider: "tpdb", kind: "studio", id: "s1" },
-                logoUrl: "/api/art/ns-logo.png",
-              }),
-            ]
-          : [],
+        [
+          detail("New Sensations", {
+            reference: { provider: "tpdb", kind: "studio", id: "s1" },
+            logoUrl: "/api/art/ns-logo.png",
+          }),
+        ],
         q,
       );
     }
-    if (q.kind === "scene" || q.provider !== "tpdb") return searchPage([], q);
-    if (q.query === "My Hotwife Loves BBC")
-      return searchPage(
-        [detail("My Hotwife Loves BBC Uncut", { studio: NS })],
-        q,
-      );
     return searchPage([], q);
   });
   try {
@@ -861,32 +798,27 @@ test("packs never take a single scene's poster; studio art stands in for a known
       [
         view(
           1,
-          "[GirlfriendsFilms.com] Nicole Luva - Women Seeking Women 197 - Scene 1-4 [2024, 1080p]",
-        ),
-        view(
-          2,
           "[NewSensations.com] Nobody - Unknown Title (01.01.2025) [2025, 1080p]",
-        ),
-        view(
-          3,
-          "[NewSensations.com] Alison Rey - My Hotwife Loves BBC (20.05.2025) [2025, 1080p]",
         ),
       ],
       [],
     );
-    const [pack, studio, matched] = items;
-    assert.equal(pack?.match, undefined, "a pack never gets a scene poster");
-    assert.equal(pack?.studio, undefined);
-    assert.deepEqual(studio?.studio, {
-      name: "New Sensations",
-      logoUrl: "/api/art/ns-logo.png",
-    });
-    assert.equal(studio?.match, undefined);
-    assert.equal(matched?.match?.title, "My Hotwife Loves BBC Uncut");
+    const tile = items[0]!;
+    assert.equal(tile.match, undefined);
+    assert.equal("studio" in tile, false, "studio art is gone");
+    assert.ok(
+      calls.every((q) => q.kind !== "studio"),
+      "no studio asks",
+    );
   } finally {
     rm.setCatalogSearchForTest(undefined);
   }
 });
+
+// (The former "packs never take a single scene's poster; studio art stands
+// in for a known studio" test is superseded by the two VELV-445 pins above:
+// the likely tier and the studio-art fallback are gone, and strict matching
+// never gated on packs.)
 
 // --- the shelf on the wire ---------------------------------------------------
 
@@ -1026,10 +958,10 @@ test("hidden titles show as text tiles with no art of any kind", async () => {
     assert.equal(tiles.length, 2);
     const hiddenTile = tiles.find((t) => t.release.seeders === 2)!;
     assert.equal(hiddenTile.match, undefined);
-    assert.equal(hiddenTile.studio, undefined);
     const other = tiles.find((t) => t.release.seeders === 1)!;
     assert.equal(other.match, undefined);
-    assert.equal(other.studio, undefined);
+    // No studio assertion: the tile's studio-art field is gone (VELV-445),
+    // so a hidden tile has no art to leak by construction.
     storage.saveContentPreferences(OWNER_ID, { hiddenTags: [] });
   } finally {
     rm.setCatalogSearchForTest(undefined);
@@ -1097,10 +1029,14 @@ test("a provider failure under tiles that all got art names nobody", async () =>
         q,
       );
     }
+    // VELV-445 removed the loose tiers, so the second tile's poster also
+    // comes from a strict match: the intent under test survives as "a tile
+    // that got its poster never names a provider that threw before the
+    // match", and a tile without a candidate keeps naming the failure.
     if (wanted === "Busty Friend 2" || wanted === "Release 2") {
       return searchPage(
         [
-          detail(`${wanted} Uncut`, {
+          detail(wanted, {
             studio: NA,
             reference: { provider: "stashdb", kind: "scene", id: "s2" },
           }),
@@ -1119,7 +1055,11 @@ test("a provider failure under tiles that all got art names nobody", async () =>
       "tiles with art never name a failed provider",
     );
     assert.equal(got.items[0]?.match?.title, titleOf(1), "strict match stands");
-    assert.equal(got.items[1]?.likely, true, "the loose tier still shows");
+    assert.equal(
+      got.items[1]?.match?.title,
+      titleOf(2),
+      "the second tile matched strictly too",
+    );
 
     const res = await discover.discoverShelf(
       new Request("http://x/api/discover/shelf?id=pornolab"),

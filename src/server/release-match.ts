@@ -4,27 +4,25 @@
 // Honesty rule: a wrong poster is worse than no poster. A release gets a
 // catalog poster only when its parsed title folds exactly onto a provider
 // title AND at least one independent fact agrees (studio, performer, or
-// exact date). The looser tier (same digit-run sequence plus a phrase or a
-// studio+performer agreement) is marked `likely` and the UI labels it
-// "Likely match"; with no title match at all, the recognised studio's own
-// art may appear, and otherwise the tile stays plain text. An unmatched
-// release never borrows another title's art, and a match the account hides
-// through personal hidden tags leaves no trace — not even the studio art.
+// exact date). Everything else stays plain text: no name-similarity tier,
+// no studio art (VELV-445 dropped the loose tiers; this is display
+// pairing, never stored identity). An unmatched release never borrows
+// another title's art, and a match the account hides through personal
+// hidden tags leaves no trace.
 //
 // Bounds: at most 3 concurrent lookups process-wide, with foreground
 // callers admitted ahead of background fill; the first PORNOLAB_EAGER tiles
 // wait at most 4 s for their verdicts (setMatchBudgetForTest overrides)
 // while the rest keep filling from a bounded queue (12 tail releases, the
 // rest wait for the rail's next ask); verdicts cache per release key (6 h
-// when a strict match or studio art landed, 30 min on a clean miss, 2 min
-// when a provider threw and nothing matched; FIFO cap 500); per-studio art
-// caches 24 h on a hit and 6 h on a miss. TPDB carries a matcher-own budget
-// below the process-wide provider gate (16 per 10 s), and one load stops
-// asking TPDB once that window is spent or the shared gate refused once:
-// skipped releases come back pending (never cached as failed or as a miss)
-// and the rail's next ask retries them. Only TPDB movies, TPDB studios,
-// StashDB scenes and StashDB studios are ever searched — TPDB rejects scene
-// searches upstream. Provider payloads are untrusted: parsing and matching
+// when a strict match landed, 30 min on a clean miss, 2 min when a provider
+// threw and nothing matched; FIFO cap 500). TPDB carries a matcher-own
+// budget below the process-wide provider gate (16 per 10 s), and one load
+// stops asking TPDB once that window is spent or the shared gate refused
+// once: skipped releases come back pending (never cached as failed or as a
+// miss) and the rail's next ask retries them. Only TPDB movies and StashDB
+// scenes are ever searched — TPDB rejects scene searches upstream. Provider
+// payloads are untrusted: parsing and matching
 // never throw, and a thrown search degrades that provider to "failed" for
 // the verdict instead of failing the release or the shelf.
 
@@ -72,21 +70,12 @@ const VERDICT_CACHE_MAX = 500;
 const VERDICT_TTL_MATCH_MS = 6 * 60 * 60_000;
 const VERDICT_TTL_MISS_MS = 30 * 60_000;
 const VERDICT_TTL_ERROR_MS = 2 * 60_000;
-const STUDIO_TTL_HIT_MS = 24 * 60 * 60_000;
-const STUDIO_TTL_MISS_MS = 6 * 60 * 60_000;
 const SEARCH_PER_PAGE = 10;
-const STUDIO_NAMES_MAX = 2;
 const LEAD_NAMES_MAX = 4;
 const NAME_WORDS_MAX = 3;
 const TITLE_MIN_CHARS = 3;
 const TAIL_MIN_CHARS = 3;
 const STUDIO_FOLD_MIN = 4;
-const LOOSE_TITLE_FOLD_MIN = 4;
-const LOOSE_DATE_GAP_DAYS = 3;
-const PHRASE_MIN_CHARS = 8;
-const PHRASE_MIN_WORDS = 2;
-const SHARED_TOKENS_MIN = 2;
-const TOKEN_MIN_CHARS = 3;
 const YEAR_MIN = 1900;
 const YEAR_MAX = 2100;
 
@@ -111,8 +100,6 @@ export type ParsedRelease = {
   date: string | null;
   /** Bare publication year, when only that was published. */
   year: number | null;
-  /** The post announces several scenes: a range suffix or pack wording. */
-  pack: boolean;
 };
 
 const CYRILLIC = /[\u0400-\u04FF]/;
@@ -122,14 +109,12 @@ const DMY_DATE = /\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b/;
 const YEAR_RUN = /\d{4}/g;
 const TRAILING_PUNCT = /[\p{P}\p{S}\s]+$/u;
 // Trailing "- Scene 1", "- Part 2-4", "- Clip 3", Cyrillic "сцена/часть";
-// the range form (second capture) marks a pack.
+// the range form is part of the match so it strips whole (VELV-445 removed
+// the pack flag; the suffix strip itself must not change).
 const SCENE_SUFFIX =
   /\s*[-\u2013\u2014]\s*(?:scene|part|clip|сцена|часть)\s+(\d+)(?:\s*[-\u2013\u2014]\s*(\d+))?\s*$/iu;
 const DASH_SPLIT = /\s[-\u2013\u2014]\s/;
 const LEAD_SPLIT = /\s*[&,+]\s*|\s+and\s+/i;
-const PACK_WORDS =
-  /(?<![\p{L}])(?:megapacks?|packs?|collections?|compilations?|сборник\p{L}*)/iu;
-const PACK_COUNT = /\b\d+\s+(?:scenes?|videos?|clips?)\b/i;
 const TLD_TAIL = /\.(?:com|net|org|xxx)$/i;
 const TECH_WORDS: Record<string, true> = {
   "web-dl": true,
@@ -261,10 +246,18 @@ function extractDateTime(content: string, parsed: ParsedRelease): void {
   if (year !== null) parsed.year ??= year;
 }
 
+/** Studio-name folding for the matcher's own comparisons: deduping the
+ * release's parsed site names and the strict tier's studio-agreement fact.
+ * It feeds display eligibility only — never stored or inferred identity
+ * (the tag helper's own contract, below the fold, forbids identity use). */
+function foldStudioName(value: string): string {
+  return normalizeFacetName(value);
+}
+
 function addStudio(parsed: ParsedRelease, name: string): void {
-  const key = normalizeFacetName(name);
+  const key = foldStudioName(name);
   if (key === "") return;
-  if (parsed.studios.some((s) => normalizeFacetName(s) === key)) return;
+  if (parsed.studios.some((s) => foldStudioName(s) === key)) return;
   parsed.studios.push(name);
 }
 
@@ -396,7 +389,7 @@ function performersFromLead(lead: string): string[] {
 }
 
 /** Title shaping on the first Latin segment: strip a trailing scene/part/
- * clip suffix (a range marks a pack), split on the first dash into lead and
+ * clip suffix (a range strips whole), split on the first dash into lead and
  * tail, and collect the lead's name-like parts as performers. Alts dedupe
  * against the title by folded form. Returns false when no usable title
  * remains. */
@@ -409,7 +402,6 @@ function applyTitle(
   const suffix = SCENE_SUFFIX.exec(title);
   if (suffix !== null) {
     title = title.slice(0, suffix.index).trim();
-    if (suffix[2] !== undefined) parsed.pack = true;
   }
   if (title === "") return false;
   parsed.title = title;
@@ -448,7 +440,6 @@ export function parseReleaseTitle(raw: string): ParsedRelease | null {
     performers: [],
     date: null,
     year: null,
-    pack: false,
   };
   const walked = walkGroups(trimmed);
   if (walked.leadingSquare !== null) {
@@ -474,9 +465,6 @@ export function parseReleaseTitle(raw: string): ParsedRelease | null {
   const first = segments[0];
   if (first === undefined) return null;
   if (!applyTitle(first, segments.slice(1), parsed)) return null;
-  if (!parsed.pack) {
-    parsed.pack = PACK_WORDS.test(trimmed) || PACK_COUNT.test(trimmed);
-  }
   return parsed;
 }
 
@@ -500,16 +488,17 @@ function wantedTitles(parsed: ParsedRelease): string[] {
   return out;
 }
 
-/** Studio agreement: the candidate publishes a studio whose folded name is
- * at least four characters and equals or contains — in either direction —
- * the folded form of a parsed studio or of the lead. */
+/** Studio agreement (strict-tier display eligibility, never identity): the
+ * candidate publishes a studio whose folded name is at least four characters
+ * and equals or contains — in either direction — the folded form of a parsed
+ * studio or of the lead. */
 function studioAgrees(parsed: ParsedRelease, d: CatalogDetail): boolean {
   const candName = d.studio?.name;
   if (candName === undefined) return false;
-  const cand = normalizeFacetName(candName);
+  const cand = foldStudioName(candName);
   if (cand.length < STUDIO_FOLD_MIN) return false;
-  const mine: string[] = parsed.studios.map(normalizeFacetName);
-  if (parsed.lead !== null) mine.push(normalizeFacetName(parsed.lead));
+  const mine: string[] = parsed.studios.map(foldStudioName);
+  if (parsed.lead !== null) mine.push(foldStudioName(parsed.lead));
   return mine.some(
     (m) =>
       m.length >= STUDIO_FOLD_MIN &&
@@ -535,150 +524,6 @@ export function matchScore(parsed: ParsedRelease, d: CatalogDetail): number {
   if (studioAgrees(parsed, d)) score += 1;
   if (performerAgrees(parsed, d)) score += 1;
   if (parsed.date !== null && d.releaseDate === parsed.date) score += 1;
-  return score;
-}
-
-const STOPWORDS: Record<string, true> = {
-  the: true,
-  and: true,
-  with: true,
-  for: true,
-  her: true,
-  his: true,
-  from: true,
-  you: true,
-  your: true,
-  that: true,
-  this: true,
-  into: true,
-  are: true,
-  was: true,
-};
-
-const SEQUEL_WORDS: Record<string, true> = {
-  part: true,
-  pt: true,
-  vol: true,
-  volume: true,
-  chapter: true,
-  episode: true,
-  ep: true,
-  two: true,
-  three: true,
-  four: true,
-  five: true,
-  six: true,
-  seven: true,
-  eight: true,
-  nine: true,
-  ten: true,
-  ii: true,
-  iii: true,
-  iv: true,
-};
-
-function digitRuns(folded: string): string[] {
-  return folded.match(/\d+/g) ?? [];
-}
-
-/** Word tokens for sharing: at least three characters, no stopwords, no
- * pure numbers. */
-function titleTokens(folded: string): Set<string> {
-  return new Set(
-    folded
-      .split(" ")
-      .filter(
-        (t) =>
-          t.length >= TOKEN_MIN_CHARS &&
-          !/^\d+$/.test(t) &&
-          STOPWORDS[t] !== true,
-      ),
-  );
-}
-
-function sharedTokenCount(wanted: string[], cand: string): number {
-  const candTokens = titleTokens(cand);
-  let best = 0;
-  for (const w of wanted) {
-    let shared = 0;
-    for (const token of titleTokens(w)) {
-      if (candTokens.has(token)) shared += 1;
-    }
-    best = Math.max(best, shared);
-  }
-  return best;
-}
-
-/** Phrase containment: the shorter folded title (at least eight characters
- * and two words) sits inside the longer one, and whatever of the longer
- * title surrounds it announces no sequel ("Part Two", "Vol. 3", "II"...). */
-function phraseMatches(wanted: string[], cand: string): boolean {
-  for (const w of wanted) {
-    if (
-      w.length < PHRASE_MIN_CHARS ||
-      w.split(" ").filter((t) => t !== "").length < PHRASE_MIN_WORDS
-    ) {
-      continue;
-    }
-    const short = w.length <= cand.length ? w : cand;
-    const long = w.length <= cand.length ? cand : w;
-    if (!long.includes(short)) continue;
-    const remainder = long.split(short).join(" ");
-    const sequel = remainder
-      .split(" ")
-      .some((token) => token !== "" && SEQUEL_WORDS[token] === true);
-    if (!sequel) return true;
-  }
-  return false;
-}
-
-function dateGapDays(a: string, b: string): number | null {
-  const ta = Date.parse(a);
-  const tb = Date.parse(b);
-  if (Number.isNaN(ta) || Number.isNaN(tb)) return null;
-  return Math.abs(tb - ta) / 86_400_000;
-}
-
-function dateWithin(
-  parsed: ParsedRelease,
-  d: CatalogDetail,
-  days: number,
-): boolean {
-  if (parsed.date === null || d.releaseDate === undefined) return false;
-  const gap = dateGapDays(parsed.date, d.releaseDate);
-  return gap !== null && gap <= days;
-}
-
-/** Likely score: 0 unless the candidate title is at least four folded
- * characters and shares the exact digit-run sequence of one wanted title
- * ("197" vs "196" fails; "... 197 Extended" passes). Then the count of
- * satisfied looser agreements: phrase containment, studio + date within
- * three days, or studio + performer, each also needing at least two shared
- * word tokens. Packs are the caller's gate, never this function's. */
-export function looseScore(parsed: ParsedRelease, d: CatalogDetail): number {
-  const cand = foldTitle(d.title);
-  if (cand.length < LOOSE_TITLE_FOLD_MIN) return 0;
-  const wanted = wantedTitles(parsed);
-  if (wanted.length === 0) return 0;
-  const candRuns = digitRuns(cand);
-  const runsMatch = wanted.some((w) => {
-    const runs = digitRuns(w);
-    return (
-      runs.length === candRuns.length &&
-      runs.every((run, i) => run === candRuns[i])
-    );
-  });
-  if (!runsMatch) return 0;
-  const studio = studioAgrees(parsed, d);
-  const performer = performerAgrees(parsed, d);
-  const nearDate = dateWithin(parsed, d, LOOSE_DATE_GAP_DAYS);
-  const shared = sharedTokenCount(wanted, cand);
-  let score = 0;
-  if (phraseMatches(wanted, cand) && (studio || performer || nearDate)) {
-    score += 1;
-  }
-  if (studio && nearDate && shared >= SHARED_TOKENS_MIN) score += 1;
-  if (studio && performer && shared >= SHARED_TOKENS_MIN) score += 1;
   return score;
 }
 
@@ -723,35 +568,19 @@ export function pickMatch(
   return pickBest(parsed, candidates, matchScore);
 }
 
-export function pickLikely(
-  parsed: ParsedRelease,
-  candidates: CatalogDetail[],
-): CatalogDetail | null {
-  return pickBest(parsed, candidates, looseScore);
-}
-
 // --- lookup: gated provider asks, verdict caching, test seams ---
-
-type StudioArt = { name: string; logoUrl?: string; imageUrl?: string };
 
 type Verdict = {
   match: CatalogDetail | null;
-  likely: CatalogDetail | null;
-  studio: StudioArt | null;
   /** The providers whose search threw during this verdict's lookups.
-   * Only verdicts without a strict match or studio art act on it (the
-   * short retry TTL); the rail's posterErrors keeps it only for verdicts
-   * that ended without any candidate, so a tile that got its poster never
-   * names a provider as failed. */
+   * Only verdicts without a strict match act on it (the short retry TTL);
+   * the rail's posterErrors keeps it only for verdicts that ended without
+   * any candidate, so a tile that got its poster never names a provider as
+   * failed. */
   failed: readonly CatalogProvider[];
 };
 
-const EMPTY_VERDICT: Verdict = {
-  match: null,
-  likely: null,
-  studio: null,
-  failed: [],
-};
+const EMPTY_VERDICT: Verdict = { match: null, failed: [] };
 
 /** One load's TPDB lane, shared by its eager wave and its background fill.
  * Closed for the rest of the load once the matcher's own window is spent
@@ -782,14 +611,9 @@ const TITLE_ASKS: SearchAsk[] = [
   { provider: "stashdb", kind: "scene" },
 ];
 
-const STUDIO_ASKS: SearchAsk[] = [
-  { provider: "tpdb", kind: "studio" },
-  { provider: "stashdb", kind: "studio" },
-];
-
 type SearchAsk = {
   provider: "tpdb" | "stashdb";
-  kind: "movie" | "scene" | "studio";
+  kind: "movie" | "scene";
 };
 
 let catalogSearchForTest:
@@ -810,25 +634,19 @@ export function setMatchBudgetForTest(ms: number | undefined): void {
   matchBudgetForTest = ms;
 }
 
-/** Test seam: drops every cached verdict, in-flight lookup handle and
- * studio-art entry, and clears the matcher's own TPDB window. The
+/** Test seam: drops every cached verdict, in-flight lookup handle, and the
+ * matcher's own TPDB window. The
  * process-wide gate keeps running. */
 export function resetMatchCache(): void {
   verdictCache.clear();
   verdictInFlight.clear();
-  studioCache.clear();
   tpdbStarts = [];
 }
 
 function buildSearchQuery(ask: SearchAsk, query: string): CatalogSearchQuery {
-  if (ask.provider === "tpdb") {
-    return ask.kind === "movie"
-      ? { provider: "tpdb", kind: "movie", query, perPage: SEARCH_PER_PAGE }
-      : { provider: "tpdb", kind: "studio", query, perPage: SEARCH_PER_PAGE };
-  }
-  return ask.kind === "scene"
-    ? { provider: "stashdb", kind: "scene", query, perPage: SEARCH_PER_PAGE }
-    : { provider: "stashdb", kind: "studio", query };
+  return ask.provider === "tpdb"
+    ? { provider: "tpdb", kind: "movie", query, perPage: SEARCH_PER_PAGE }
+    : { provider: "stashdb", kind: "scene", query, perPage: SEARCH_PER_PAGE };
 }
 
 async function searchFor(
@@ -916,12 +734,9 @@ async function runGated<T>(
 
 const verdictCache = new Map<string, { verdict: Verdict; at: number }>();
 const verdictInFlight = new Map<string, Promise<MatchOutcome>>();
-const studioCache = new Map<string, { art: StudioArt | null; at: number }>();
 
 function verdictTtlMs(verdict: Verdict): number {
-  if (verdict.match !== null || verdict.studio !== null) {
-    return VERDICT_TTL_MATCH_MS;
-  }
+  if (verdict.match !== null) return VERDICT_TTL_MATCH_MS;
   if (verdict.failed.length > 0) return VERDICT_TTL_ERROR_MS;
   return VERDICT_TTL_MISS_MS;
 }
@@ -952,77 +767,11 @@ function dedupeQueries(queries: (string | undefined)[]): string[] {
   return out;
 }
 
-/** Exact folded-name studio rows only, carrying art; the studio's own wide
- * brand mark (logoUrl) is preferred over its poster. The name echoed back is
- * the catalog entity's published title, not the posted spelling: the tile
- * names the studio as the provider knows it. */
-function pickStudioArt(rows: CatalogDetail[], key: string): StudioArt | null {
-  const exact = rows.filter((r) => normalizeFacetName(r.title) === key);
-  const withLogo = exact.find((r) => r.logoUrl !== undefined);
-  if (withLogo !== undefined) {
-    return { name: withLogo.title, logoUrl: withLogo.logoUrl };
-  }
-  const withImage = exact.find((r) => r.imageUrl !== undefined);
-  if (withImage !== undefined) {
-    return { name: withImage.title, imageUrl: withImage.imageUrl };
-  }
-  return null;
-}
-
-/** Per-studio art lookup: hit 24 h, miss 6 h; a thrown search with no rows
- * is never cached, so the short verdict TTL retries it. A skipped TPDB ask
- * (deferred) is never cached as a miss either: nothing was searched. */
-async function studioArt(
-  name: string,
-  batch: MatchBatch,
-): Promise<{
-  art: StudioArt | null;
-  failed: CatalogProvider[];
-  deferred: boolean;
-}> {
-  const key = normalizeFacetName(name);
-  if (key.length < STUDIO_FOLD_MIN) {
-    return { art: null, failed: [], deferred: false };
-  }
-  const cached = studioCache.get(key);
-  const now = Date.now();
-  if (cached !== undefined) {
-    const ttl = cached.art !== null ? STUDIO_TTL_HIT_MS : STUDIO_TTL_MISS_MS;
-    if (now - cached.at < ttl) {
-      return { art: cached.art, failed: [], deferred: false };
-    }
-  }
-  const rows: CatalogDetail[] = [];
-  const threw = new Set<CatalogProvider>();
-  let deferred = false;
-  for (const ask of STUDIO_ASKS) {
-    if (!providerConfigured(ask.provider)) continue;
-    let page: CatalogSearchPage | null;
-    try {
-      page = await batchSearch(batch, ask, name);
-    } catch {
-      threw.add(ask.provider);
-      continue;
-    }
-    if (page === null) {
-      deferred = true;
-      continue;
-    }
-    rows.push(...page.items);
-  }
-  const art = pickStudioArt(rows, key);
-  if (art !== null || (threw.size === 0 && !deferred)) {
-    studioCache.set(key, { art, at: now });
-  }
-  // Art covers the failure: with art to show, no provider is named failed.
-  return { art, failed: art === null ? [...threw] : [], deferred };
-}
-
-/** One release's verdict: strict match first (searching stops the moment
- * one exists), then the likely tier for non-packs, then the studio-art
- * fallback. A thrown search marks that provider failed but never aborts
- * the release. A skipped TPDB ask (the load's TPDB lane closed) makes an
- * unfinished release come back as DEFERRED once nothing was found. */
+/** One release's verdict: the strict match, or none (searching stops the
+ * moment one exists). A thrown search marks that provider failed but never
+ * aborts the release. A skipped TPDB ask (the load's TPDB lane closed)
+ * makes an unfinished release come back as DEFERRED once nothing was
+ * found. */
 async function matchRelease(
   release: ReleaseView,
   batch: MatchBatch,
@@ -1057,36 +806,12 @@ async function matchRelease(
   }
 
   if (strict !== null) {
-    return { match: strict, likely: null, studio: null, failed: [...failed] };
-  }
-
-  const likely = parsed.pack ? null : pickLikely(parsed, found);
-  if (likely !== null) {
-    return { match: null, likely, studio: null, failed: [...failed] };
-  }
-
-  const studioFailed = new Set<CatalogProvider>();
-  for (const name of parsed.studios.slice(0, STUDIO_NAMES_MAX)) {
-    const {
-      art,
-      failed: artFailed,
-      deferred: artDeferred,
-    } = await studioArt(name, batch);
-    if (art !== null) {
-      return { match: null, likely: null, studio: art, failed: [...failed] };
-    }
-    for (const provider of artFailed) studioFailed.add(provider);
-    if (artDeferred) deferred = true;
+    return { match: strict, failed: [...failed] };
   }
   // The release never got its real answer: stay pending (DEFERRED, not
   // cached) instead of reading as a clean miss or a failed lookup.
   if (deferred) return DEFERRED;
-  return {
-    match: null,
-    likely: null,
-    studio: null,
-    failed: [...new Set([...failed, ...studioFailed])],
-  };
+  return { match: null, failed: [...failed] };
 }
 
 /** matchOne never throws: an unexpected failure is remembered as a failed
@@ -1102,8 +827,6 @@ async function matchOne(
   } catch {
     return {
       match: null,
-      likely: null,
-      studio: null,
       failed: ["tpdb", "stashdb"],
     };
   }
@@ -1174,14 +897,12 @@ async function releaseVerdicts(
 }
 
 /** Builds the release tiles for one rail load: a strict match shows its
- * poster; a likely-only match shows that candidate's poster labelled
- * "Likely match"; either disappears without a trace (no poster, no studio
- * art) when the account hides the shown detail through personal hidden
- * tags; a studio-art verdict shows the studio's own art; everything else
- * stays plain text. Tiles carry the wire ReleaseView only. `posterErrors`
- * unions the providers that failed across the settled verdicts that ended
- * without a candidate — a tile that got its poster never reads as a
- * failure, even when a provider threw before another one matched. */
+ * poster; everything else stays plain text, and a match the account hides
+ * through personal hidden tags leaves no trace. Tiles carry the wire
+ * ReleaseView only. `posterErrors` unions the providers that failed across
+ * the settled verdicts that ended without a candidate — a tile that got
+ * its poster never reads as a failure, even when a provider threw before
+ * another one matched. */
 export async function releaseTiles(
   releases: ReleaseView[],
   hiddenTags: CatalogTagSelection[],
@@ -1193,34 +914,18 @@ export async function releaseTiles(
   const { verdicts, pending } = await releaseVerdicts(releases, PORNOLAB_EAGER);
   const hidden = hiddenTitleMatcher(hiddenTags);
   const items: ReleaseTile[] = releases.map((release, index) => {
-    const verdict = verdicts[index];
-    const strict = verdict?.match ?? null;
-    const likely = verdict?.likely ?? null;
-    const shown = strict ?? likely;
-    if (shown !== null) {
-      if (hidden(shown)) return { release };
-      return strict !== null
-        ? { release, match: shown }
-        : { release, match: shown, likely: true };
-    }
-    const studio = verdict?.studio ?? null;
-    if (studio !== null) return { release, studio };
+    const match = verdicts[index]?.match ?? null;
+    if (match !== null && !hidden(match)) return { release, match };
     return { release };
   });
   const failed = new Set<CatalogProvider>();
   for (let index = 0; index < verdicts.length; index += 1) {
     const verdict = verdicts[index];
     if (verdict === undefined) continue;
-    // A verdict that found anything — strict, likely or studio art — left
-    // its tile with art, so its provider failures must not read as "some
-    // posters may be missing" for hours after the provider recovered.
-    if (
-      verdict.match !== null ||
-      verdict.likely !== null ||
-      verdict.studio !== null
-    ) {
-      continue;
-    }
+    // A verdict that found its candidate left the tile with a poster, so
+    // its provider failures must not read as "some posters may be missing"
+    // for hours after the provider recovered.
+    if (verdict.match !== null) continue;
     for (const provider of verdict.failed) failed.add(provider);
   }
   // Fixed provider order keeps the wire stable across loads.
