@@ -977,6 +977,66 @@ test("failed poster lookups name the provider on the shelf and search answers", 
   }
 });
 
+test("a provider failure under tiles that all got art names nobody", async () => {
+  resetUpstream();
+  upstream.searchRows = [row(1), row(2)];
+  rm.setCatalogSearchForTest(async (q) => {
+    if (q.provider === "tpdb") throw new Error("TPDB down");
+    if (q.provider !== "stashdb" || q.kind !== "scene")
+      return searchPage([], q);
+    const wanted = q.query ?? "";
+    if (wanted === "Busty Friend 1" || wanted === "Release 1") {
+      return searchPage(
+        [
+          detail(wanted, {
+            studio: NA,
+            reference: { provider: "stashdb", kind: "scene", id: "s1" },
+          }),
+        ],
+        q,
+      );
+    }
+    if (wanted === "Busty Friend 2" || wanted === "Release 2") {
+      return searchPage(
+        [
+          detail(`${wanted} Uncut`, {
+            studio: NA,
+            reference: { provider: "stashdb", kind: "scene", id: "s2" },
+          }),
+        ],
+        q,
+      );
+    }
+    return searchPage([], q);
+  });
+  try {
+    const got = await rm.releaseTiles([view(1, post(1)), view(2, post(2))], []);
+    assert.equal(got.pending, 0);
+    assert.deepEqual(
+      got.posterErrors,
+      [],
+      "tiles with art never name a failed provider",
+    );
+    assert.equal(got.items[0]?.match?.title, titleOf(1), "strict match stands");
+    assert.equal(got.items[1]?.likely, true, "the loose tier still shows");
+
+    const res = await discover.discoverShelf(
+      new Request("http://x/api/discover/shelf?id=pornolab"),
+      ctx(config({ whisparr: false })),
+    );
+    const parsed = JSON.parse(await res.text()) as {
+      shelf: { posterErrors?: string[] };
+    };
+    assert.equal(
+      "posterErrors" in parsed.shelf,
+      false,
+      "the shelf omits the field when every tile has art",
+    );
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
 test("absent, disabled or empty PornoLab yields no shelf; an outage names itself", async () => {
   resetUpstream();
   rm.setCatalogSearchForTest(async (q) => searchPage([], q));

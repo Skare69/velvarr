@@ -732,7 +732,11 @@ type Verdict = {
   match: CatalogDetail | null;
   likely: CatalogDetail | null;
   studio: StudioArt | null;
-  /** The providers whose search threw without a match or art to show. */
+  /** The providers whose search threw during this verdict's lookups.
+   * Only verdicts without a strict match or studio art act on it (the
+   * short retry TTL); the rail's posterErrors keeps it only for verdicts
+   * that ended without any candidate, so a tile that got its poster never
+   * names a provider as failed. */
   failed: readonly CatalogProvider[];
 };
 
@@ -1056,8 +1060,9 @@ async function releaseVerdicts(
  * art) when the account hides the shown detail through personal hidden
  * tags; a studio-art verdict shows the studio's own art; everything else
  * stays plain text. Tiles carry the wire ReleaseView only. `posterErrors`
- * unions the providers that failed across the settled tiles — the rail
- * names the failure instead of reading as complete. */
+ * unions the providers that failed across the settled verdicts that ended
+ * without a candidate — a tile that got its poster never reads as a
+ * failure, even when a provider threw before another one matched. */
 export async function releaseTiles(
   releases: ReleaseView[],
   hiddenTags: CatalogTagSelection[],
@@ -1084,8 +1089,19 @@ export async function releaseTiles(
     return { release };
   });
   const failed = new Set<CatalogProvider>();
-  for (const verdict of verdicts) {
+  for (let index = 0; index < verdicts.length; index += 1) {
+    const verdict = verdicts[index];
     if (verdict === undefined) continue;
+    // A verdict that found anything — strict, likely or studio art — left
+    // its tile with art, so its provider failures must not read as "some
+    // posters may be missing" for hours after the provider recovered.
+    if (
+      verdict.match !== null ||
+      verdict.likely !== null ||
+      verdict.studio !== null
+    ) {
+      continue;
+    }
     for (const provider of verdict.failed) failed.add(provider);
   }
   // Fixed provider order keeps the wire stable across loads.
