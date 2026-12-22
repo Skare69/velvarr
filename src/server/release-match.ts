@@ -26,6 +26,7 @@
 import {
   normalizeFacetName,
   type CatalogDetail,
+  type CatalogProvider,
   type CatalogTagSelection,
   type IntegrationConfig,
   type ReleaseTile,
@@ -731,15 +732,15 @@ type Verdict = {
   match: CatalogDetail | null;
   likely: CatalogDetail | null;
   studio: StudioArt | null;
-  /** A provider search threw at some point without a match to show. */
-  failed: boolean;
+  /** The providers whose search threw without a match or art to show. */
+  failed: readonly CatalogProvider[];
 };
 
 const EMPTY_VERDICT: Verdict = {
   match: null,
   likely: null,
   studio: null,
-  failed: false,
+  failed: [],
 };
 
 const TITLE_ASKS: SearchAsk[] = [
@@ -844,7 +845,7 @@ function verdictTtlMs(verdict: Verdict): number {
   if (verdict.match !== null || verdict.studio !== null) {
     return VERDICT_TTL_MATCH_MS;
   }
-  if (verdict.failed) return VERDICT_TTL_ERROR_MS;
+  if (verdict.failed.length > 0) return VERDICT_TTL_ERROR_MS;
   return VERDICT_TTL_MISS_MS;
 }
 
@@ -895,31 +896,32 @@ function pickStudioArt(rows: CatalogDetail[], key: string): StudioArt | null {
  * is never cached, so the short verdict TTL retries it. */
 async function studioArt(
   name: string,
-): Promise<{ art: StudioArt | null; failed: boolean }> {
+): Promise<{ art: StudioArt | null; failed: CatalogProvider[] }> {
   const key = normalizeFacetName(name);
-  if (key.length < STUDIO_FOLD_MIN) return { art: null, failed: false };
+  if (key.length < STUDIO_FOLD_MIN) return { art: null, failed: [] };
   const cached = studioCache.get(key);
   const now = Date.now();
   if (cached !== undefined) {
     const ttl = cached.art !== null ? STUDIO_TTL_HIT_MS : STUDIO_TTL_MISS_MS;
-    if (now - cached.at < ttl) return { art: cached.art, failed: false };
+    if (now - cached.at < ttl) return { art: cached.art, failed: [] };
   }
   const rows: CatalogDetail[] = [];
-  let threw = false;
+  const threw = new Set<CatalogProvider>();
   for (const ask of STUDIO_ASKS) {
     if (!providerConfigured(ask.provider)) continue;
     try {
       const page = await searchFor(ask, name);
       rows.push(...page.items);
     } catch {
-      threw = true;
+      threw.add(ask.provider);
     }
   }
   const art = pickStudioArt(rows, key);
-  if (art !== null || !threw) {
+  if (art !== null || threw.size === 0) {
     studioCache.set(key, { art, at: now });
   }
-  return { art, failed: threw && art === null };
+  // Art covers the failure: with art to show, no provider is named failed.
+  return { art, failed: art === null ? [...threw] : [] };
 }
 
 /** One release's verdict: strict match first (searching stops the moment
@@ -931,7 +933,7 @@ async function matchRelease(release: ReleaseView): Promise<Verdict> {
   if (parsed === null) return EMPTY_VERDICT;
 
   const found: CatalogDetail[] = [];
-  let failed = false;
+  const failed = new Set<CatalogProvider>();
   let strict: CatalogDetail | null = null;
 
   const queries = dedupeQueries([parsed.tail ?? parsed.title, parsed.alts[0]]);
@@ -942,7 +944,7 @@ async function matchRelease(release: ReleaseView): Promise<Verdict> {
       try {
         page = await searchFor(ask, query);
       } catch {
-        failed = true;
+        failed.add(ask.provider);
         continue;
       }
       found.push(...page.items);
@@ -952,37 +954,44 @@ async function matchRelease(release: ReleaseView): Promise<Verdict> {
   }
 
   if (strict !== null) {
-    return { match: strict, likely: null, studio: null, failed };
+    return { match: strict, likely: null, studio: null, failed: [...failed] };
   }
 
   const likely = parsed.pack ? null : pickLikely(parsed, found);
   if (likely !== null) {
-    return { match: null, likely, studio: null, failed };
+    return { match: null, likely, studio: null, failed: [...failed] };
   }
 
-  let studioFailed = false;
+  const studioFailed = new Set<CatalogProvider>();
   for (const name of parsed.studios.slice(0, STUDIO_NAMES_MAX)) {
     const { art, failed: artFailed } = await studioArt(name);
     if (art !== null) {
-      return { match: null, likely: null, studio: art, failed };
+      return { match: null, likely: null, studio: art, failed: [...failed] };
     }
-    if (artFailed) studioFailed = true;
+    for (const provider of artFailed) studioFailed.add(provider);
   }
   return {
     match: null,
     likely: null,
     studio: null,
-    failed: failed || studioFailed,
+    failed: [...new Set([...failed, ...studioFailed])],
   };
 }
 
 /** matchOne never throws: an unexpected failure is remembered as a failed
- * empty verdict (the short TTL), never surfaced to the shelf. */
+ * empty verdict (the short TTL), never surfaced to the shelf. The failing
+ * provider is unknown there, so both are named — the rail still degrades
+ * honestly instead of reading as complete. */
 async function matchOne(release: ReleaseView): Promise<Verdict> {
   try {
     return await matchRelease(release);
   } catch {
-    return { match: null, likely: null, studio: null, failed: true };
+    return {
+      match: null,
+      likely: null,
+      studio: null,
+      failed: ["tpdb", "stashdb"],
+    };
   }
 }
 
@@ -1046,11 +1055,17 @@ async function releaseVerdicts(
  * "Likely match"; either disappears without a trace (no poster, no studio
  * art) when the account hides the shown detail through personal hidden
  * tags; a studio-art verdict shows the studio's own art; everything else
- * stays plain text. Tiles carry the wire ReleaseView only. */
+ * stays plain text. Tiles carry the wire ReleaseView only. `posterErrors`
+ * unions the providers that failed across the settled tiles — the rail
+ * names the failure instead of reading as complete. */
 export async function releaseTiles(
   releases: ReleaseView[],
   hiddenTags: CatalogTagSelection[],
-): Promise<{ items: ReleaseTile[]; pending: number }> {
+): Promise<{
+  items: ReleaseTile[];
+  pending: number;
+  posterErrors: CatalogProvider[];
+}> {
   const { verdicts, pending } = await releaseVerdicts(releases, PORNOLAB_EAGER);
   const hidden = hiddenTitleMatcher(hiddenTags);
   const items: ReleaseTile[] = releases.map((release, index) => {
@@ -1068,7 +1083,16 @@ export async function releaseTiles(
     if (studio !== null) return { release, studio };
     return { release };
   });
-  return { items, pending };
+  const failed = new Set<CatalogProvider>();
+  for (const verdict of verdicts) {
+    if (verdict === undefined) continue;
+    for (const provider of verdict.failed) failed.add(provider);
+  }
+  // Fixed provider order keeps the wire stable across loads.
+  const posterErrors = (["tpdb", "stashdb"] as const).filter((provider) =>
+    failed.has(provider),
+  );
+  return { items, pending, posterErrors };
 }
 
 /** Builds the PornoLab Discover shelf from Prowlarr's newest releases:
@@ -1081,7 +1105,7 @@ export async function pornolabShelf(
 ): Promise<Shelf | null> {
   const { releases } = await latestPornolab(config);
   if (releases.length === 0) return null;
-  const { items, pending } = await releaseTiles(
+  const { items, pending, posterErrors } = await releaseTiles(
     releases.slice(0, RELEASE_CAP),
     hiddenTags,
   );
@@ -1089,6 +1113,7 @@ export async function pornolabShelf(
     ...PORNOLAB_SHELF_BASE,
     items,
     pending,
+    ...(posterErrors.length > 0 ? { posterErrors } : {}),
     // Either target enables grabs, as the releases route computes it:
     // Transmission takes every grab when it is configured, otherwise
     // Whisparr's push must be ready.

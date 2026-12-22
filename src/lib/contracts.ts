@@ -727,6 +727,10 @@ export interface Shelf {
   /** Releases shelf only: tiles whose poster lookup has not finished. The
    * rail asks again shortly while this is above zero. */
   pending?: number;
+  /** Releases shelf only: providers whose poster lookups failed for this
+   * rail's tiles (rate limit, bad key, outage). Some tiles may show no
+   * poster because of it; absent when every lookup answered. */
+  posterErrors?: CatalogProvider[];
   /** Per-source partial-failure evidence; items may coexist with it. */
   errors?: SourceError[];
   /** Pics of the next entries past `items` (≤4) for the rail's See More
@@ -757,12 +761,14 @@ export type ReleaseTile = {
 
 /** GET /api/discover/pornolab?q= : a search scoped to the PornoLab rail's
  * one indexer. Same tiles as the rail, newest first; `pending` counts tiles
- * whose poster lookup has not finished. */
+ * whose poster lookup has not finished, `posterErrors` names the providers
+ * whose lookups failed (absent when every lookup answered). */
 export type PornolabSearchResponse = {
   query: string;
   items: ReleaseTile[];
   grabEnabled: boolean;
   pending: number;
+  posterErrors?: CatalogProvider[];
 };
 
 /** GET /api/browse/tags: both providers searched at once; judged suggestions

@@ -935,6 +935,48 @@ test("hidden titles show as text tiles with no art of any kind", async () => {
   }
 });
 
+test("failed poster lookups name the provider on the shelf and search answers", async () => {
+  resetUpstream();
+  upstream.searchRows = [row(1), row(2)];
+  rm.setCatalogSearchForTest(async (q) => {
+    if (q.provider === "tpdb") throw new Error("TPDB down");
+    return searchPage([], q);
+  });
+  try {
+    const askShelf = async () => {
+      const res = await discover.discoverShelf(
+        new Request("http://x/api/discover/shelf?id=pornolab"),
+        ctx(config({ whisparr: false })),
+      );
+      const parsed = JSON.parse(await res.text()) as {
+        shelf: { posterErrors?: string[]; pending?: number };
+      };
+      return parsed.shelf;
+    };
+    const shelf = await askShelf();
+    assert.deepEqual(shelf.posterErrors, ["tpdb"], "the shelf names tpdb");
+    assert.equal(shelf.pending, 0, "both releases settled");
+
+    const searchRes = await discover.pornolabSearch(
+      new Request("http://x/api/discover/pornolab?q=Release"),
+      ctx(config({ whisparr: false })),
+    );
+    const search = JSON.parse(await searchRes.text()) as {
+      posterErrors?: string[];
+    };
+    assert.deepEqual(search.posterErrors, ["tpdb"], "the search names tpdb");
+
+    // A settled rail without a failure carries no posterErrors key at all,
+    // not an empty one.
+    rm.setCatalogSearchForTest(async (q) => searchPage([], q));
+    rm.resetMatchCache();
+    const clean = await askShelf();
+    assert.equal("posterErrors" in clean, false);
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
 test("absent, disabled or empty PornoLab yields no shelf; an outage names itself", async () => {
   resetUpstream();
   rm.setCatalogSearchForTest(async (q) => searchPage([], q));

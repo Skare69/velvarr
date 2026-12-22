@@ -43,6 +43,7 @@ import {
   MovieCard,
   OPEN_PREFERENCES,
   PerformerCard,
+  providerLabel,
   SceneCard,
   PREFERENCES_CHANGED,
   STATUS_LABELS,
@@ -859,6 +860,9 @@ function PornolabSection({
     ? result?.grabEnabled === true
     : shelf.grabEnabled === true;
   const pending = searching ? (result?.pending ?? 0) : (shelf.pending ?? 0);
+  const posterErrors = searching
+    ? (result?.posterErrors ?? [])
+    : (shelf.posterErrors ?? []);
   const railLabel = `${shelf.title} rail`;
   const hasRail = items.length > 0;
   const rail = useRailNav(railLabel, hasRail);
@@ -874,9 +878,19 @@ function PornolabSection({
   const reload = searching ? search.reload : onRetry;
   const tries = useRef(0);
   const ownReload = useRef(false);
+  // Settled reloads of the current answer. The pending note needs this
+  // count in state: `busy` covers only the shelf fetch, so a render-time
+  // read of `tries` would say "unfinished" while the last reload is still
+  // in flight.
+  const [reloadsUsed, setReloadsUsed] = useState(0);
   useEffect(() => {
-    if (ownReload.current) ownReload.current = false;
-    else tries.current = 0;
+    if (ownReload.current) {
+      ownReload.current = false;
+      setReloadsUsed((n) => n + 1);
+    } else {
+      tries.current = 0;
+      setReloadsUsed(0);
+    }
   }, [answer]);
   useEffect(() => {
     if (busy || pending <= 0 || tries.current >= 3 || answer === null) return;
@@ -985,6 +999,19 @@ function PornolabSection({
           </form>
         }
       />
+      {posterErrors.length > 0 && (
+        <p className="discovery-release-note" role="status">
+          {posterErrors.map(providerLabel).join(" and ")} lookups failed — some
+          posters may be missing
+        </p>
+      )}
+      {pending > 0 && (
+        <p className="discovery-release-note" role="status">
+          {reloadsUsed >= 3
+            ? `Poster lookup unfinished for ${pending} releases`
+            : `Matching posters for ${pending} releases…`}
+        </p>
+      )}
       {tooShort && (
         <p className="discovery-release-note" role="note">
           Type at least {RELEASE_QUERY_MIN} characters to search.
