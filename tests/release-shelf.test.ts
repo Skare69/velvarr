@@ -1095,6 +1095,58 @@ test("the rail search: no results and a missing indexer answer empty, not an err
   }
 });
 
+test("the rail and its scoped search keep the newest 50 rows when seeders and dates disagree", async () => {
+  resetUpstream();
+  // 60 rows: dates rise with n while seeders fall, so the newest row holds
+  // the fewest seeders. A seeders-first sort before the 50-row cap would
+  // drop the newest ten rows and lead the rail with the oldest row.
+  upstream.searchRows = Array.from({ length: 60 }, (_, i) =>
+    row(i + 1, { seeders: 60 - i }),
+  );
+  rm.setCatalogSearchForTest(async (q) => searchPage([], q));
+  try {
+    const shelfRes = await discover.discoverShelf(
+      new Request("http://x/api/discover/shelf?id=pornolab"),
+      ctx(config({ whisparr: false })),
+    );
+    const { shelf } = JSON.parse(await shelfRes.text()) as {
+      shelf: { items: ReleaseTile[] };
+    };
+    assert.equal(shelf.items.length, 50, "the cap still bounds the rail");
+    assert.equal(
+      shelf.items[0]!.release.seeders,
+      1,
+      "the newest row leads the rail though it holds the fewest seeders",
+    );
+    assert.deepEqual(
+      shelf.items.map((t) => t.release.seeders),
+      Array.from({ length: 50 }, (_, i) => i + 1),
+      "newest first; only the ten oldest rows fell to the cap",
+    );
+
+    const searchRes = await discover.pornolabSearch(
+      new Request("http://x/api/discover/pornolab?q=Release"),
+      ctx(config({ whisparr: false })),
+    );
+    const body = JSON.parse(await searchRes.text()) as {
+      items: ReleaseTile[];
+    };
+    assert.equal(body.items.length, 50, "the cap still bounds the search");
+    assert.equal(
+      body.items[0]!.release.seeders,
+      1,
+      "the scoped search leads with the newest row too",
+    );
+    assert.deepEqual(
+      body.items.map((t) => t.release.seeders),
+      Array.from({ length: 50 }, (_, i) => i + 1),
+      "newest first, not the best-seeded 50 re-sorted",
+    );
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
 // --- property tier: the rail search's indexer pick ---------------------------
 
 test("property: the PornoLab matcher picks only an enabled /pornolab/i name", () => {

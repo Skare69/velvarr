@@ -373,7 +373,11 @@ export function setSearchTimeoutForTest(ms: number | undefined): void {
   searchTimeoutMs = ms;
 }
 
-/** One search against every configured indexer: normalized, deduped, ranked.
+/** One search against every configured indexer: normalized, deduped, ranked
+ * by `ranker`, then cut to the cap — the ranker decides which rows survive,
+ * not just their order. The default ranks by seeders (the shared search's
+ * best-first); the PornoLab callers pass byNewest so the cap keeps the 50
+ * newest rows, not the 50 best-seeded ones.
  * ponytail: the cap is enforced after dedupe, not as the request limit —
  * Prowlarr builds exist that ignore the limit parameter. `only` pins the
  * search to one indexer id (the PornoLab rail's scoped query). */
@@ -381,6 +385,7 @@ async function searchIndexers(
   config: IntegrationConfig,
   query: string,
   only?: { indexerId: number },
+  ranker: (a: ProwlarrRelease, b: ProwlarrRelease) => number = compareReleases,
 ): Promise<{ releases: ProwlarrRelease[]; truncated: boolean }> {
   const prowlarr = requireProwlarr(config);
   const path =
@@ -401,7 +406,7 @@ async function searchIndexers(
   const normalized = dto
     .map((row) => normalizeRelease(row, prowlarr.apiKey))
     .filter((release): release is ProwlarrRelease => release !== null);
-  const ranked = dedupeReleases(normalized).sort(compareReleases);
+  const ranked = dedupeReleases(normalized).sort(ranker);
   const truncated = ranked.length > RELEASE_CAP;
   const releases = ranked.slice(0, RELEASE_CAP);
   // Cache only what was returned: a release the browser never saw has no key
@@ -504,7 +509,10 @@ async function loadPornolabList(
     // user-typed searches, and the rail wants the newest releases. One empty
     // scoped query is enough — Prowlarr ignores its own paging parameter, so
     // the ranked cap of 50 bounds the answer, not the limit in the URL.
-    const answer = await searchIndexers(config, "", { indexerId });
+    // byNewest ranks before the cap: old PornoLab posts often hold the most
+    // seeders, and a seeders-first sort would make the "newest" rail show
+    // the 50 best-seeded releases instead.
+    const answer = await searchIndexers(config, "", { indexerId }, byNewest);
     remember(answer.releases);
     pornolabListCache.set(cacheKey, {
       ...answer,
@@ -565,8 +573,15 @@ export async function searchPornolab(
   const prowlarr = requireProwlarr(config);
   const indexerId = await pornolabIndexerId(prowlarr);
   if (indexerId === null) return { releases: [] };
-  const { releases } = await searchIndexers(config, query, { indexerId });
-  return { releases: releases.slice().sort(byNewest).map(releaseView) };
+  const { releases } = await searchIndexers(
+    config,
+    query,
+    { indexerId },
+    byNewest,
+  );
+  // searchIndexers already ranked byNewest before the cap: the answer is the
+  // 50 newest rows, newest first, with no re-sort.
+  return { releases: releases.map(releaseView) };
 }
 
 // --- key resolution ---
