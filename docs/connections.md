@@ -94,16 +94,19 @@ link to Whisparr and never passes it to a browser.
 
 Velvarr sends releases to Whisparr only while Whisparr is configured and
 delivery (**Send approved requests to Whisparr**) is on, and no Transmission
-connection takes the release first. See [Transmission](#transmission).
+connection takes the release first. A usenet release always goes to
+Whisparr; Transmission cannot download one. See
+[Transmission](#transmission).
 
 **Remove connection** asks for confirmation before removing the saved Prowlarr
 URL and credential. Release requests already made stay.
 
 ## Transmission
 
-Transmission is optional. With it, Velvarr grabs approved releases straight
-into its download directory instead of sending them to Whisparr. Point the
-download directory at a folder Jellyfin watches, so the downloaded files
+Transmission is optional. With it, Velvarr grabs approved torrent releases
+straight into its download directory instead of sending them to Whisparr. A
+usenet release still goes to Whisparr, because Transmission cannot download
+one. Point the download directory at a folder Jellyfin watches, so the downloaded files
 become watchable without a Whisparr import. Without Transmission, releases
 still go to Whisparr as before.
 

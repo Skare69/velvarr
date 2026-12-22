@@ -1,7 +1,8 @@
 // Release requests turn one opaque indexer release into a single send under
-// the same approval rules as catalog titles: to Transmission when it is
-// configured, otherwise to Whisparr. The intent row is stored before any
-// network call; the approved → grabbing claim is one atomic UPDATE that also
+// the same approval rules as catalog titles: to Transmission for a torrent
+// release when it is configured, otherwise to Whisparr. The intent row is
+// stored before any network call; the approved → grabbing claim is one
+// atomic UPDATE that also
 // names the target, so exactly one send runs per release however many
 // approvers race; an unknown outcome holds the release until Check status
 // settles it against the claimed target's answer. The table stands alone:
@@ -166,8 +167,8 @@ export async function submitReleaseRequest(
       "That release is no longer available. Search again.",
     );
   }
-  // Either target enables delivery: Transmission takes every grab when it
-  // is configured, otherwise Whisparr's push must be ready.
+  // Either target enables delivery; the grab itself routes by release
+  // protocol: Transmission takes torrent releases, Whisparr takes the rest.
   if (!(transmissionConfigured(config) || releasePushReady(config))) {
     throw new AppError(
       409,
@@ -255,8 +256,8 @@ export async function decideReleaseRequest(
   id: string,
   decision: "approved" | "declined",
 ): Promise<ReleaseRequestView> {
-  // Either target enables delivery: Transmission takes every grab when it
-  // is configured, otherwise Whisparr's push must be ready.
+  // Either target enables delivery; the grab itself routes by release
+  // protocol: Transmission takes torrent releases, Whisparr takes the rest.
   if (
     decision === "approved" &&
     !(transmissionConfigured(config) || releasePushReady(config))
@@ -352,9 +353,11 @@ const CLAIM_LOST_DETAIL =
   "Another request already sent this release, or its outcome is still being settled.";
 
 /** Send one approved release to the target the claim named: Transmission
- *  when it was configured at claim time, otherwise Whisparr. The claim
- *  hands the send to exactly one caller; every failure after it is either a
- *  proven non-send (failed) or a held outcome (unknown). */
+ *  for a torrent release, otherwise Whisparr. A usenet release claimed for
+ *  Transmission re-points to Whisparr when its push is ready, or fails with
+ *  a named reason. The claim hands the send to exactly one caller; every
+ *  failure after it is either a proven non-send (failed) or a held outcome
+ *  (unknown). */
 async function grab(config: IntegrationConfig, id: string): Promise<void> {
   const now = Date.now();
   try {
@@ -363,8 +366,8 @@ async function grab(config: IntegrationConfig, id: string): Promise<void> {
         "UPDATE release_requests SET status = 'grabbing', target = ?, attempt_at = ?, updated_at = ? WHERE id = ? AND status = 'approved'",
       )
       .run(
-        // Evaluated once, at claim time: whichever target is configured
-        // here owns this send and its outcome.
+        // Claimed from config alone: the release's protocol is known only
+        // after it resolves, and a usenet release re-points below.
         transmissionConfigured(config) ? "transmission" : "whisparr",
         now,
         now,
@@ -400,7 +403,26 @@ async function grab(config: IntegrationConfig, id: string): Promise<void> {
     );
     return;
   }
-  if (row.target === "transmission") {
+  // The claim names the target from config alone, before the release is
+  // resolved. A usenet release carries no torrent file or magnet, so only
+  // Whisparr can take it: re-point, or fail with the named reason. The
+  // claimer owns the row exclusively, so this re-point races with nobody.
+  let target = row.target;
+  if (target === "transmission" && release.protocol !== "torrent") {
+    if (!releasePushReady(config)) {
+      finish(id, "failed", "Transmission cannot download usenet releases.");
+      return;
+    }
+    target = "whisparr";
+    // Recorded before the push: a held outcome must settle against the
+    // target that actually took the send.
+    database()
+      .prepare(
+        "UPDATE release_requests SET target = 'whisparr', updated_at = ? WHERE id = ? AND status = 'grabbing'",
+      )
+      .run(Date.now(), id);
+  }
+  if (target === "transmission") {
     try {
       await grabViaTransmission(config, id, release);
     } catch (e) {

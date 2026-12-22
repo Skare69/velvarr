@@ -2307,6 +2307,60 @@ test("grabEnabled follows the targets: Transmission alone is enough, neither is 
   assert.equal(off.body.grabEnabled, false);
 });
 
+// --- lifecycle: the grab target follows the release protocol (VELV-442) ---
+
+test("a usenet release goes to Whisparr even when Transmission is configured", async () => {
+  storage.saveConfig(cfgWithTransmission());
+  // The download link serves NZB bytes, exactly the shape a real usenet
+  // result hands out; a torrent client cannot read them.
+  torrentFiles.set(
+    "us-tx-1",
+    Buffer.from('<?xml version="1.0"?><nzb><file>&</file></nzb>', "utf8"),
+  );
+  const { key } = await searchOne({
+    guid: "us-tx-1",
+    title: "Usenet One",
+    protocol: "usenet",
+  });
+  const { request } = await fileRelease(key);
+  const view = await decide(MOD_ID, request.id, "approved");
+  // Whisparr takes the send; Transmission never sees this release.
+  assert.equal(view.status, "grabbed");
+  assert.equal(view.detail, "Sent to Whisparr.");
+  assert.equal(view.target, "whisparr");
+  assert.equal(pushes.length, 1);
+  assert.deepEqual(upstream.transmission.calls, []);
+  const stored = storage
+    .database()
+    .prepare("SELECT target, info_hash FROM release_requests WHERE id = ?")
+    .get(request.id) as { target: string | null; info_hash: string | null };
+  // The re-point is recorded, so a held outcome later settles against
+  // Whisparr's history, not Transmission's torrent list.
+  assert.equal(stored.target, "whisparr");
+  assert.equal(stored.info_hash, null);
+});
+
+test("Transmission alone cannot take a usenet release: the row fails with a named reason", async () => {
+  const transmissionOnly = cfgWithTransmission();
+  delete transmissionOnly.whisparr;
+  storage.saveConfig(transmissionOnly);
+  torrentFiles.set("us-tx-2", Buffer.from("<nzb></nzb>", "utf8"));
+  const { key } = await searchOne({
+    guid: "us-tx-2",
+    title: "Usenet Two",
+    protocol: "usenet",
+  });
+  const { request } = await fileRelease(key);
+  const view = await decide(MOD_ID, request.id, "approved");
+  assert.equal(view.status, "failed");
+  assert.equal(view.detail, "Transmission cannot download usenet releases.");
+  // Nothing was sent anywhere: the claim names Transmission and no push
+  // or RPC ever ran.
+  assert.equal(view.target, "transmission");
+  assert.equal(pushes.length, 0);
+  assert.deepEqual(upstream.transmission.calls, []);
+});
+
 test("no surface of the transmission flow carries a secret or the key-carrying URL", async () => {
   storage.saveConfig(cfgWithTransmission());
   // The search surface.
