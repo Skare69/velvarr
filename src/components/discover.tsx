@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -842,9 +843,18 @@ function PornolabSection({
     setQ("");
   };
 
-  const items = (
-    searching ? (result?.items ?? []) : (shelf.items ?? [])
-  ).filter((it): it is ReleaseTile => "release" in it);
+  // The rail's grab hook reads /api/releases/requests with this array as
+  // its fetch key (one read per item set; each read probes Transmission),
+  // so the memo holds one array identity across the scroll and typing
+  // re-renders this section serves. A new shelf or search answer is a new
+  // identity and still re-reads server truth.
+  const items = useMemo(
+    () =>
+      (searching ? (result?.items ?? []) : (shelf.items ?? [])).filter(
+        (it): it is ReleaseTile => "release" in it,
+      ),
+    [searching, result, shelf.items],
+  );
   const grabEnabled = searching
     ? result?.grabEnabled === true
     : shelf.grabEnabled === true;
@@ -916,9 +926,11 @@ function PornolabSection({
   } else {
     // Defensive: a releases shelf without items has no layout of its own
     // (the server answers null for empty), so keep the tiles container.
+    // `items` is the memo's stable empty array here — a literal would give
+    // the grab hook a new fetch key on every re-render.
     body = (
       <div ref={rail.ref} className="discovery-rail" aria-label={railLabel}>
-        <ReleaseTiles items={[]} grabEnabled={grabEnabled} onOpen={onOpen} />
+        <ReleaseTiles items={items} grabEnabled={grabEnabled} onOpen={onOpen} />
       </div>
     );
   }
