@@ -540,6 +540,13 @@ function ReleaseTileCard({
     request !== null &&
     (RELEASE_ACTIVE_STATUSES as readonly string[]).includes(request.status);
 
+  // The badge speaks the target's wording, like the status line below: a
+  // Transmission grab says "Sent to Transmission", not the Whisparr text.
+  const badge =
+    request !== null
+      ? releaseStatusLabel(request.status, request.target)
+      : null;
+
   const meta = [
     formatSize(release.size),
     release.seeders !== null
@@ -572,12 +579,9 @@ function ReleaseTileCard({
         <span className="discovery-release-meta">{meta}</span>
       </div>
       <div className="discovery-release-actions">
-        {request !== null && (
-          <span
-            className="state-badge"
-            data-state={RELEASE_STATUS_BADGE[request.status].state}
-          >
-            {RELEASE_STATUS_BADGE[request.status].label}
+        {badge !== null && (
+          <span className="state-badge" data-state={badge.state}>
+            {badge.label}
           </span>
         )}
         {request !== null && request.status === "unknown" && (
