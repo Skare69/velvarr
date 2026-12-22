@@ -100,12 +100,12 @@ export function transmissionFieldErrors(
   return errors;
 }
 
-/** Send only the meaningful fields; omission keeps the stored value. The url
- * and download directory ride only when changed, the username only when it
- * differs from the stored one, the password only when typed — a blank
- * password never crosses the wire (the server keeps the stored one for the
- * same origin and username). Removal is the confirmed blank-URL action, never
- * this builder. */
+/** Send the fields the server requires; omission keeps the stored value. The
+ * url and download directory always ride — the server refuses a patch or a
+ * draft without them — while the username rides only when it differs from the
+ * stored one and the password only when typed; a blank password never crosses
+ * the wire (the server keeps the stored one for the same origin and username).
+ * Removal is the confirmed blank-URL action, never this builder. */
 export function transmissionPatch(
   draft: TransmissionDraft,
   info?: TransmissionSettingsInfo | null,
@@ -119,11 +119,9 @@ export function transmissionPatch(
   const password = draft.password.trim();
   const downloadDir = draft.downloadDir.trim();
   return {
-    ...(url !== saved.url ? { transmissionUrl: url } : {}),
+    transmissionUrl: url,
+    transmissionDownloadDir: downloadDir,
     ...(username !== saved.username ? { transmissionUsername: username } : {}),
     ...(password ? { transmissionPassword: password } : {}),
-    ...(downloadDir !== saved.downloadDir
-      ? { transmissionDownloadDir: downloadDir }
-      : {}),
   };
 }

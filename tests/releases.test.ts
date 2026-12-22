@@ -19,6 +19,11 @@ import type {
   ReleaseRequestView,
   ReleaseSearchResponse,
 } from "../src/lib/releases.ts";
+import {
+  transmissionDraft,
+  transmissionPatch,
+  type TransmissionSettingsInfo,
+} from "../src/lib/transmission-settings.ts";
 import type { Fixture, FixtureHandler } from "./fixture.ts";
 import { rmTempDir, testTempDir } from "./setup.ts";
 
@@ -441,6 +446,9 @@ function baseConfig(): IntegrationConfig {
 }
 
 const TRANSMISSION_PASSWORD = "t".repeat(16);
+/** A second password for a password-only edit: distinct from the stored
+ * one, so the stored password provably got replaced. */
+const TRANSMISSION_PASSWORD_NEW = "u".repeat(16);
 
 /** The fixture's Transmission connection on the same loopback origin. */
 function cfgWithTransmission(

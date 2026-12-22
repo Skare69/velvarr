@@ -158,18 +158,19 @@ export function TransmissionSettings({
       const url = draft.url.trim();
       const username = draft.username.trim();
       const downloadDir = draft.downloadDir.trim();
-      // Only meaningful fields ride: omissions let the server reuse the
-      // stored username and, on the same origin, the stored password.
+      // The url and download directory always ride: the server requires both
+      // for a draft with a URL. The omitted username lets the server reuse
+      // the stored one and, on the same origin, the stored password.
       const result = await runProbe(() =>
         api<TransmissionCheck>("/api/admin/transmission/test", {
           method: "POST",
           body: JSON.stringify({
-            ...(url ? { url } : {}),
+            url,
+            downloadDir,
             ...(username !== saved.username ? { username } : {}),
             ...(draft.password.trim()
               ? { password: draft.password.trim() }
               : {}),
-            ...(downloadDir !== saved.downloadDir ? { downloadDir } : {}),
           }),
         }),
       );
