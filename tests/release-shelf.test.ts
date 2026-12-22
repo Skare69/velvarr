@@ -1061,6 +1061,47 @@ test("the rail search is scoped to the PornoLab indexer on the wire", async () =
   }
 });
 
+test("the rail search repeats one query once inside the TTL", async () => {
+  resetUpstream();
+  upstream.searchRows = [row(1), row(2)];
+  rm.setCatalogSearchForTest(async (q) => searchPage([], q));
+  try {
+    const ask = () =>
+      discover
+        .pornolabSearch(
+          new Request("http://x/api/discover/pornolab?q=Release"),
+          ctx(),
+        )
+        .then((res) => res.json() as Promise<{ items: ReleaseTile[] }>);
+    // Two concurrent first asks share the in-flight load: one search.
+    const [first] = await Promise.all([ask(), ask()]);
+    assert.equal(
+      upstream.searchUrls.length,
+      1,
+      "concurrent same-query asks share one load",
+    );
+    assert.equal(first.items.length, 2);
+    // A settled repeat answers from the cache: still one search, same tiles.
+    const again = await ask();
+    assert.equal(upstream.searchUrls.length, 1);
+    assert.deepEqual(
+      again.items,
+      first.items,
+      "the cached answer is the same tiles",
+    );
+    // A different query is its own upstream question again.
+    upstream.searchUrls = [];
+    const res = await discover.pornolabSearch(
+      new Request("http://x/api/discover/pornolab?q=Naughty%20America"),
+      ctx(),
+    );
+    await res.text();
+    assert.equal(upstream.searchUrls.length, 1, "a new query searches again");
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
 test("the rail search: no results and a missing indexer answer empty, not an error", async () => {
   resetUpstream();
   rm.setCatalogSearchForTest(async (q) => searchPage([], q));

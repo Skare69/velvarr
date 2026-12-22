@@ -300,13 +300,15 @@ export function cachedRelease(key: string): ProwlarrRelease | null {
   return entry.release;
 }
 
-/** Tests only: forget every cached release and the PornoLab rail's list
- * cache, in-flight loads included. */
+/** Tests only: forget every cached release and the PornoLab rail's list and
+ * search caches, in-flight loads included. */
 export function resetReleaseCache(): void {
   releaseCache.clear();
   pornolabListCache.clear();
   pornolabListInFlight.clear();
   pornolabIndexerCache.clear();
+  pornolabSearchCache.clear();
+  pornolabSearchInFlight.clear();
 }
 
 // --- configuration gate ---
@@ -559,11 +561,66 @@ export async function latestPornolab(
   };
 }
 
+// The scoped search's cache, keyed by
+// `${prowlarr.url}#${indexerId}#${query}` with a short TTL: the rail's
+// reload loop re-calls the route for fresh poster verdicts while some are
+// pending (up to 3 reloads in ~18 s), and every one of those reloads must
+// not repeat the tracker search — PornoLab counts them against the user's
+// account. Concurrent identical queries share one in-flight load, and a
+// failure is not cached — the next call retries.
+const PORNOLAB_SEARCH_TTL_MS = 60 * 1000;
+const PORNOLAB_SEARCH_CACHE_MAX = 32;
+
+const pornolabSearchCache = new Map<
+  string,
+  { releases: ProwlarrRelease[]; expiresAt: number }
+>();
+const pornolabSearchInFlight = new Map<string, Promise<ProwlarrRelease[]>>();
+
+/** One upstream load of the scoped search: registered in the in-flight map
+ * before its first await, so concurrent callers await a single search, then
+ * cached for the TTL with a recency cap like remember()'s. */
+async function loadPornolabSearch(
+  config: IntegrationConfig,
+  cacheKey: string,
+  indexerId: number,
+  query: string,
+): Promise<ProwlarrRelease[]> {
+  const load = (async () => {
+    // The ranker sorts byNewest inside searchIndexers, before the cap: the
+    // cached answer is the 50 newest rows, newest first, with no re-sort.
+    const { releases } = await searchIndexers(
+      config,
+      query,
+      { indexerId },
+      byNewest,
+    );
+    pornolabSearchCache.set(cacheKey, {
+      releases,
+      expiresAt: Date.now() + PORNOLAB_SEARCH_TTL_MS,
+    });
+    while (pornolabSearchCache.size > PORNOLAB_SEARCH_CACHE_MAX) {
+      const oldest = pornolabSearchCache.keys().next();
+      if (oldest.done) break;
+      pornolabSearchCache.delete(oldest.value);
+    }
+    return releases;
+  })();
+  pornolabSearchInFlight.set(cacheKey, load);
+  try {
+    return await load;
+  } finally {
+    pornolabSearchInFlight.delete(cacheKey);
+  }
+}
+
 /** A search restricted to the one enabled indexer whose name matches
  * /pornolab/i, newest first like the rail: an empty answer when no such
- * indexer is enabled, like latestPornolab. No list cache — each search is
- * its own upstream question; remember() inside searchIndexers already keeps
- * the full records behind the wire keys for grabs. The shared search's cap
+ * indexer is enabled, like latestPornolab. Cached per query for a short TTL
+ * (see the cache above): the rail's reload loop re-asks the same query for
+ * poster verdicts, and only the first ask may reach the tracker. Cache hits
+ * still feed the cached releases through remember(), so grab resolution
+ * keeps the full records behind the wire keys. The shared search's cap
  * applies (50 newest rows). ponytail: a truncation note needs a wire field
  * and a UI line; add them if searches feel short. */
 export async function searchPornolab(
@@ -573,14 +630,18 @@ export async function searchPornolab(
   const prowlarr = requireProwlarr(config);
   const indexerId = await pornolabIndexerId(prowlarr);
   if (indexerId === null) return { releases: [] };
-  const { releases } = await searchIndexers(
-    config,
-    query,
-    { indexerId },
-    byNewest,
-  );
-  // searchIndexers already ranked byNewest before the cap: the answer is the
-  // 50 newest rows, newest first, with no re-sort.
+  const cacheKey = `${prowlarr.url}#${indexerId}#${query}`;
+  const cached = pornolabSearchCache.get(cacheKey);
+  if (cached !== undefined && cached.expiresAt > Date.now()) {
+    remember(cached.releases);
+    return { releases: cached.releases.map(releaseView) };
+  }
+  pornolabSearchCache.delete(cacheKey);
+  const shared = pornolabSearchInFlight.get(cacheKey);
+  const releases =
+    shared !== undefined
+      ? await shared
+      : await loadPornolabSearch(config, cacheKey, indexerId, query);
   return { releases: releases.map(releaseView) };
 }
 
