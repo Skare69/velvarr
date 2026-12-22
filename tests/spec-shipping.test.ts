@@ -28,9 +28,7 @@ test("every spec file under docs/specs is tracked by git", () => {
   const onDisk = readdirSync(specsDir)
     .filter((name) => name.endsWith(".md"))
     .sort();
-  const untracked = onDisk.filter(
-    (name) => !tracked.has(`docs/specs/${name}`),
-  );
+  const untracked = onDisk.filter((name) => !tracked.has(`docs/specs/${name}`));
   assert.deepEqual(
     untracked,
     [],
