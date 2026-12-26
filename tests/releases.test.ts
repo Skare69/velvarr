@@ -44,6 +44,12 @@ const WH_KEY = "w".repeat(32);
 // proves it never reaches a browser, an error message, or a push reply.
 const PW_KEY = "p".repeat(32);
 
+/** Every byte of s as a %XX escape — no raw key substring survives. */
+const pct = (s: string): string =>
+  [...s]
+    .map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`)
+    .join("");
+
 const OWNER_ID = "c1".repeat(16);
 const MOD_ID = "7e".repeat(16);
 const REQ1_ID = "d0".repeat(16);
@@ -851,12 +857,19 @@ test("a search row that echoes the Prowlarr key serves it nowhere", async () => 
       guid: "echo-key",
       title: `Echo release x?apikey=${PW_KEY}`,
       indexer: PW_KEY,
-      infoUrl: `${origin}/info/echo?%61pikey%3D${PW_KEY}`,
+      infoUrl: `${origin}/info/echo?%61pikey%3D${pct(PW_KEY)}`,
+    }),
+    row({
+      guid: "echo-key-walk",
+      title: "Echo release walk",
+      // One non-UTF-8 escape must not stop the key scan: the link hides
+      // the key behind "%61pikey%3D" after a "%FF".
+      infoUrl: `${origin}/info/echo?x=%FF&%61pikey%3D${pct(PW_KEY)}`,
     }),
   ];
   const { status, body, text } = await searchViaRoute("Echo release");
   assert.equal(status, 200);
-  assert.equal(body.releases.length, 1);
+  assert.equal(body.releases.length, 2);
   const served = body.releases[0]!;
   assert.equal(served.title, `Echo release x?apikey=${REDACTED}`);
   assert.equal(served.indexer, REDACTED);
@@ -865,6 +878,11 @@ test("a search row that echoes the Prowlarr key serves it nowhere", async () => 
   // "p".repeat(32) percent-encodes to itself, so one scan covers both
   // spellings.
   assert.ok(!text.includes(PW_KEY), "wire carries the Prowlarr key");
+  assert.equal(
+    body.releases[1]!.infoUrl,
+    null,
+    "a malformed-escape key link is refused",
+  );
   const filed = await fileRelease(served.key);
   assert.equal(filed.request.title, `Echo release x?apikey=${REDACTED}`);
   assert.equal(filed.request.indexer, REDACTED);

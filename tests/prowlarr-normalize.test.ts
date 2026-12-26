@@ -18,6 +18,14 @@ import { REDACTED, redactSecret } from "../src/lib/redact.ts";
 
 const API_KEY = "prowlarr-key-0123456789abcdef0123456789abcdef";
 
+/** The key with every byte percent-encoded: no raw substring survives.
+ * encodeURIComponent cannot build this shape — it leaves letters, digits
+ * and hyphens alone, and the key is only those. */
+const pct = (s: string): string =>
+  [...s]
+    .map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`)
+    .join("");
+
 const RELEASE_VIEW_KEYS = [
   "key",
   "title",
@@ -31,18 +39,17 @@ const RELEASE_VIEW_KEYS = [
 
 // Values a hostile row may carry in any field: benign junk, and strings
 // that carry the API key or an apikey query in every shape an echoing
-// indexer puts on the wire — raw, on a plain link, percent-encoded, and
-// doubly encoded.
+// indexer puts on the wire — raw, on a plain link, percent-encoded, doubly
+// encoded, and hidden behind a malformed escape.
 const LEAKY = [
   API_KEY,
   `https://prowlarr.example.test/api/v1/search?apikey=${API_KEY}`,
   `https://prowlarr.example.test/download/${API_KEY}`,
   `http://prowlarr.example.test/t?x=1&apikey=${API_KEY}`,
-  `https://prowlarr.example.test/t?apikey%3D${encodeURIComponent(API_KEY)}`,
-  `https://prowlarr.example.test/t?%61pikey%3D${encodeURIComponent(API_KEY)}`,
-  `https://prowlarr.example.test/t?%2561pikey%3D${encodeURIComponent(
-    encodeURIComponent(API_KEY),
-  )}`,
+  `https://prowlarr.example.test/t?apikey%3D${pct(API_KEY)}`,
+  `https://prowlarr.example.test/t?%61pikey%3D${pct(API_KEY)}`,
+  `https://prowlarr.example.test/t?%2561pikey%3D${pct(pct(API_KEY))}`,
+  `https://prowlarr.example.test/t?x=%FF&%61pikey%3D${pct(API_KEY)}`,
   `magnet:?xt=urn:btih:${"a1".repeat(20)}&dn=${API_KEY}`,
   "apikey=",
   "not-a-url",
@@ -77,19 +84,35 @@ const keyCarrying = fc
 // title and indexer accept benign and key-carrying strings alike.
 const passthrough = fc.oneof(benign, keyCarrying);
 
-/** Every percent-decoding layer of a string: the string itself, then each
- * decode until one decodes to itself or a malformed escape stops the walk. */
+/** Lenient percent-decode for the oracle's walk: runs of %XX escapes decode
+ * on their own (invalid UTF-8 byte-by-byte), so one malformed escape cannot
+ * stop the walk and hide a deeper layer. */
+function decodeLenient(text: string): string {
+  let out = "";
+  let copied = 0;
+  for (const m of text.matchAll(/(?:%[0-9a-f]{2})+/gi)) {
+    const start = m.index!;
+    const run = m[0];
+    out += text.slice(copied, start);
+    try {
+      out += decodeURIComponent(run);
+    } catch {
+      for (let i = 0; i < run.length; i += 3) {
+        out += String.fromCharCode(parseInt(run.slice(i + 1, i + 3), 16));
+      }
+    }
+    copied = start + run.length;
+  }
+  return out + text.slice(copied);
+}
+
+/** Every percent-decoding layer of a string, walked leniently: the string
+ * itself, then each decode until one decodes to itself. */
 function decodedForms(text: string): string[] {
   const forms = [text];
   for (;;) {
-    const last = forms.at(-1)!;
-    let next: string;
-    try {
-      next = decodeURIComponent(last);
-    } catch {
-      return forms;
-    }
-    if (next === last) return forms;
+    const next = decodeLenient(forms.at(-1)!);
+    if (next === forms.at(-1)) return forms;
     forms.push(next);
   }
 }
@@ -178,7 +201,7 @@ test("normalizeRelease scrubs the key from title, indexer and a percent-encoded 
   // echoes the stored key in its display fields — raw in title and indexer,
   // percent-encoded ("%61pikey%3D…") in the info link — must reach neither
   // the cache nor the wire in any encoding of the key.
-  const encodedKey = encodeURIComponent(API_KEY);
+  const encodedKey = pct(API_KEY);
   const release = normalizeRelease(
     {
       guid: "guid-scrub-regression",
@@ -224,6 +247,55 @@ test("normalizeRelease scrubs the key from title, indexer and a percent-encoded 
       );
     }
   }
+});
+
+test("a malformed escape cannot stop the infoUrl key walk", () => {
+  // Send-back regression on VELV-406: decodeURIComponent throws on one
+  // malformed or non-UTF-8 escape, and a layer walk that stops there lets
+  // "x=%FF&%61pikey%3D<encoded key>" through — its deeper layer decodes to
+  // apikey=<key>. The scan must decode leniently and refuse the link; the
+  // same junk without key material must still serve verbatim.
+  const encodedKey = pct(API_KEY);
+  const hostile = [
+    `https://h.example.test/t?x=%FF&%61pikey%3D${encodedKey}`,
+    `https://h.example.test/t?%zz&%61pikey%3D${encodedKey}`,
+    `https://h.example.test/t?x=%FF&%2561pikey%253D${pct(encodedKey)}`,
+  ];
+  for (const infoUrl of hostile) {
+    const release = normalizeRelease(
+      {
+        guid: "guid-walk-regression",
+        title: "Walk regression",
+        indexerId: 7,
+        protocol: "torrent",
+        downloadUrl: "https://h.example.test/dl/1",
+        infoUrl,
+      },
+      API_KEY,
+    );
+    assert.ok(release, "the row itself still normalizes");
+    assert.equal(
+      release!.infoUrl,
+      null,
+      `the key behind a malformed escape must not cross: ${infoUrl}`,
+    );
+  }
+  const benign = normalizeRelease(
+    {
+      guid: "guid-walk-benign",
+      title: "Walk benign",
+      indexerId: 7,
+      protocol: "torrent",
+      downloadUrl: "https://h.example.test/dl/2",
+      infoUrl: "https://h.example.test/t?x=%FF&y=%zz&z=100%25",
+    },
+    API_KEY,
+  );
+  assert.equal(
+    benign?.infoUrl,
+    "https://h.example.test/t?x=%FF&y=%zz&z=100%25",
+    "the guard scans for the key; it does not refuse every odd link",
+  );
 });
 
 test("property: a release with only a magnet URL still normalizes for a grab", () => {

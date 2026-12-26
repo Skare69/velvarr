@@ -129,26 +129,49 @@ function publishDateOf(value: unknown): string | null {
   return Number.isNaN(time) ? null : new Date(time).toISOString();
 }
 
+const ESCAPE_RUN_RE = /(?:%[0-9a-f]{2})+/gi;
+
+/** Lenient percent-decode for key scanning: runs of %XX escapes decode on
+ * their own, and a run that is not valid UTF-8 decodes byte-by-byte. A
+ * strict decodeURIComponent throws on one malformed escape (%FF, a stray %)
+ * and would abort the layer walk — exactly where a hostile row hides the
+ * key (send-back on VELV-406). */
+function decodeForScan(text: string): string {
+  let out = "";
+  let copied = 0;
+  for (const m of text.matchAll(ESCAPE_RUN_RE)) {
+    const start = m.index!;
+    const run = m[0];
+    out += text.slice(copied, start);
+    try {
+      out += decodeURIComponent(run);
+    } catch {
+      for (let i = 0; i < run.length; i += 3) {
+        out += String.fromCharCode(parseInt(run.slice(i + 1, i + 3), 16));
+      }
+    }
+    copied = start + run.length;
+  }
+  return out + text.slice(copied);
+}
+
 /** Every percent-decoding layer of a string: the string itself, then each
- * decode until one decodes to itself or a malformed escape stops the walk. */
+ * lenient decode until one decodes to itself. Each round strictly shortens
+ * the string, so the walk terminates. */
 function decodeLayers(text: string): string[] {
   const forms = [text];
   for (;;) {
-    const last = forms.at(-1)!;
-    let next: string;
-    try {
-      next = decodeURIComponent(last);
-    } catch {
-      return forms;
-    }
-    if (next === last) return forms;
+    const next = decodeForScan(forms.at(-1)!);
+    if (next === forms.at(-1)) return forms;
     forms.push(next);
   }
 }
 
 /** Prowlarr info links can carry the API key as a query parameter; such a
- * link — plain or hidden behind percent-encoding ("%61pikey%3D") — or one
- * repeating the raw key in any encoding layer, never crosses to a browser. */
+ * link — plain, hidden behind percent-encoding ("%61pikey%3D"), or hidden
+ * behind a malformed escape that stops a strict decode ("%FF&%61pikey%3D")
+ * — or one repeating the raw key in any encoding layer, never crosses to a
+ * browser. */
 function infoUrlOf(value: unknown, apiKey: string): string | null {
   if (typeof value !== "string") return null;
   for (const form of decodeLayers(value)) {
