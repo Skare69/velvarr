@@ -14,7 +14,6 @@ import {
   api,
   detailHref,
   ErrorPanel,
-  ItemImage,
   messageOf,
   spaClick,
   useApiGet,
@@ -23,6 +22,11 @@ import {
 import { REQUEST_DECISION_ERRORS } from "../lib/decisions.ts";
 import type { CatalogReference, ReleaseTile } from "../lib/contracts.ts";
 import { artSrcSet, imgSrc } from "../lib/contracts.ts";
+import {
+  IMAGE_RETRY_PAUSE_MS,
+  imageRetriesExhausted,
+  retryImageSrc,
+} from "../lib/image-retry.ts";
 import {
   RELEASE_ACTIVE_STATUSES,
   type ReleaseRequestList,
@@ -455,6 +459,75 @@ function ReleaseRow({
 
 /* ---------- Release tiles (the PornoLab Discover rail) ---------- */
 
+/** One release tile's poster load (VELV-432). A failed load — a cold rail
+ * can 500 the image proxy before its upstream cache warms — retries a few
+ * times with a pause and a cache-buster instead of sticking on the letter
+ * fallback until reload; the letter shows only after every retry failed.
+ * A retry renders the busted plain src and drops srcSet: one fresh fetch,
+ * not a ladder of stale candidates. */
+function ReleaseTileImage({
+  name,
+  src,
+  srcSet,
+  sizes,
+  className,
+}: {
+  name: string;
+  src?: string;
+  srcSet?: string;
+  sizes?: string;
+  className?: string;
+}) {
+  // The retry count belongs to one image ref: a new src starts at 0 even
+  // while an old src's retry pause is still running (the rail's pending
+  // reload can swap a tile's match mid-pause). Derived from the paired
+  // state, so a late old-src timer bump cannot spend the new src's budget.
+  const [load, setLoad] = useState({ src, attempt: 0 });
+  const attempt = load.src === src ? load.attempt : 0;
+  const retryTimer = useRef<number | null>(null);
+  // A src swap or an unmount cancels the pending retry, so the next load
+  // keeps its full budget (onError refuses a second pause while one runs).
+  useEffect(() => {
+    return () => {
+      if (retryTimer.current !== null) {
+        clearTimeout(retryTimer.current);
+        retryTimer.current = null;
+      }
+    };
+  }, [src]);
+  if (!src || imageRetriesExhausted(attempt)) {
+    return (
+      <div className={`img-fallback ${className ?? ""}`} aria-hidden="true">
+        {name.slice(0, 1).toUpperCase() || "·"}
+      </div>
+    );
+  }
+  return (
+    <img
+      // A remount per attempt, so the browser re-requests after an error
+      // instead of keeping the failed element's state.
+      key={attempt}
+      src={retryImageSrc(src, attempt)}
+      srcSet={attempt === 0 ? srcSet : undefined}
+      sizes={attempt === 0 ? sizes : undefined}
+      alt=""
+      loading="lazy"
+      decoding="async"
+      onError={() => {
+        // One pause per failure: engines can fire error twice for one
+        // load (a lazy image re-entering the viewport), and a second
+        // timer here would spend two attempts at once.
+        if (retryTimer.current !== null) return;
+        retryTimer.current = window.setTimeout(() => {
+          retryTimer.current = null;
+          setLoad({ src, attempt: attempt + 1 });
+        }, IMAGE_RETRY_PAUSE_MS);
+      }}
+      className={className}
+    />
+  );
+}
+
 /** One tile's art frame, honest by construction: a catalog poster only when
  * the release matched a title, and plain text when there is nothing to
  * show. */
@@ -474,7 +547,7 @@ function ReleaseTileArt({
         onClick={spaClick(() => onOpen(match.reference))}
         aria-label={`${match.title}; open catalog details`}
       >
-        <ItemImage
+        <ReleaseTileImage
           name={match.title}
           src={imgSrc(match.imageUrl)}
           srcSet={artSrcSet(match.imageUrl)}
