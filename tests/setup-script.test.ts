@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { rmTempDir, testTempDir } from "./setup.ts";
+import { readViaDescriptor, rmTempDir, testTempDir } from "./setup.ts";
 
 test(
   "setup.mjs creates .env.local with owner-only permissions",
@@ -59,12 +59,13 @@ for (const contents of ["", "# existing configuration\n"]) {
     copyFileSync(path.resolve("scripts/setup.mjs"), script);
     const target = path.join(root, ".env.local");
     writeFileSync(target, contents, { mode: 0o640 });
-    const mode = statSync(target).mode;
+    const { mode } = readViaDescriptor(target);
     const run = spawnSync(process.execPath, [script], { encoding: "utf8" });
     assert.notEqual(run.status, 0);
     assert.match(run.stderr, /Refusing to overwrite/);
-    assert.equal(readFileSync(target, "utf8"), contents);
-    assert.equal(statSync(target).mode, mode);
+    const refused = readViaDescriptor(target);
+    assert.equal(refused.bytes.toString("utf8"), contents);
+    assert.equal(refused.mode, mode);
   });
 }
 
@@ -79,13 +80,14 @@ test(
     copyFileSync(path.resolve("scripts/setup.mjs"), script);
     const referent = path.join(root, "original.env");
     writeFileSync(referent, "# existing configuration\n", { mode: 0o640 });
-    const mode = statSync(referent).mode;
+    const { mode } = readViaDescriptor(referent);
     symlinkSync(referent, path.join(root, ".env.local"));
     const run = spawnSync(process.execPath, [script], { encoding: "utf8" });
     assert.notEqual(run.status, 0);
     assert.match(run.stderr, /Refusing to overwrite/);
-    assert.equal(readFileSync(referent, "utf8"), "# existing configuration\n");
-    assert.equal(statSync(referent).mode, mode);
+    const refused = readViaDescriptor(referent);
+    assert.equal(refused.bytes.toString("utf8"), "# existing configuration\n");
+    assert.equal(refused.mode, mode);
   },
 );
 

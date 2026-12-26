@@ -3484,7 +3484,16 @@ for (const state of [
         onMiss,
       });
       const index = artworkIndexPath(url);
-      assert.equal(existsSync(index), state !== "missing");
+      // The open replaces the old existsSync pin: a missing index lands in the
+      // ENOENT branch, and the same descriptor drives the repair fixture, so
+      // no stat-then-use window stays on the path (js/file-system-race).
+      let indexFd: number | undefined;
+      try {
+        indexFd = openSync(index, "r+");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      assert.equal(indexFd !== undefined, state !== "missing");
 
       const expiredUrl = `${fixture.origin}/scene/d1/0b/6b/expired.png`;
       rememberArtworkVariant(expiredUrl, otherHash);
@@ -3492,22 +3501,22 @@ for (const state of [
       const expired = new Date(Date.now() - 25 * 60 * 60_000);
       utimesSync(expiredIndex, expired, expired);
       let previousMtime: number | undefined;
-      if (state !== "missing") {
-        const fd = openSync(index, "r+");
+      if (indexFd !== undefined) {
         try {
           if (state !== "expired same-hash") {
-            ftruncateSync(fd, 0);
-            if (state === "fresh different-hash") writeFileSync(fd, otherHash);
-            if (state === "malformed") writeFileSync(fd, "not-a-sha256");
+            ftruncateSync(indexFd, 0);
+            if (state === "fresh different-hash")
+              writeFileSync(indexFd, otherHash);
+            if (state === "malformed") writeFileSync(indexFd, "not-a-sha256");
           }
           const aged =
             state === "expired same-hash"
               ? expired
               : new Date(Date.now() - 60_000);
-          futimesSync(fd, aged, aged);
-          previousMtime = fstatSync(fd).mtimeMs;
+          futimesSync(indexFd, aged, aged);
+          previousMtime = fstatSync(indexFd).mtimeMs;
         } finally {
-          closeSync(fd);
+          closeSync(indexFd);
         }
       }
 

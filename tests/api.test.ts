@@ -9398,7 +9398,10 @@ test("catalog artwork width: cached passthrough preserves its index and skips ex
   });
   assert.equal(unrelated.status, 200);
   const unrelatedIndex = indexPath(unrelatedUrl);
-  assert.ok(existsSync(unrelatedIndex));
+  // The open replaces the old existsSync pin: a missing index fails here with
+  // ENOENT, and open-then-open leaves no stat-then-use window on the path
+  // (code scanning rule js/file-system-race).
+  closeSync(openSync(unrelatedIndex, "r"));
 
   const sourceUrl = imageUrl("tiny");
   const callsBefore = tpdbFx.calls;

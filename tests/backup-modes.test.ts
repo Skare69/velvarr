@@ -5,15 +5,13 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  readFileSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { rmTempDir, testTempDir } from "./setup.ts";
+import { readViaDescriptor, rmTempDir, testTempDir } from "./setup.ts";
 
 const BACKUP_SCRIPT = fileURLToPath(
   new URL("../scripts/backup.mjs", import.meta.url),
@@ -77,7 +75,8 @@ test(
     withUmask022(() => {
       const first = runBackup(dataDir, destination);
       assert.equal(first.status, 0, `backup script failed: ${first.stderr}`);
-      assert.equal(statSync(destination).mode & 0o777, 0o600);
+      const created = readViaDescriptor(destination);
+      assert.equal(created.mode & 0o777, 0o600);
       const copy = new DatabaseSync(destination, { readOnly: true });
       try {
         assert.deepEqual(
@@ -90,13 +89,14 @@ test(
       } finally {
         copy.close();
       }
-      const bytes = readFileSync(destination);
+      const bytes = created.bytes;
 
       const second = runBackup(dataDir, destination);
       assert.notEqual(second.status, 0);
       assert.match(second.stderr, /Refusing to overwrite/);
-      assert.equal(statSync(destination).mode & 0o777, 0o600);
-      assert.deepEqual(readFileSync(destination), bytes);
+      const refused = readViaDescriptor(destination);
+      assert.equal(refused.mode & 0o777, 0o600);
+      assert.deepEqual(refused.bytes, bytes);
     });
   },
 );
@@ -118,12 +118,13 @@ for (const contents of ["", "existing backup"]) {
   test(`backup refuses an existing ${contents ? "nonempty" : "empty"} target`, () => {
     const destination = join(tempDir(), "backup.sqlite");
     writeFileSync(destination, contents, { mode: 0o640 });
-    const mode = statSync(destination).mode;
+    const { mode } = readViaDescriptor(destination);
     const result = runBackup(tempDir(), destination);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /Refusing to overwrite/);
-    assert.equal(readFileSync(destination, "utf8"), contents);
-    assert.equal(statSync(destination).mode, mode);
+    const refused = readViaDescriptor(destination);
+    assert.equal(refused.bytes.toString("utf8"), contents);
+    assert.equal(refused.mode, mode);
   });
 }
 
@@ -131,14 +132,15 @@ test("backup refuses a symlink target", { skip: NOT_POSIX }, () => {
   const root = tempDir();
   const referent = join(root, "original.sqlite");
   writeFileSync(referent, "existing backup", { mode: 0o640 });
-  const mode = statSync(referent).mode;
+  const { mode } = readViaDescriptor(referent);
   const destination = join(root, "backup.sqlite");
   symlinkSync(referent, destination);
   const result = runBackup(tempDir(), destination);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /Refusing to overwrite/);
-  assert.equal(readFileSync(referent, "utf8"), "existing backup");
-  assert.equal(statSync(referent).mode, mode);
+  const refused = readViaDescriptor(referent);
+  assert.equal(refused.bytes.toString("utf8"), "existing backup");
+  assert.equal(refused.mode, mode);
 });
 
 test("backup fails for a missing source without creating either file", () => {

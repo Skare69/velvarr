@@ -37,6 +37,13 @@ stashdb pathname; a real artwork URL carries none. Red run recorded before
 the fix (the new asserts failed at `tests/providers.test.ts:2636`). The
 alert auto-closes as Fixed on the first CodeQL run after this merges.
 
+Alerts 80-87 (`js/file-system-race`) sit in test fixtures: each one pairs a
+stat or exists check with a later read or open of the same path. Fixed on
+VELV-451: every site now reads through one descriptor (`readViaDescriptor`
+in `tests/setup.ts`) or proves existence with an open, so no check-then-use
+window stays. The first CodeQL run after the merge closes them as Fixed;
+the dismissal list below no longer includes them.
+
 ## Dismissals
 
 Run these after the merge, on the first CodeQL run that follows, so the
@@ -51,7 +58,7 @@ alert location does not match the reason's site.
 | 67 | `scripts/backup.mjs:66` | won't fix | D3 |
 | 68 | `scripts/setup.mjs:86` | won't fix | D4 |
 | 78 | `scripts/mutation-delta.mjs:142` | won't fix | D5 |
-| 71-76, 80-87 | test fixtures (`api.test.ts`, `providers.test.ts`, `backup-modes.test.ts`, `setup-script.test.ts`) | used in tests | D6 |
+| 71-76 | test fixtures (`api.test.ts`, `providers.test.ts`, `backup-modes.test.ts`, `setup-script.test.ts`) | used in tests | D6 |
 | 63, 64, 65 | test fixtures (`discord-settings.test.ts:121`, `notify.test.ts:221`, `providers.test.ts:2435`) | used in tests | D7 |
 | 66 | `tests/fixture.ts:74` (the one medium) | used in tests | D8 |
 | 77 | `src/components/shared.tsx:1208` | false positive | D9 |
@@ -131,7 +138,7 @@ gh api -X PATCH repos/Skare69/velvarr/code-scanning/alerts/78 \
 gh api -X PATCH repos/Skare69/velvarr/code-scanning/alerts/77 \
   -f state=dismissed -f reason=false_positive \
   -F comment='False positive: the flagged line is the cleanup of a local AbortController created in the same callback; it cancels only its own in-flight api() calls; no remote data is written into an object property.'
-for a in 63 64 65 66 71 72 73 74 75 76 80 81 82 83 84 85 86 87; do
+for a in 63 64 65 66 71 72 73 74 75 76; do
   gh api -X PATCH repos/Skare69/velvarr/code-scanning/alerts/$a \
     -f state=dismissed -f reason=used_in_tests \
     -F comment='Used in tests: fixture code exercising refusal, freshness, race and error paths; no production code path runs this file.' ; done

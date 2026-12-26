@@ -3,7 +3,15 @@
 // pins its own (api, acquisition, storage do), so no code path can fall back
 // to the repo's ./data default — in the primary checkout that is the
 // operator's real database, which a test run would open, WAL and migrate.
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import {
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fc from "fast-check";
@@ -53,6 +61,22 @@ process.once("SIGTERM", () => process.exit(143));
 // Keep suite data under the process subtree even when a suite changes its env.
 export function testTempDir(prefix: string): string {
   return mkdtempSync(join(created, prefix));
+}
+
+// Reads a file's bytes and mode through one descriptor: fstat and read
+// resolve the same open file, so no stat-then-use window stays on the path.
+// Test fixtures use it to pin mode-and-content without the check-then-use
+// pair that code scanning rule js/file-system-race flags.
+export function readViaDescriptor(path: string): {
+  mode: number;
+  bytes: Buffer;
+} {
+  const fd = openSync(path, "r");
+  try {
+    return { mode: fstatSync(fd).mode, bytes: readFileSync(fd) };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 // --- property-based fuzzing tier (fast-check) ---
