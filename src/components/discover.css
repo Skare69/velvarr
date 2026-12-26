@@ -710,6 +710,16 @@
   display: flex;
   align-items: center;
   gap: 0.375rem;
+  flex: 1;
+  min-width: 0;
+}
+
+/* The rail header's tools group: the search field and the Refresh action,
+ * sized as one so the header's flex layout treats them as a unit. */
+.discovery-release-tools {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
   flex: 1 1 16rem;
   max-width: 24rem;
   min-width: 12rem;
@@ -718,7 +728,7 @@
   min-height: 44px;
   width: 100%;
 }
-.discovery-release-search .btn {
+.discovery-release-tools .btn {
   min-height: 44px;
   flex: none;
 }

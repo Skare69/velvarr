@@ -768,6 +768,12 @@ export type PornolabSearchResponse = {
   pending: number;
   posterErrors?: CatalogProvider[];
 };
+/** POST /api/releases/match-refresh : drops the PornoLab rail's cached
+ * posterless verdicts (clean misses and failed lookups) so the next rail
+ * load looks those releases up again. `dropped` is the removed count. */
+export type MatchRefreshResponse = {
+  dropped: number;
+};
 
 /** GET /api/browse/tags: both providers searched at once; judged suggestions
  * are folded into `tags` server-side, so there is no separate suggestions

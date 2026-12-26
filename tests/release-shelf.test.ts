@@ -619,6 +619,74 @@ test("a failing provider costs only its own matches and never throws", async () 
   }
 });
 
+test("a failed lookup caches artless, the refresh drops exactly the posterless entries, and they look up again", async () => {
+  resetUpstream();
+  const calls: CatalogSearchQuery[] = [];
+  let tpdbStashdbDown = false;
+  // The title the healthy TPDB movie ask resolves; "" resolves nothing.
+  let answers = "";
+  rm.setCatalogSearchForTest(async (q) => {
+    calls.push(q);
+    if (tpdbStashdbDown) throw new Error("TPDB down");
+    // Only the TPDB movie ask answers: a duplicate row under the other
+    // provider's ask would be two candidates, not one.
+    if (q.kind !== "movie" || q.provider !== "tpdb") return searchPage([], q);
+    return q.query === answers
+      ? searchPage([detail(answers, { studio: NA })], q)
+      : searchPage([], q);
+  });
+  try {
+    // A healthy provider matches release 1 outright.
+    answers = titleOf(2);
+    const first = await rm.releaseTiles([view(1, post(2))], []);
+    assert.equal(first.items[0]?.match?.title, titleOf(2));
+    // Both providers throw: the failed verdict caches artless for the
+    // short retry TTL, and the rail names the outage.
+    tpdbStashdbDown = true;
+    const failed = await rm.releaseTiles([view(2, post(4))], []);
+    assert.equal(failed.items[0]?.match, undefined);
+    assert.ok(failed.posterErrors.includes("tpdb"), "the outage is named");
+    // A healthy provider that finds nothing is a clean miss — cached too.
+    tpdbStashdbDown = false;
+    answers = "";
+    const missed = await rm.releaseTiles([view(3, post(6))], []);
+    assert.equal(missed.items[0]?.match, undefined);
+    assert.deepEqual(missed.posterErrors, []);
+    const again = calls.length;
+    await rm.releaseTiles([view(3, post(6))], []);
+    assert.equal(calls.length, again, "cached answers serve the repeat load");
+    // The refresh drops exactly the two posterless verdicts.
+    assert.equal(
+      rm.clearPosterlessVerdicts(),
+      2,
+      "drops the failed and the empty verdict, keeps the match",
+    );
+    // The next load re-asks only the cleared releases: a recovered provider
+    // gives the failed one its poster, the kept match is never re-asked.
+    answers = titleOf(4);
+    const before = calls.length;
+    const third = await rm.releaseTiles(
+      [view(1, post(2)), view(2, post(4)), view(3, post(6))],
+      [],
+    );
+    assert.equal(third.items[0]?.match?.title, titleOf(2));
+    assert.ok(
+      !calls.slice(before).some((q) => q.query === titleOf(2)),
+      "the kept match is not re-asked",
+    );
+    assert.equal(third.items[1]?.match?.title, titleOf(4));
+    assert.equal(third.items[2]?.match, undefined);
+    for (const asked of [titleOf(4), titleOf(6)]) {
+      assert.ok(
+        calls.slice(before).some((q) => q.query === asked),
+        `the refresh re-asks ${asked}`,
+      );
+    }
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+  }
+});
+
 test("a shelf load never waits past its budget; the background fill lands for the next load", async () => {
   resetUpstream();
   rm.setMatchBudgetForTest(30);

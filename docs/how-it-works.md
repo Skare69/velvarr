@@ -355,11 +355,16 @@ first 24, and the rest fill the cache in the background from a bounded
 queue. Matching also keeps its own TPDB budget below the process-wide gate
 (16 requests per 10 seconds), and one load stops asking TPDB once that
 window is spent or the shared gate refused once. Releases whose TPDB
-lookups were skipped stay pending, and the rail asks again a few times
-while tiles are pending, so the fill continues across those asks. Results
+lookups were skipped stay pending, and the rail asks again every 8
+seconds, up to 20 times, while tiles are pending, so the fill continues
+across those asks. Results
 are cached per release (6 hours for a match, 30 minutes for none, 2
 minutes after a failed lookup). A tile carries only the wire release view:
 no Prowlarr key, no download URL.
+
+The rail header has a Refresh control. It calls
+`POST /api/releases/match-refresh`, which drops the cached answers that
+ended without a poster. The next rail load looks those releases up again.
 
 ## Acquisition life cycle
 

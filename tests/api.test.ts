@@ -3275,6 +3275,27 @@ test("session requirement and honest provider status", async () => {
   });
 });
 
+test("POST /api/releases/match-refresh needs a session and reports the dropped count", async () => {
+  // The route reads no body. The second immediate call must answer exactly
+  // { dropped: 0 }: nothing re-populates the verdict cache between the
+  // two calls.
+  const anon = await call("POST", "/api/releases/match-refresh", { body: {} });
+  await errorShape(anon, 401);
+  const cookie = await loginAs("owner");
+  const first = await call("POST", "/api/releases/match-refresh", {
+    cookie,
+    body: {},
+  });
+  assert.equal(first.status, 200);
+  const body = (await first.json()) as { dropped: unknown };
+  assert.equal(typeof body.dropped, "number", "answers the dropped count");
+  const second = await call("POST", "/api/releases/match-refresh", {
+    cookie,
+    body: {},
+  });
+  assert.deepEqual(await second.json(), { dropped: 0 });
+});
+
 test("admin import creates disabled grantless accounts; privilege boundary holds", async () => {
   const anon = await call("GET", "/api/admin/users");
   assert.equal(anon.status, 401);

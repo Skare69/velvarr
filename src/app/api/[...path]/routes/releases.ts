@@ -8,6 +8,7 @@ import {
 } from "../../../../server/prowlarr.ts";
 import { releasePushReady } from "../../../../server/whisparr.ts";
 import { transmissionConfigured } from "../../../../server/transmission.ts";
+import { clearPosterlessVerdicts } from "../../../../server/release-match.ts";
 import {
   cancelReleaseRequest,
   checkUnknownRelease,
@@ -128,6 +129,16 @@ export const routes: RouteDef[] = [
     segments: ["releases"],
     auth: "session",
     run: async (ctx, request) => searchReleasesRoute(ctx, request),
+  },
+  {
+    // The Discover rail's Refresh: drop cached verdicts that ended without a
+    // poster so the next rail load looks those releases up again. No upstream
+    // work happens here; the rail's own reload runs the lookups through the
+    // usual gates.
+    method: "POST",
+    segments: ["releases", "match-refresh"],
+    auth: "session",
+    run: async () => json({ dropped: clearPosterlessVerdicts() }),
   },
   {
     method: "GET",

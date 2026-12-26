@@ -642,6 +642,23 @@ export function resetMatchCache(): void {
   verdictInFlight.clear();
   tpdbStarts = [];
 }
+/** Drops every cached verdict that ended without a poster — a clean miss
+ * or a failed lookup — so the Discover rail's next load looks those
+ * releases up again; matched verdicts stay cached. Deliberately synchronous
+ * with no await: a concurrent rail load sees an entry or its replacement,
+ * never a half-cleared cache, and in-flight lookups keep their handles (one
+ * release is never matched twice concurrently). The Discover rail's Refresh
+ * route calls this; nothing is fetched here — the rail's next load does the
+ * lookups through the usual gates. */
+export function clearPosterlessVerdicts(): number {
+  let dropped = 0;
+  for (const [key, entry] of verdictCache) {
+    if (entry.verdict.match !== null) continue;
+    verdictCache.delete(key);
+    dropped += 1;
+  }
+  return dropped;
+}
 
 function buildSearchQuery(ask: SearchAsk, query: string): CatalogSearchQuery {
   return ask.provider === "tpdb"

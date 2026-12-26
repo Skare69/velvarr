@@ -21,6 +21,7 @@ import type {
   CatalogReference,
   FacetItem,
   LibraryItem,
+  MatchRefreshResponse,
   MediaReference,
   PornolabSearchResponse,
   ReleaseTile,
@@ -32,6 +33,7 @@ import type {
 import { artSrcSet, imgSrc } from "../lib/contracts";
 import { RELEASE_QUERY_MAX, RELEASE_QUERY_MIN } from "../lib/releases";
 import {
+  api,
   CardStatusBadge,
   type CardStatusKind,
   CardTypeBadge,
@@ -40,6 +42,7 @@ import {
   ErrorPanel,
   Icon,
   ItemImage,
+  messageOf,
   MovieCard,
   OPEN_PREFERENCES,
   PerformerCard,
@@ -796,6 +799,13 @@ function ShelfSection({
 
 /* ---------- The Prowlarr releases rail (PornoLab) ---------- */
 
+/** How often, and how many times, the rail asks again while poster lookups
+ * are still pending: the background fill trails the response, so a patient
+ * window lets slow matches land within one page view. Bounded — each ask is
+ * one rail reload, and the server's own gates bound the provider asks. */
+const PENDING_RETRY_MS = 8000;
+const PENDING_RETRY_MAX = 20;
+
 /** The releases shelf: tiles through ReleaseTiles (one grab flow per rail),
  * and a bounded self-reload while poster lookups are still pending — the
  * shelf answers before its tiles' match work does, so the rail asks again
@@ -893,14 +903,44 @@ function PornolabSection({
     }
   }, [answer]);
   useEffect(() => {
-    if (busy || pending <= 0 || tries.current >= 3 || answer === null) return;
+    if (
+      busy ||
+      pending <= 0 ||
+      tries.current >= PENDING_RETRY_MAX ||
+      answer === null
+    )
+      return;
     const timer = setTimeout(() => {
       ownReload.current = true;
       tries.current += 1;
       reload();
-    }, 6000);
+    }, PENDING_RETRY_MS);
     return () => clearTimeout(timer);
   }, [answer, busy, reload]);
+
+  // Refresh: the server drops its cached verdicts that ended without a
+  // poster, so this reload looks those releases up again. A failure says so
+  // and leaves the rail as it is — a silent no-op would read as fixed.
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const refresh = async () => {
+    setRefreshing(true);
+    setRefreshError(null);
+    try {
+      await api<MatchRefreshResponse>("/api/releases/match-refresh", {
+        method: "POST",
+        body: "{}",
+      });
+    } catch (err) {
+      setRefreshing(false);
+      setRefreshError(messageOf(err));
+      return;
+    }
+    // The retry budget belongs to the refreshed answer: start over.
+    setRefreshing(false);
+    tries.current = 0;
+    reload();
+  };
 
   const tooShort =
     text.trim().length > 0 && text.trim().length < RELEASE_QUERY_MIN;
@@ -958,45 +998,56 @@ function PornolabSection({
         title={shelf.title}
         nav={hasRail ? rail.nav : undefined}
         aside={
-          <form
-            className="discovery-release-search"
-            role="search"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const t = text.trim();
-              setQ(t.length >= RELEASE_QUERY_MIN ? t : "");
-            }}
-          >
-            <label htmlFor={inputId} className="sr-only">
-              Search PornoLab releases
-            </label>
-            <input
-              id={inputId}
-              type="search"
-              className="input"
-              value={text}
-              maxLength={RELEASE_QUERY_MAX}
-              placeholder="Search PornoLab"
-              autoComplete="off"
-              onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape" && text !== "") {
-                  e.preventDefault();
-                  clear();
-                }
+          <div className="discovery-release-tools">
+            <form
+              className="discovery-release-search"
+              role="search"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const t = text.trim();
+                setQ(t.length >= RELEASE_QUERY_MIN ? t : "");
               }}
-            />
-            {text !== "" && (
-              <button
-                type="button"
-                className="btn"
-                aria-label="Clear PornoLab search"
-                onClick={clear}
-              >
-                <Icon name="close" />
-              </button>
-            )}
-          </form>
+            >
+              <label htmlFor={inputId} className="sr-only">
+                Search PornoLab releases
+              </label>
+              <input
+                id={inputId}
+                type="search"
+                className="input"
+                value={text}
+                maxLength={RELEASE_QUERY_MAX}
+                placeholder="Search PornoLab"
+                autoComplete="off"
+                onChange={(e) => setText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" && text !== "") {
+                    e.preventDefault();
+                    clear();
+                  }
+                }}
+              />
+              {text !== "" && (
+                <button
+                  type="button"
+                  className="btn"
+                  aria-label="Clear PornoLab search"
+                  onClick={clear}
+                >
+                  <Icon name="close" />
+                </button>
+              )}
+            </form>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void refresh()}
+              disabled={refreshing}
+              aria-label="Refresh PornoLab poster lookups"
+            >
+              {refreshing ? "Refreshing\u2026" : "Refresh"}
+            </button>
+          </div>
         }
       />
       {posterErrors.length > 0 && (
@@ -1007,9 +1058,14 @@ function PornolabSection({
       )}
       {pending > 0 && (
         <p className="discovery-release-note" role="status">
-          {reloadsUsed >= 3
+          {reloadsUsed >= PENDING_RETRY_MAX
             ? `Poster lookup unfinished for ${pending} releases`
             : `Matching posters for ${pending} releases…`}
+        </p>
+      )}
+      {refreshError !== null && (
+        <p className="discovery-release-note" role="status">
+          Refresh failed — {refreshError}
         </p>
       )}
       {tooShort && (
