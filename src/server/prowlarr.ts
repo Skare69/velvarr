@@ -2,7 +2,9 @@
 // release keys: full releases (guid, download URL, magnet URL — fields that
 // can carry the Prowlarr API key) live in this module's in-memory cache
 // alone, and every message built from upstream data goes through scrubKey
-// before it reaches a client.
+// before it reaches a client. Display fields are scrubbed where the release
+// is built: title and indexer lose the key (redactSecret), and an info link
+// that hides it behind percent-encoding is refused (VELV-406).
 
 import { createHash } from "node:crypto";
 
@@ -127,12 +129,32 @@ function publishDateOf(value: unknown): string | null {
   return Number.isNaN(time) ? null : new Date(time).toISOString();
 }
 
+/** Every percent-decoding layer of a string: the string itself, then each
+ * decode until one decodes to itself or a malformed escape stops the walk. */
+function decodeLayers(text: string): string[] {
+  const forms = [text];
+  for (;;) {
+    const last = forms.at(-1)!;
+    let next: string;
+    try {
+      next = decodeURIComponent(last);
+    } catch {
+      return forms;
+    }
+    if (next === last) return forms;
+    forms.push(next);
+  }
+}
+
 /** Prowlarr info links can carry the API key as a query parameter; such a
- * link, or one repeating the raw key, never crosses to a browser. */
+ * link — plain or hidden behind percent-encoding ("%61pikey%3D") — or one
+ * repeating the raw key in any encoding layer, never crosses to a browser. */
 function infoUrlOf(value: unknown, apiKey: string): string | null {
   if (typeof value !== "string") return null;
-  if (value.toLowerCase().includes("apikey=")) return null;
-  if (apiKey !== "" && value.includes(apiKey)) return null;
+  for (const form of decodeLayers(value)) {
+    if (form.toLowerCase().includes("apikey=")) return null;
+    if (apiKey !== "" && form.includes(apiKey)) return null;
+  }
   return urlOf(value);
 }
 
@@ -151,7 +173,10 @@ function releaseKeyOf(indexerId: number, guid: string): string {
 /** One raw search row to a full release, or null when the row cannot be
  * identified or grabbed: no guid/title/integer indexerId, neither a valid
  * downloadUrl nor a magnetUrl, or a protocol that is neither torrent nor
- * usenet. Optional fields that are absent or invalid become null. */
+ * usenet. Optional fields that are absent or invalid become null. The
+ * configured key is scrubbed from the display fields (title, indexer), and
+ * an info link carrying it — in any percent-encoding layer — becomes null,
+ * so the cache and every wire view downstream hold no key. */
 export function normalizeRelease(
   row: unknown,
   apiKey: string,
@@ -172,8 +197,11 @@ export function normalizeRelease(
   if (downloadUrl === null && magnetUrl === null) return null;
   return {
     key: releaseKeyOf(indexerId, guid),
-    title,
-    indexer: asString(dto.indexer) ?? "",
+    // Display fields reach the cache, the wire views and the stored
+    // release_requests rows, so the configured key never survives in them:
+    // redactSecret removes it whole or in pieces of 8+ characters.
+    title: redactSecret(title, apiKey),
+    indexer: redactSecret(asString(dto.indexer) ?? "", apiKey),
     size: count(dto.size),
     seeders: count(dto.seeders),
     leechers: count(dto.leechers),

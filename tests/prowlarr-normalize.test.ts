@@ -14,6 +14,7 @@ import {
   validQuery,
   type ProwlarrRelease,
 } from "../src/server/prowlarr.ts";
+import { REDACTED, redactSecret } from "../src/lib/redact.ts";
 
 const API_KEY = "prowlarr-key-0123456789abcdef0123456789abcdef";
 
@@ -28,14 +29,20 @@ const RELEASE_VIEW_KEYS = [
   "infoUrl",
 ].sort();
 
-// Values a hostile row may carry anywhere except the two verbatim
-// passthrough fields: benign junk, and strings that carry the API key or
-// an apikey query in every shape Prowlarr puts one on the wire.
+// Values a hostile row may carry in any field: benign junk, and strings
+// that carry the API key or an apikey query in every shape an echoing
+// indexer puts on the wire — raw, on a plain link, percent-encoded, and
+// doubly encoded.
 const LEAKY = [
   API_KEY,
   `https://prowlarr.example.test/api/v1/search?apikey=${API_KEY}`,
   `https://prowlarr.example.test/download/${API_KEY}`,
   `http://prowlarr.example.test/t?x=1&apikey=${API_KEY}`,
+  `https://prowlarr.example.test/t?apikey%3D${encodeURIComponent(API_KEY)}`,
+  `https://prowlarr.example.test/t?%61pikey%3D${encodeURIComponent(API_KEY)}`,
+  `https://prowlarr.example.test/t?%2561pikey%3D${encodeURIComponent(
+    encodeURIComponent(API_KEY),
+  )}`,
   `magnet:?xt=urn:btih:${"a1".repeat(20)}&dn=${API_KEY}`,
   "apikey=",
   "not-a-url",
@@ -50,11 +57,42 @@ const leakyValue = fc.oneof(
   fc.constant(null),
   fc.constantFrom(...LEAKY),
 );
-// title and indexer pass through raw by contract, so the leak injection
-// excludes them and the property pins them to the raw strings instead.
-const passthrough = fc
+// Strings with no key material: they must still cross verbatim.
+const benign = fc
   .string({ maxLength: 60 })
   .filter((s) => !s.toLowerCase().includes("apikey=") && !s.includes(API_KEY));
+// The key spliced into any string, raw or as an apikey query, at an
+// arbitrary offset: the shapes an echoing indexer would put in a display
+// field (VELV-406: the old generator filtered these out, so the no-key
+// assertions never bit).
+const keyCarrying = fc
+  .tuple(fc.string({ maxLength: 40 }), fc.nat(48), fc.nat(2))
+  .map(([carrier, at, shape]) => {
+    const needle = [API_KEY, `apikey=${API_KEY}`, `x?apikey=${API_KEY}`][
+      shape
+    ]!;
+    const i = at % (carrier.length + 1);
+    return carrier.slice(0, i) + needle + carrier.slice(i);
+  });
+// title and indexer accept benign and key-carrying strings alike.
+const passthrough = fc.oneof(benign, keyCarrying);
+
+/** Every percent-decoding layer of a string: the string itself, then each
+ * decode until one decodes to itself or a malformed escape stops the walk. */
+function decodedForms(text: string): string[] {
+  const forms = [text];
+  for (;;) {
+    const last = forms.at(-1)!;
+    let next: string;
+    try {
+      next = decodeURIComponent(last);
+    } catch {
+      return forms;
+    }
+    if (next === last) return forms;
+    forms.push(next);
+  }
+}
 
 test("property: normalizeRelease puts only the scrubbed view on the wire, whatever the row carries", () => {
   // Oracle: for any raw row the view either does not exist (the row is
@@ -63,20 +101,27 @@ test("property: normalizeRelease puts only the scrubbed view on the wire, whatev
   // release by a 32-hex digest derived from indexer id and guid.
   fc.assert(
     fc.property(
+      // The row must mostly survive normalization, or no assertion here
+      // ever runs (VELV-406: with a hostile protocol field every row came
+      // back null and the whole property was vacuous). Identity, protocol
+      // and one grab URL lean valid; hostile junk still lands in the rest.
       fc.record({
-        guid: leakyValue,
+        guid: fc.oneof(fc.string({ minLength: 1, maxLength: 80 }), leakyValue),
         title: passthrough,
         indexer: passthrough,
-        indexerId: leakyValue,
+        indexerId: fc.oneof(fc.integer({ min: 1, max: 1000 }), leakyValue),
         size: leakyValue,
         seeders: leakyValue,
         leechers: leakyValue,
         publishDate: leakyValue,
         infoUrl: leakyValue,
-        downloadUrl: leakyValue,
+        downloadUrl: fc.oneof(
+          fc.constant("https://prowlarr.example.test/dl/clean-download"),
+          leakyValue,
+        ),
         magnetUrl: leakyValue,
         infoHash: leakyValue,
-        protocol: leakyValue,
+        protocol: fc.constantFrom("torrent", "usenet", "bogus"),
         junkA: leakyValue,
         junkB: leakyValue,
       }),
@@ -85,9 +130,14 @@ test("property: normalizeRelease puts only the scrubbed view on the wire, whatev
         if (release === null) return;
         const view = releaseView(release);
         assert.deepEqual(Object.keys(view).sort(), RELEASE_VIEW_KEYS);
-        assert.equal(view.title, row.title);
-        assert.equal(view.indexer, row.indexer);
+        // title and indexer cross verbatim except the configured key, which
+        // redactSecret removes — whole, or in pieces of 8+ characters
+        // (VELV-406). A redacted title may keep the literal text "apikey=";
+        // only the secret must go.
+        assert.equal(view.title, redactSecret(row.title, API_KEY));
+        assert.equal(view.indexer, redactSecret(row.indexer, API_KEY));
         for (const [field, value] of Object.entries(view)) {
+          if (field === "title" || field === "indexer") continue;
           if (typeof value !== "string") continue;
           assert.equal(
             value.toLowerCase().includes("apikey="),
@@ -100,11 +150,80 @@ test("property: normalizeRelease puts only the scrubbed view on the wire, whatev
             `view.${field} carries the API key`,
           );
         }
+        // An info link may not carry the key behind any percent-encoding
+        // layer: the link is refused (null) rather than rewritten.
+        if (view.infoUrl !== null) {
+          for (const form of decodedForms(view.infoUrl)) {
+            assert.equal(
+              form.toLowerCase().includes("apikey="),
+              false,
+              "view.infoUrl carries an apikey query behind percent-encoding",
+            );
+            assert.equal(
+              form.includes(API_KEY),
+              false,
+              "view.infoUrl carries the API key behind percent-encoding",
+            );
+          }
+        }
         assert.match(view.key, /^[0-9a-f]{32}$/);
       },
     ),
-    { seed: 42, numRuns: 100 },
+    { seed: 42, numRuns: 200 },
   );
+});
+
+test("normalizeRelease scrubs the key from title, indexer and a percent-encoded infoUrl", () => {
+  // Regression (VELV-406, validated in VELV-452): an upstream row that
+  // echoes the stored key in its display fields — raw in title and indexer,
+  // percent-encoded ("%61pikey%3D…") in the info link — must reach neither
+  // the cache nor the wire in any encoding of the key.
+  const encodedKey = encodeURIComponent(API_KEY);
+  const release = normalizeRelease(
+    {
+      guid: "guid-scrub-regression",
+      title: `Example release x?apikey=${API_KEY}`,
+      indexer: API_KEY,
+      indexerId: 7,
+      size: 1024,
+      seeders: 3,
+      leechers: 1,
+      publishDate: "2026-12-01T10:00:00.000Z",
+      infoUrl: `https://h.example.test/t?%61pikey%3D${encodedKey}`,
+      downloadUrl: "https://h.example.test/dl/1",
+      protocol: "torrent",
+    },
+    API_KEY,
+  );
+  assert.ok(release, "a grabbable row still normalizes");
+  assert.equal(release.title, `Example release x?apikey=${REDACTED}`);
+  assert.equal(release.indexer, REDACTED);
+  assert.equal(
+    release.infoUrl,
+    null,
+    "an info link that hides the key behind percent-encoding is refused",
+  );
+  const view = releaseView(release);
+  for (const [field, value] of Object.entries(view)) {
+    if (typeof value !== "string") continue;
+    assert.equal(
+      value.includes(API_KEY),
+      false,
+      `view.${field} carries the raw key`,
+    );
+    assert.equal(
+      value.includes(encodedKey),
+      false,
+      `view.${field} carries the percent-encoded key`,
+    );
+    for (const form of decodedForms(value)) {
+      assert.equal(
+        form.includes(API_KEY),
+        false,
+        `view.${field} carries the key after decoding`,
+      );
+    }
+  }
 });
 
 test("property: a release with only a magnet URL still normalizes for a grab", () => {
@@ -149,7 +268,7 @@ test("property: a release with only a magnet URL still normalizes for a grab", (
         assert.equal(release.magnetUrl, magnetUrl);
         assert.equal(release.guid, guid);
         assert.equal(release.indexerId, indexerId);
-        assert.equal(release.title, title);
+        assert.equal(release.title, redactSecret(title, API_KEY));
         assert.equal(release.protocol, protocol);
         assert.equal(release.publishDate, null, "an absent date reads as null");
         assert.match(release.key, /^[0-9a-f]{32}$/);

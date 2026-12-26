@@ -26,6 +26,7 @@ import {
 } from "../src/lib/transmission-settings.ts";
 import type { Fixture, FixtureHandler } from "./fixture.ts";
 import { rmTempDir, testTempDir } from "./setup.ts";
+import { REDACTED } from "../src/lib/redact.ts";
 
 // Isolated storage BEFORE any src module loads: the key and the data dir
 // must exist when storage first opens its database.
@@ -838,6 +839,35 @@ test("search caps the answer at 50 and reports the truncation", async () => {
   const short = await searchViaRoute("query");
   assert.equal(short.body.releases.length, 1);
   assert.equal(short.body.truncated, false);
+});
+
+test("a search row that echoes the Prowlarr key serves it nowhere", async () => {
+  // Regression (VELV-406, validated in VELV-452): an upstream row can echo
+  // the stored key in its display fields — raw in title and indexer,
+  // percent-encoded in the info link. The served view and the filed
+  // request's stored title must carry no form of the key.
+  upstream.searchRows = [
+    row({
+      guid: "echo-key",
+      title: `Echo release x?apikey=${PW_KEY}`,
+      indexer: PW_KEY,
+      infoUrl: `${origin}/info/echo?%61pikey%3D${PW_KEY}`,
+    }),
+  ];
+  const { status, body, text } = await searchViaRoute("Echo release");
+  assert.equal(status, 200);
+  assert.equal(body.releases.length, 1);
+  const served = body.releases[0]!;
+  assert.equal(served.title, `Echo release x?apikey=${REDACTED}`);
+  assert.equal(served.indexer, REDACTED);
+  assert.equal(served.infoUrl, null, "a key-bearing info link is refused");
+  scrubProof(text);
+  // "p".repeat(32) percent-encodes to itself, so one scan covers both
+  // spellings.
+  assert.ok(!text.includes(PW_KEY), "wire carries the Prowlarr key");
+  const filed = await fileRelease(served.key);
+  assert.equal(filed.request.title, `Echo release x?apikey=${REDACTED}`);
+  assert.equal(filed.request.indexer, REDACTED);
 });
 
 test("the search wire carries only the opaque key view of a release", async () => {
