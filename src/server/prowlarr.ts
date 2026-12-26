@@ -176,12 +176,12 @@ function carriesKey(text: string, apiKey: string): boolean {
 
 /** Display fields cannot be refused like an info link, so the key is
  * redacted instead. A field no decode layer of which carries the key
- * crosses byte-for-byte; a field whose deeper decode layer carries it —
- * percent-encoded in fragments that defeat the contiguous-run matcher —
- * crosses as its deepest decode with the key removed (send-back finding
- * on VELV-406). */
+ * crosses byte-for-byte; a leaking field crosses as its deepest decode
+ * with every key run removed. The walk always runs: a field carrying the
+ * key raw AND encoded at once must lose both, and a raw-run-only
+ * redaction would let one decode reassemble the key (send-back round 2 on
+ * VELV-406). */
 function scrubDisplay(text: string, apiKey: string): string {
-  if (carriesKey(text, apiKey)) return redactSecret(text, apiKey);
   const forms = decodeLayers(text);
   const leaking = forms.some((form) => carriesKey(form, apiKey));
   return leaking ? redactSecret(forms.at(-1)!, apiKey) : text;

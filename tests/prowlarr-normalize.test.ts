@@ -72,18 +72,23 @@ const benign = fc
 // survives in the raw field, so only a decode-aware scrub can see it
 // (send-back finding on VELV-406).
 const encodedFragments = (API_KEY.match(/.{1,6}/g) ?? []).map(pct).join("");
+// Raw run and encoded remainder at once: redacting the raw run alone
+// leaves the encoded part, and one decode reassembles the key (send-back
+// round 2 on VELV-406).
+const mixedKey = `${API_KEY.slice(0, 10)}${pct(API_KEY.slice(10))}`;
 // The key spliced into any string — raw, as an apikey query, or encoded in
 // fragments — at an arbitrary offset: the shapes an echoing indexer would
 // put in a display field (VELV-406: the old generator filtered these out,
 // so the no-key assertions never bit).
 const keyCarrying = fc
-  .tuple(fc.string({ maxLength: 40 }), fc.nat(48), fc.nat(3))
+  .tuple(fc.string({ maxLength: 40 }), fc.nat(48), fc.nat(4))
   .map(([carrier, at, shape]) => {
     const needle = [
       API_KEY,
       `apikey=${API_KEY}`,
       `x?apikey=${API_KEY}`,
       encodedFragments,
+      mixedKey,
     ][shape]!;
     const i = at % (carrier.length + 1);
     return carrier.slice(0, i) + needle + carrier.slice(i);
@@ -328,6 +333,35 @@ test("a display field carrying the key in encoded fragments is scrubbed", () => 
   assert.equal(view.title, "Great.Release.[redacted] [2026]");
   assert.equal(view.indexer, "Indexer [redacted]");
   for (const [field, value] of Object.entries(view)) {
+    if (typeof value !== "string") continue;
+    for (const form of decodedForms(value)) {
+      assert.equal(
+        secretSpans(form, API_KEY).length,
+        0,
+        `view.${field} carries key material: ${form}`,
+      );
+    }
+  }
+  // Both forms at once: a raw run of 10 characters plus the remainder
+  // percent-encoded. Redacting the raw run alone must not serve the
+  // encoded remainder — one decode of that output reassembles the key.
+  const mixed = `${API_KEY.slice(0, 10)}${pct(API_KEY.slice(10))}`;
+  const mixedRelease = normalizeRelease(
+    {
+      guid: "guid-mixed-regression",
+      title: mixed,
+      indexer: `X${mixed}`,
+      indexerId: 7,
+      protocol: "torrent",
+      downloadUrl: "https://h.example.test/dl/5",
+    },
+    API_KEY,
+  );
+  assert.ok(mixedRelease, "the mixed row itself still normalizes");
+  const mixedView = releaseView(mixedRelease);
+  assert.equal(mixedView.title, REDACTED);
+  assert.equal(mixedView.indexer, `X${REDACTED}`);
+  for (const [field, value] of Object.entries(mixedView)) {
     if (typeof value !== "string") continue;
     for (const form of decodedForms(value)) {
       assert.equal(

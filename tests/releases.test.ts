@@ -874,10 +874,16 @@ test("a search row that echoes the Prowlarr key serves it nowhere", async () => 
         .map(pct)
         .join("")}`,
     }),
+    row({
+      guid: "echo-key-mixed",
+      // Raw run and encoded remainder at once: redacting the raw run alone
+      // leaves the encoded part behind.
+      title: `${PW_KEY.slice(0, 10)}${pct(PW_KEY.slice(10))}`,
+    }),
   ];
   const { status, body, text } = await searchViaRoute("Echo release");
   assert.equal(status, 200);
-  assert.equal(body.releases.length, 3);
+  assert.equal(body.releases.length, 4);
   const served = body.releases[0]!;
   assert.equal(served.title, `Echo release x?apikey=${REDACTED}`);
   assert.equal(served.indexer, REDACTED);
@@ -896,6 +902,11 @@ test("a search row that echoes the Prowlarr key serves it nowhere", async () => 
     servedFragments.title,
     "Echo release [redacted]",
     "a fragment-encoded key title serves redacted",
+  );
+  assert.equal(
+    body.releases[3]!.title,
+    REDACTED,
+    "a mixed raw-and-encoded key title serves redacted",
   );
   const filed = await fileRelease(served.key);
   assert.equal(filed.request.title, `Echo release x?apikey=${REDACTED}`);
