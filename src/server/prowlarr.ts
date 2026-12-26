@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 
 import { AppError, requestJson } from "./http.ts";
-import { redactSecret } from "../lib/redact.ts";
+import { redactSecret, secretSpans } from "../lib/redact.ts";
 import {
   RELEASE_QUERY_MAX,
   RELEASE_QUERY_MIN,
@@ -167,16 +167,36 @@ function decodeLayers(text: string): string[] {
   }
 }
 
+/** True when text carries the configured key whole or in a piece of 8+
+ * characters — the same runs redactSecret removes from messages. The one
+ * key-material comparison for the wire guards. */
+function carriesKey(text: string, apiKey: string): boolean {
+  return apiKey !== "" && secretSpans(text, apiKey).length > 0;
+}
+
+/** Display fields cannot be refused like an info link, so the key is
+ * redacted instead. A field no decode layer of which carries the key
+ * crosses byte-for-byte; a field whose deeper decode layer carries it —
+ * percent-encoded in fragments that defeat the contiguous-run matcher —
+ * crosses as its deepest decode with the key removed (send-back finding
+ * on VELV-406). */
+function scrubDisplay(text: string, apiKey: string): string {
+  if (carriesKey(text, apiKey)) return redactSecret(text, apiKey);
+  const forms = decodeLayers(text);
+  const leaking = forms.some((form) => carriesKey(form, apiKey));
+  return leaking ? redactSecret(forms.at(-1)!, apiKey) : text;
+}
+
 /** Prowlarr info links can carry the API key as a query parameter; such a
  * link — plain, hidden behind percent-encoding ("%61pikey%3D"), or hidden
  * behind a malformed escape that stops a strict decode ("%FF&%61pikey%3D")
- * — or one repeating the raw key in any encoding layer, never crosses to a
+ * — or one carrying the key in any encoding layer, never crosses to a
  * browser. */
 function infoUrlOf(value: unknown, apiKey: string): string | null {
   if (typeof value !== "string") return null;
   for (const form of decodeLayers(value)) {
     if (form.toLowerCase().includes("apikey=")) return null;
-    if (apiKey !== "" && form.includes(apiKey)) return null;
+    if (carriesKey(form, apiKey)) return null;
   }
   return urlOf(value);
 }
@@ -197,9 +217,9 @@ function releaseKeyOf(indexerId: number, guid: string): string {
  * identified or grabbed: no guid/title/integer indexerId, neither a valid
  * downloadUrl nor a magnetUrl, or a protocol that is neither torrent nor
  * usenet. Optional fields that are absent or invalid become null. The
- * configured key is scrubbed from the display fields (title, indexer), and
- * an info link carrying it — in any percent-encoding layer — becomes null,
- * so the cache and every wire view downstream hold no key. */
+ * configured key is scrubbed from the display fields (title, indexer)
+ * across every decode layer, and an info link carrying it in any layer
+ * becomes null, so the cache and every wire view downstream hold no key. */
 export function normalizeRelease(
   row: unknown,
   apiKey: string,
@@ -221,10 +241,11 @@ export function normalizeRelease(
   return {
     key: releaseKeyOf(indexerId, guid),
     // Display fields reach the cache, the wire views and the stored
-    // release_requests rows, so the configured key never survives in them:
-    // redactSecret removes it whole or in pieces of 8+ characters.
-    title: redactSecret(title, apiKey),
-    indexer: redactSecret(asString(dto.indexer) ?? "", apiKey),
+    // release_requests rows, so the configured key never survives in them
+    // in any decode layer: whole, in pieces of 8+ characters, or hidden
+    // behind percent-encoding.
+    title: scrubDisplay(title, apiKey),
+    indexer: scrubDisplay(asString(dto.indexer) ?? "", apiKey),
     size: count(dto.size),
     seeders: count(dto.seeders),
     leechers: count(dto.leechers),

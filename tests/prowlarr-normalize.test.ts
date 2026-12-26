@@ -14,7 +14,7 @@ import {
   validQuery,
   type ProwlarrRelease,
 } from "../src/server/prowlarr.ts";
-import { REDACTED, redactSecret } from "../src/lib/redact.ts";
+import { REDACTED, secretSpans } from "../src/lib/redact.ts";
 
 const API_KEY = "prowlarr-key-0123456789abcdef0123456789abcdef";
 
@@ -68,16 +68,23 @@ const leakyValue = fc.oneof(
 const benign = fc
   .string({ maxLength: 60 })
   .filter((s) => !s.toLowerCase().includes("apikey=") && !s.includes(API_KEY));
-// The key spliced into any string, raw or as an apikey query, at an
-// arbitrary offset: the shapes an echoing indexer would put in a display
-// field (VELV-406: the old generator filtered these out, so the no-key
-// assertions never bit).
+// The key percent-encoded in 6-char fragments: no contiguous run of it
+// survives in the raw field, so only a decode-aware scrub can see it
+// (send-back finding on VELV-406).
+const encodedFragments = (API_KEY.match(/.{1,6}/g) ?? []).map(pct).join("");
+// The key spliced into any string — raw, as an apikey query, or encoded in
+// fragments — at an arbitrary offset: the shapes an echoing indexer would
+// put in a display field (VELV-406: the old generator filtered these out,
+// so the no-key assertions never bit).
 const keyCarrying = fc
-  .tuple(fc.string({ maxLength: 40 }), fc.nat(48), fc.nat(2))
+  .tuple(fc.string({ maxLength: 40 }), fc.nat(48), fc.nat(3))
   .map(([carrier, at, shape]) => {
-    const needle = [API_KEY, `apikey=${API_KEY}`, `x?apikey=${API_KEY}`][
-      shape
-    ]!;
+    const needle = [
+      API_KEY,
+      `apikey=${API_KEY}`,
+      `x?apikey=${API_KEY}`,
+      encodedFragments,
+    ][shape]!;
     const i = at % (carrier.length + 1);
     return carrier.slice(0, i) + needle + carrier.slice(i);
   });
@@ -153,12 +160,20 @@ test("property: normalizeRelease puts only the scrubbed view on the wire, whatev
         if (release === null) return;
         const view = releaseView(release);
         assert.deepEqual(Object.keys(view).sort(), RELEASE_VIEW_KEYS);
-        // title and indexer cross verbatim except the configured key, which
-        // redactSecret removes — whole, or in pieces of 8+ characters
-        // (VELV-406). A redacted title may keep the literal text "apikey=";
-        // only the secret must go.
-        assert.equal(view.title, redactSecret(row.title, API_KEY));
-        assert.equal(view.indexer, redactSecret(row.indexer, API_KEY));
+        // No decode layer of any view field carries the key whole or in a
+        // piece of 8+ characters — raw, percent-encoded, or hidden behind a
+        // malformed escape (VELV-406 and its send-backs). The oracle walks
+        // the layers itself; it does not reuse the scrub helper.
+        for (const [field, value] of Object.entries(view)) {
+          if (typeof value !== "string") continue;
+          for (const form of decodedForms(value)) {
+            assert.equal(
+              secretSpans(form, API_KEY).length,
+              0,
+              `view.${field} carries key material: ${form}`,
+            );
+          }
+        }
         for (const [field, value] of Object.entries(view)) {
           if (field === "title" || field === "indexer") continue;
           if (typeof value !== "string") continue;
@@ -167,25 +182,16 @@ test("property: normalizeRelease puts only the scrubbed view on the wire, whatev
             false,
             `view.${field} carries an apikey query`,
           );
-          assert.equal(
-            value.includes(API_KEY),
-            false,
-            `view.${field} carries the API key`,
-          );
         }
-        // An info link may not carry the key behind any percent-encoding
-        // layer: the link is refused (null) rather than rewritten.
+        // An info link may not carry an apikey query behind any
+        // percent-encoding layer: the link is refused (null) rather than
+        // rewritten.
         if (view.infoUrl !== null) {
           for (const form of decodedForms(view.infoUrl)) {
             assert.equal(
               form.toLowerCase().includes("apikey="),
               false,
               "view.infoUrl carries an apikey query behind percent-encoding",
-            );
-            assert.equal(
-              form.includes(API_KEY),
-              false,
-              "view.infoUrl carries the API key behind percent-encoding",
             );
           }
         }
@@ -298,6 +304,57 @@ test("a malformed escape cannot stop the infoUrl key walk", () => {
   );
 });
 
+test("a display field carrying the key in encoded fragments is scrubbed", () => {
+  // Send-back finding (diff-security-review on VELV-406, MEDIUM 0.85):
+  // redactSecret matches contiguous runs only, so a title or indexer
+  // carrying the key percent-encoded in short fragments kept the encoded
+  // key in the cache, the view and the stored rows. The scrub now walks
+  // the same decode layers the infoUrl guard walks. A benign field with
+  // escapes but no key must still cross byte-for-byte.
+  const encoded = (API_KEY.match(/.{1,6}/g) ?? []).map(pct).join("");
+  const release = normalizeRelease(
+    {
+      guid: "guid-fragment-regression",
+      title: `Great.Release.${encoded} [2026]`,
+      indexer: `Indexer ${encoded}`,
+      indexerId: 7,
+      protocol: "torrent",
+      downloadUrl: "https://h.example.test/dl/3",
+    },
+    API_KEY,
+  );
+  assert.ok(release, "the row itself still normalizes");
+  const view = releaseView(release);
+  assert.equal(view.title, "Great.Release.[redacted] [2026]");
+  assert.equal(view.indexer, "Indexer [redacted]");
+  for (const [field, value] of Object.entries(view)) {
+    if (typeof value !== "string") continue;
+    for (const form of decodedForms(value)) {
+      assert.equal(
+        secretSpans(form, API_KEY).length,
+        0,
+        `view.${field} carries key material: ${form}`,
+      );
+    }
+  }
+  const benign = normalizeRelease(
+    {
+      guid: "guid-fragment-benign",
+      title: "Odd %25 Title 100%25 off",
+      indexer: "FixtureIndexer",
+      indexerId: 7,
+      protocol: "torrent",
+      downloadUrl: "https://h.example.test/dl/4",
+    },
+    API_KEY,
+  );
+  assert.equal(
+    benign?.title,
+    "Odd %25 Title 100%25 off",
+    "a field no decode layer of which carries the key crosses verbatim",
+  );
+});
+
 test("property: a release with only a magnet URL still normalizes for a grab", () => {
   // Oracle: grab-ability needs one usable URL — a magnet alone must keep
   // the row, with the absent download URL stored as null and the private
@@ -312,7 +369,11 @@ test("property: a release with only a magnet URL still normalizes for a grab", (
     .filter((s) => s.trim().length > 0);
   const title = fc
     .string({ minLength: 1, maxLength: 120 })
-    .filter((s) => s.trim().length > 0);
+    .filter(
+      (s) =>
+        s.trim().length > 0 &&
+        decodedForms(s).every((f) => secretSpans(f, API_KEY).length === 0),
+    );
   fc.assert(
     fc.property(
       guid,
@@ -340,7 +401,7 @@ test("property: a release with only a magnet URL still normalizes for a grab", (
         assert.equal(release.magnetUrl, magnetUrl);
         assert.equal(release.guid, guid);
         assert.equal(release.indexerId, indexerId);
-        assert.equal(release.title, redactSecret(title, API_KEY));
+        assert.equal(release.title, title);
         assert.equal(release.protocol, protocol);
         assert.equal(release.publishDate, null, "an absent date reads as null");
         assert.match(release.key, /^[0-9a-f]{32}$/);

@@ -866,10 +866,18 @@ test("a search row that echoes the Prowlarr key serves it nowhere", async () => 
       // the key behind "%61pikey%3D" after a "%FF".
       infoUrl: `${origin}/info/echo?x=%FF&%61pikey%3D${pct(PW_KEY)}`,
     }),
+    row({
+      guid: "echo-key-fragments",
+      // The key percent-encoded in 6-char fragments: no contiguous run of
+      // it survives in the raw title, so only a decode-aware scrub sees it.
+      title: `Echo release ${(PW_KEY.match(/.{1,6}/g) ?? [])
+        .map(pct)
+        .join("")}`,
+    }),
   ];
   const { status, body, text } = await searchViaRoute("Echo release");
   assert.equal(status, 200);
-  assert.equal(body.releases.length, 2);
+  assert.equal(body.releases.length, 3);
   const served = body.releases[0]!;
   assert.equal(served.title, `Echo release x?apikey=${REDACTED}`);
   assert.equal(served.indexer, REDACTED);
@@ -882,6 +890,12 @@ test("a search row that echoes the Prowlarr key serves it nowhere", async () => 
     body.releases[1]!.infoUrl,
     null,
     "a malformed-escape key link is refused",
+  );
+  const servedFragments = body.releases[2]!;
+  assert.equal(
+    servedFragments.title,
+    "Echo release [redacted]",
+    "a fragment-encoded key title serves redacted",
   );
   const filed = await fileRelease(served.key);
   assert.equal(filed.request.title, `Echo release x?apikey=${REDACTED}`);
