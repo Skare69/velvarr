@@ -1,11 +1,21 @@
-import { type AuthContext, json } from "../admission.ts";
+import { type AuthContext, chargeRateBudget, json } from "../admission.ts";
 import { readJson, requireId } from "../parse.ts";
 import { AppError } from "../../../../server/http.ts";
+import { isArtworkWidth } from "../../../../server/providers.ts";
+import {
+  releaseImage,
+  releaseImageSource,
+} from "../../../../server/release-images.ts";
 import {
   prowlarrConfigured,
   searchReleases,
   validQuery,
 } from "../../../../server/prowlarr.ts";
+import {
+  ARTWORK_VARIANT,
+  type ArtworkWidth,
+} from "../../../../lib/contracts.ts";
+import { imageResponse } from "./library.ts";
 import { releasePushReady } from "../../../../server/whisparr.ts";
 import { transmissionConfigured } from "../../../../server/transmission.ts";
 import { clearPosterlessVerdicts } from "../../../../server/release-match.ts";
@@ -123,6 +133,74 @@ export async function checkReleaseRequestRoute(
 
 import type { RouteDef } from "../admission.ts";
 
+// Same-origin screenshot bytes for a Discover rail tile's screenshot tier
+// (VELV-430): the ref is the opaque path the shelf handed out, the source
+// bytes are cached in server memory for a day, and an optional `w`
+// (200|400|600) answers a resized WebP variant from the on-disk store with
+// an immutable content-addressed ETag — the same treatment as catalogImage.
+// A page load fires one request per tile, so the dispatch charge is skipped
+// and the artwork lane is charged per upstream miss instead. The browser
+// never learns a third-party host: a malformed ref is a 400 and a ref the
+// server did not hand out (or whose topic left the cache) is a 404.
+export async function releaseImageRoute(
+  ctx: AuthContext,
+  request: Request,
+  params: Record<string, string>,
+): Promise<Response> {
+  const ref = params.ref;
+  if (ref === undefined || !/^[1-9]\d{0,8}-\d$/.test(ref)) {
+    throw new AppError(400, "invalid_field", "Invalid ref.");
+  }
+  const rawWidth = new URL(request.url).searchParams.get("w");
+  let width: ArtworkWidth | undefined;
+  if (rawWidth !== null) {
+    const parsed = /^\d+$/.test(rawWidth) ? Number(rawWidth) : Number.NaN;
+    if (!isArtworkWidth(parsed)) {
+      throw new AppError(400, "invalid_query", "Invalid w.");
+    }
+    width = parsed;
+  }
+  let served: {
+    bytes: Uint8Array;
+    contentType: string;
+    hash?: string;
+    isVariant?: boolean;
+  };
+  if (width === undefined) {
+    served = await releaseImageSource(ref, () =>
+      chargeRateBudget(ctx.account.id, "artwork"),
+    );
+  } else {
+    served = await releaseImage(ref, width, () =>
+      chargeRateBudget(ctx.account.id, "artwork"),
+    );
+  }
+  // A stored variant is content-addressed (<hash>-<w>c.webp): its name is
+  // the ETag and the marker moves with the bytes (VELV-207), so the copy is
+  // immutable. A source passthrough keeps per-fetch revalidation.
+  const variantEtag =
+    served.isVariant === true &&
+    served.hash !== undefined &&
+    width !== undefined
+      ? `"${served.hash}-${width}${ARTWORK_VARIANT}"`
+      : undefined;
+  const response = imageResponse(
+    { bytes: served.bytes, contentType: served.contentType },
+    request,
+    variantEtag === undefined ? 604800 : 31_536_000,
+    variantEtag,
+  );
+  if (response.status === 304) return response;
+  // The sandbox treatment catalogImage gives provider art: nothing here is
+  // trusted markup, so a hostile image has nothing to execute against.
+  response.headers.set(
+    "content-security-policy",
+    "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+  );
+  response.headers.set("content-disposition", "attachment");
+  return response;
+}
+
 export const routes: RouteDef[] = [
   {
     method: "GET",
@@ -139,6 +217,16 @@ export const routes: RouteDef[] = [
     segments: ["releases", "match-refresh"],
     auth: "session",
     run: async () => json({ dropped: clearPosterlessVerdicts() }),
+    // Screenshot tier bytes: a page load fires one per tile and the bytes
+    // are cached server-side, so the dispatch charge is skipped — the
+    // handler charges the account's artwork lane on an upstream cache miss
+    // (releaseImage/releaseImageSource's onMiss) exactly like the catalog
+    // artwork proxy.
+    method: "GET",
+    segments: ["releases", "image", ":ref"],
+    auth: "session",
+    exemptFromBudget: true,
+    run: (ctx, request, params) => releaseImageRoute(ctx, request, params),
   },
   {
     method: "GET",

@@ -630,8 +630,8 @@
 /* ---------- Releases rail (PornoLab) ---------- */
 
 /* One compact tile per Prowlarr release: the art frame degrades honestly
-   (catalog poster → plain text), and the info block, actions, and note wrap
-   under every variant. */
+   (catalog poster → topic screenshot → plain text), and the info block,
+   actions, and note wrap under every variant. */
 
 .discovery-tile-release {
   display: flex;
@@ -640,9 +640,11 @@
   gap: 0.5rem;
 }
 
-/* Shared 2:3 frame for the poster link and the plain-text fallback. */
+/* Shared 2:3 frame for the poster link, the screenshot frame, and the
+   plain-text fallback. */
 .discovery-release-art,
 .discovery-release-plain {
+  position: relative;
   display: block;
   width: 100%;
   aspect-ratio: 2 / 3;
@@ -656,6 +658,22 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+/* The "Screenshot" chip: a small dark scrim at the frame's bottom-left, so
+   the label rides the art without taking the click from it. */
+.discovery-release-art-tag {
+  position: absolute;
+  bottom: 6px;
+  left: 6px;
+  padding: 0.125rem 0.375rem;
+  border: 1px solid var(--color-edge);
+  border-radius: 5px;
+  background: color-mix(in oklab, var(--color-canvas) 78%, transparent);
+  color: var(--color-ink);
+  font-size: 0.6875rem;
+  line-height: 1.2;
+  pointer-events: none;
 }
 
 .discovery-release-plain {

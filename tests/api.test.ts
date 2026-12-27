@@ -39,7 +39,11 @@ import {
   catalogImageUrl,
   normalizeFacetName,
 } from "../src/lib/contracts.ts";
-import type { IntegrationConfig, ProviderCheck } from "../src/lib/contracts.ts";
+import type {
+  Account,
+  IntegrationConfig,
+  ProviderCheck,
+} from "../src/lib/contracts.ts";
 import type {
   DuplicateMoviesResponse,
   RateLimitsSnapshot,
@@ -78,7 +82,10 @@ import { resetUpdateCache } from "../src/server/update.ts";
 import { resetLoginBuckets } from "../src/server/security.ts";
 import { AppError } from "../src/server/http.ts";
 import { REQUEST_PAGE_MAX, REQUEST_PAGE_SIZE } from "../src/lib/decisions.ts";
-import type { RouteDef } from "../src/app/api/[...path]/admission.ts";
+import type {
+  AuthContext,
+  RouteDef,
+} from "../src/app/api/[...path]/admission.ts";
 import {
   ARTWORK_BURST,
   PRELOAD_BURST,
@@ -93,7 +100,7 @@ import {
 import { routes as catalogRoutes } from "../src/app/api/[...path]/routes/catalog.ts";
 import { BULK_SCAN_PAGES } from "../src/app/api/[...path]/routes/requests.ts";
 import { routeTable } from "../src/app/api/[...path]/registry.ts";
-import { allowArtworkFixture } from "./fixture.ts";
+import { allowArtworkFixture, appError } from "./fixture.ts";
 import fc from "fast-check";
 import { BODY_LIMIT_BYTES, readJson } from "../src/app/api/[...path]/parse.ts";
 
@@ -20294,3 +20301,137 @@ for (const scenario of [
     }
   });
 }
+
+// --- release screenshot bytes: /api/releases/image/:ref (VELV-430) ----------
+// The topic cache is primed through the release-images test seams, so every
+// byte this route serves in these tests came from this process, never the
+// network. The module import stays inside the tests: the env block above the
+// fixture servers must exist before any release-images src module loads.
+
+test("release image route: malformed refs and widths are 400s, unknown refs 404", async () => {
+  await boot();
+  resetRateBuckets();
+  const owner = await loginAs("owner");
+  // Refs that fail ^[1-9]\d{0,8}-\d$ are invalid fields. "../2" rides as one
+  // percent-encoded segment: dispatch splits the path before decoding, so
+  // the handler's ref guard sees it, not the URL normalizer.
+  for (const ref of ["abc", "1-99", "0123456789-0", "%2E%2E%2F2"]) {
+    const bad = await errorShape(
+      await call("GET", `/api/releases/image/${ref}`, { cookie: owner }),
+    );
+    assert.equal(bad.code, "invalid_field", ref);
+  }
+  // An empty ref cannot ride a URL path (dispatch filters empty segments),
+  // so it goes straight to the handler: same guard, same 400.
+  const releasesRoutes =
+    (await import("../src/app/api/[...path]/routes/releases.ts")) as {
+      releaseImageRoute: (
+        ctx: AuthContext,
+        request: Request,
+        params: Record<string, string>,
+      ) => Promise<Response>;
+    };
+  const storage = await import("../src/server/storage.ts");
+  const config = await getConfig();
+  assert.ok(config !== null, "the fixture server leaves a config behind");
+  const ctx: AuthContext = {
+    config,
+    account: storage.getAccount(OWNER_ID) as Account,
+    token: "jf-owner",
+    rawSessionToken: "session-owner",
+  };
+  await assert.rejects(
+    releasesRoutes.releaseImageRoute(
+      ctx,
+      new Request(`${ORIGIN}/api/releases/image/?w=200`),
+      { ref: "" },
+    ),
+    appError(400, "invalid_field"),
+  );
+
+  // A well-formed ref with a width off the 200|400|600 ladder is a bad query.
+  const badWidth = await errorShape(
+    await call("GET", "/api/releases/image/77-0?w=1337", { cookie: owner }),
+  );
+  assert.equal(badWidth.code, "invalid_query");
+
+  // A ref the server never handed out is the stock not-found shape.
+  const unknown = await errorShape(
+    await call("GET", "/api/releases/image/999999999-0", { cookie: owner }),
+  );
+  assert.equal(unknown.code, "not_found");
+  assert.ok(unknown.message.length > 0);
+});
+
+test("release image route: a cached screenshot serves variant bytes once, sandboxed and immutable", async () => {
+  await boot();
+  resetRateBuckets();
+  const owner = await loginAs("owner");
+  const images = await import("../src/server/release-images.ts");
+  const png = new Uint8Array(
+    await sharp({
+      create: {
+        width: 600,
+        height: 400,
+        channels: 3,
+        background: { r: 40, g: 90, b: 20 },
+      },
+    })
+      .png()
+      .toBuffer(),
+  );
+  const pageBytes = new TextEncoder().encode(
+    `<html><body>` +
+      `<div class="post_body"><var class="postImg" title="https://img.example/s/shot.png"></var></div>` +
+      `<div class="post_body">a reply keeps <var class="postImg" title="https://img.example/reply.jpg"></var></div>` +
+      `</body></html>`,
+  );
+  let imageFetches = 0;
+  images.setTransportForTest(async (url) => {
+    if (url === "https://pornolab.net/forum/viewtopic.php?t=555") {
+      return { bytes: pageBytes, contentType: "text/html" };
+    }
+    imageFetches += 1;
+    return { bytes: png, contentType: "image/png" };
+  });
+  images.resetImageCaches();
+  try {
+    await images.loadTopicImages(
+      "https://pornolab.net/forum/viewtopic.php?t=555",
+    );
+    const ok = await call("GET", "/api/releases/image/555-0?w=200", {
+      cookie: owner,
+    });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get("content-type"), "image/webp");
+    assert.equal(
+      ok.headers.get("content-security-policy"),
+      "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    );
+    assert.equal(ok.headers.get("content-disposition"), "attachment");
+    assert.equal(
+      ok.headers.get("cache-control"),
+      "private, max-age=31536000, immutable",
+    );
+    const etag = ok.headers.get("etag");
+    assert.match(etag ?? "", /^"[0-9a-f]{64}-200c"$/);
+    const body = new Uint8Array(await ok.arrayBuffer());
+    assert.ok(body.length > 0);
+    assert.notDeepEqual(
+      body,
+      png,
+      "the variant is a resized copy, not the source",
+    );
+
+    // The second identical ask answers from the stored variant: the upstream
+    // image was fetched once across both asks.
+    const again = await call("GET", "/api/releases/image/555-0?w=200", {
+      cookie: owner,
+    });
+    assert.equal(again.status, 200);
+    assert.equal(imageFetches, 1, "one upstream image fetch across both asks");
+  } finally {
+    images.setTransportForTest(undefined);
+    images.resetImageCaches();
+  }
+});

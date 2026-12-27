@@ -29,6 +29,7 @@ import {
 } from "../lib/image-retry.ts";
 import {
   RELEASE_ACTIVE_STATUSES,
+  releaseArtTier,
   type ReleaseRequestList,
   type ReleaseRequestStatus,
   type ReleaseRequestView,
@@ -529,8 +530,10 @@ function ReleaseTileImage({
 }
 
 /** One tile's art frame, honest by construction: a catalog poster only when
- * the release matched a title, and plain text when there is nothing to
- * show. */
+ * the release matched a title with a real poster URL, the release's own
+ * cached topic screenshot under a "Screenshot" label when there is none,
+ * and plain text when there is nothing to show. releaseArtTier owns the
+ * decision; this only renders the tier it names. */
 function ReleaseTileArt({
   tile,
   onOpen,
@@ -539,7 +542,10 @@ function ReleaseTileArt({
   onOpen: (r: CatalogReference) => void;
 }) {
   const { release, match } = tile;
-  if (match) {
+  const tier = releaseArtTier(tile);
+  // A match with an empty imageUrl falls through to a lower tier, so the
+  // match frame renders only when a real poster sits behind it.
+  if (tier === "poster" && match !== undefined) {
     return (
       <a
         href={detailHref(match.reference)}
@@ -555,6 +561,46 @@ function ReleaseTileArt({
           className="discovery-release-poster"
         />
       </a>
+    );
+  }
+  if (tier === "screenshot") {
+    const shot = tile.screenshot;
+    const art = (
+      <>
+        <ItemImage
+          name={release.title}
+          src={shot ? `${shot}?w=400` : undefined}
+          srcSet={
+            shot
+              ? `${shot}?w=200 200w, ${shot}?w=400 400w, ${shot}?w=600 600w`
+              : undefined
+          }
+          sizes="160px"
+          className="discovery-release-poster"
+        />
+        <span className="discovery-release-art-tag">Screenshot</span>
+      </>
+    );
+    // The screenshot links to the release's own topic; without a topic URL
+    // the frame stays a labelled image, not a link to nowhere.
+    return release.infoUrl !== null ? (
+      <a
+        href={release.infoUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="discovery-release-art"
+        aria-label={`${release.title}; open the PornoLab topic`}
+      >
+        {art}
+      </a>
+    ) : (
+      <div
+        className="discovery-release-art"
+        role="img"
+        aria-label={`${release.title}; screenshot`}
+      >
+        {art}
+      </div>
     );
   }
   return (
@@ -575,7 +621,8 @@ function ReleaseTileCard({
   grab: ReleaseGrab;
   onOpen: (r: CatalogReference) => void;
 }) {
-  const { release, match } = tile;
+  const { release } = tile;
+  const tier = releaseArtTier(tile);
   const request = grab.own.get(release.key) ?? null;
   // This tile's slice of the shared flow: busy only while its own flight
   // runs, failed only when its own submit or check failed.
@@ -619,8 +666,9 @@ function ReleaseTileCard({
       <ReleaseTileArt tile={tile} onOpen={onOpen} />
       <div className="discovery-release-info">
         {/* The plain tile already shows the title in its frame; the poster
-            frame repeats it here, where the full text sits in the attr. */}
-        {match !== undefined && (
+            and screenshot frames repeat it here, where the full text sits
+            in the attr. */}
+        {tier !== "text" && (
           <span className="discovery-release-name" title={release.title}>
             {release.title}
           </span>

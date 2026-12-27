@@ -45,6 +45,12 @@ import {
   type CatalogSearchPage,
   type CatalogSearchQuery,
 } from "./providers.ts";
+import {
+  imageRef,
+  peekTopic,
+  scheduleTopicImages,
+  topicId,
+} from "./release-images.ts";
 import { RELEASE_CAP, latestPornolab } from "./prowlarr.ts";
 import { transmissionConfigured } from "./transmission.ts";
 import { releasePushReady } from "./whisparr.ts";
@@ -914,8 +920,15 @@ async function releaseVerdicts(
 }
 
 /** Builds the release tiles for one rail load: a strict match shows its
- * poster; everything else stays plain text, and a match the account hides
- * through personal hidden tags leaves no trace. Tiles carry the wire
+ * poster; a settled tile without poster art gains the release's own topic
+ * screenshot when the cache holds one, and everything else stays plain
+ * text. A match the account hides through personal hidden tags leaves no
+ * trace: the hidden filter runs before the screenshot schedule, so a hidden
+ * match never suppresses a screenshot. The poster-less tiles' topics are
+ * scheduled in the background (never awaited); `imagePending` counts those
+ * same tiles whose topic read is not fresh-cached (a failed read is fresh
+ * under the short miss TTL, so it is not pending), and each tile carries
+ * `screenshot` only when the cache holds an image. Tiles carry the wire
  * ReleaseView only. `posterErrors` unions the providers that failed across
  * the settled verdicts that ended without a candidate — a tile that got
  * its poster never reads as a failure, even when a provider threw before
@@ -926,15 +939,36 @@ export async function releaseTiles(
 ): Promise<{
   items: ReleaseTile[];
   pending: number;
+  imagePending: number;
   posterErrors: CatalogProvider[];
 }> {
   const { verdicts, pending } = await releaseVerdicts(releases, PORNOLAB_EAGER);
   const hidden = hiddenTitleMatcher(hiddenTags);
-  const items: ReleaseTile[] = releases.map((release, index) => {
-    const match = verdicts[index]?.match ?? null;
-    if (match !== null && !hidden(match)) return { release, match };
-    return { release };
-  });
+  const items: ReleaseTile[] = [];
+  const topicUrls: (string | null)[] = [];
+  let imagePending = 0;
+  for (const [index, release] of releases.entries()) {
+    const verdict = verdicts[index];
+    const match = verdict?.match ?? null;
+    const tile: ReleaseTile =
+      match !== null && !hidden(match) ? { release, match } : { release };
+    items.push(tile);
+    // Screenshot tier, decided after the hidden filter: only a settled
+    // verdict that left the tile without poster art schedules its topic.
+    if (verdict === undefined) continue;
+    if (tile.match !== undefined && !!tile.match.imageUrl) continue;
+    const id = topicId(release.infoUrl);
+    if (id === null) continue;
+    topicUrls.push(release.infoUrl);
+    // undefined = read unfinished (pending); null = fresh failed or
+    // image-less read — the tile stays text, its ref would 404, so no
+    // screenshot is stamped and it is not pending either.
+    const first = peekTopic(id);
+    if (first === undefined) imagePending += 1;
+    else if (first !== null)
+      tile.screenshot = `/api/releases/image/${imageRef(id)}`;
+  }
+  scheduleTopicImages(topicUrls);
   const failed = new Set<CatalogProvider>();
   for (let index = 0; index < verdicts.length; index += 1) {
     const verdict = verdicts[index];
@@ -949,20 +983,21 @@ export async function releaseTiles(
   const posterErrors = (["tpdb", "stashdb"] as const).filter((provider) =>
     failed.has(provider),
   );
-  return { items, pending, posterErrors };
+  return { items, pending, imagePending, posterErrors };
 }
 
 /** Builds the PornoLab Discover shelf from Prowlarr's newest releases:
  * null when Prowlarr returned none, otherwise the shelf base with matched
- * tiles and the grab readiness (Whisparr delivery). Throws propagate — the
- * route catches and names the outage. */
+ * tiles and the grab readiness (Whisparr delivery). `imagePending` rides
+ * along only while screenshot reads are outstanding. Throws propagate —
+ * the route catches and names the outage. */
 export async function pornolabShelf(
   config: IntegrationConfig,
   hiddenTags: CatalogTagSelection[],
 ): Promise<Shelf | null> {
   const { releases } = await latestPornolab(config);
   if (releases.length === 0) return null;
-  const { items, pending, posterErrors } = await releaseTiles(
+  const { items, pending, imagePending, posterErrors } = await releaseTiles(
     releases.slice(0, RELEASE_CAP),
     hiddenTags,
   );
@@ -970,6 +1005,7 @@ export async function pornolabShelf(
     ...PORNOLAB_SHELF_BASE,
     items,
     pending,
+    ...(imagePending > 0 ? { imagePending } : {}),
     ...(posterErrors.length > 0 ? { posterErrors } : {}),
     // Either target enables grabs, as the releases route computes it:
     // Transmission takes every grab when it is configured, otherwise

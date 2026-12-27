@@ -2,6 +2,7 @@
 // lifecycle (VELV-378). A release is one Prowlarr search result. The browser
 // sees only the opaque `key`: the download URL and the guid stay on the
 // server, because Prowlarr's download links carry its API key.
+import type { ReleaseTile } from "../lib/contracts.ts";
 
 /** The full release-request lifecycle, in lifecycle order. Storage's status
  * CHECK, the hold indexes, and every listing read agree on these nine. */
@@ -115,3 +116,19 @@ export type ReleaseRequestList = {
   requests: ReleaseRequestView[];
   pendingApprovals: number;
 };
+
+/** One Discover rail tile's art tier. The ladder is poster → screenshot →
+ * text: a settled match with a real poster wins, else the release's own
+ * cached topic screenshot, else the plain-text tile. */
+export type ReleaseArtTier = "poster" | "screenshot" | "text";
+
+/** The pure art decision for one Discover rail tile, shared by the renderer
+ * and the tier tests. A match whose `imageUrl` is empty or absent carries
+ * no art and falls through — it never renders the match frame. */
+export function releaseArtTier(tile: ReleaseTile): ReleaseArtTier {
+  const poster = tile.match?.imageUrl;
+  if (poster !== undefined && poster !== "") return "poster";
+  const shot = tile.screenshot;
+  if (shot !== undefined && shot !== "") return "screenshot";
+  return "text";
+}

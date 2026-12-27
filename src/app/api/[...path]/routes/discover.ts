@@ -950,13 +950,14 @@ export async function pornolabSearch(
   const query = validQuery(new URL(request.url).searchParams.get("q"));
   const { releases } = await searchPornolab(ctx.config, query);
   const { hiddenTags } = getContentPreferences(ctx.account.id);
-  const { items, pending, posterErrors } = await releaseTiles(
+  const { items, pending, imagePending, posterErrors } = await releaseTiles(
     releases,
     hiddenTags,
   );
   return json({
     query,
     items,
+    ...(imagePending > 0 ? { imagePending } : {}),
     ...(posterErrors.length > 0 ? { posterErrors } : {}),
     // Either target enables grabs, as the releases route computes it.
     grabEnabled:

@@ -727,6 +727,9 @@ export interface Shelf {
   /** Releases shelf only: tiles whose poster lookup has not finished. The
    * rail asks again shortly while this is above zero. */
   pending?: number;
+  /** Releases shelf only: tiles whose screenshot lookup has not finished;
+   * the rail asks again shortly while this is above zero. */
+  imagePending?: number;
   /** Releases shelf only: providers whose poster lookups failed for this
    * rail's tiles (rate limit, bad key, outage). Some tiles may show no
    * poster because of it; absent when every lookup answered. */
@@ -755,17 +758,27 @@ export type ShelfItems =
 export type ReleaseTile = {
   release: ReleaseView;
   match?: CatalogDetail;
+  /** This release's own first PornoLab topic screenshot, served same-origin
+   * through `/api/releases/image/<ref>`. Set only for tiles rendering the
+   * screenshot tier — a settled verdict with no poster art and a cached
+   * topic image; absent while the topic read is unfinished, for topics
+   * without images, and whenever the poster tier renders. Never a
+   * third-party URL. */
+  screenshot?: string;
 };
 
 /** GET /api/discover/pornolab?q= : a search scoped to the PornoLab rail's
  * one indexer. Same tiles as the rail, newest first; `pending` counts tiles
- * whose poster lookup has not finished, `posterErrors` names the providers
- * whose lookups failed (absent when every lookup answered). */
+ * whose poster lookup has not finished, `imagePending` tiles whose
+ * screenshot lookup has not finished (absent when none), `posterErrors`
+ * names the providers whose lookups failed (absent when every lookup
+ * answered). */
 export type PornolabSearchResponse = {
   query: string;
   items: ReleaseTile[];
   grabEnabled: boolean;
   pending: number;
+  imagePending?: number;
   posterErrors?: CatalogProvider[];
 };
 /** POST /api/releases/match-refresh : drops the PornoLab rail's cached

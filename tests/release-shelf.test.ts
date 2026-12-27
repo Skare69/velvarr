@@ -40,6 +40,7 @@ process.env.STASHDB_API_KEY = "stashdb-fixture-key-0001";
 const storage = await import("../src/server/storage.ts");
 const prowlarr = await import("../src/server/prowlarr.ts");
 const rm = await import("../src/server/release-match.ts");
+const images = await import("../src/server/release-images.ts");
 const discover = await import("../src/app/api/[...path]/routes/discover.ts");
 const { appError, sendJson, startFixture } = await import("./fixture.ts");
 
@@ -1450,4 +1451,265 @@ test("property: the PornoLab matcher picks only an enabled /pornolab/i name", ()
       assert.equal(picked, eligible[0]!.id);
     }),
   );
+});
+
+// --- the screenshot tier (VELV-430): the release's own topic art ------------
+
+const ptopic = (id: number) =>
+  `https://pornolab.net/forum/viewtopic.php?t=${id}`;
+/** A view() whose infoUrl is a real PornoLab topic: the shape the screenshot
+ * schedule reads. The id is chosen per test, so no two cases share a cache
+ * entry even if resetImageCaches were missed. */
+const pview = (n: number, id: number) => ({
+  ...view(n, post(n)),
+  infoUrl: ptopic(id),
+});
+const shotPage = (imgUrl: string): Uint8Array =>
+  new TextEncoder().encode(
+    `<html><body>` +
+      `<div class="post_body"><var class="postImg" title="${imgUrl}"></var></div>` +
+      `<div class="post_body">a reply keeps <var class="postImg" title="https://img.example/reply.jpg"></var></div>` +
+      `</body></html>`,
+  );
+const noArtSearch = async (q: CatalogSearchQuery) => searchPage([], q);
+
+test("a poster-less tile gains its topic screenshot once the background read lands", async () => {
+  resetUpstream();
+  images.setPageSpacingForTest(0);
+  images.resetImageCaches();
+  images.setTransportForTest(async (url) => {
+    if (url === ptopic(401)) {
+      return {
+        bytes: shotPage("https://img.example/scene-401.jpg"),
+        contentType: "text/html",
+      };
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  rm.setCatalogSearchForTest(noArtSearch);
+  try {
+    const first = await rm.releaseTiles([pview(1, 401)], []);
+    assert.equal(first.items[0]?.match, undefined);
+    assert.equal(
+      first.items[0]?.screenshot,
+      undefined,
+      "absent while the read is outstanding",
+    );
+    assert.equal(first.imagePending, 1);
+    // Joins the read the rail build scheduled — condition-driven, no timer.
+    await images.loadTopicImages(ptopic(401));
+    const second = await rm.releaseTiles([pview(1, 401)], []);
+    assert.equal(second.items[0]?.screenshot, "/api/releases/image/401-0");
+    assert.equal(second.imagePending, 0);
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+    images.setTransportForTest(undefined);
+    images.resetImageCaches();
+  }
+});
+
+test("an unfinished topic read counts as imagePending and stamps nothing", async () => {
+  resetUpstream();
+  images.setPageSpacingForTest(0);
+  images.resetImageCaches();
+  const gate = Promise.withResolvers<void>();
+  let pageFetches = 0;
+  images.setTransportForTest(async (url) => {
+    if (url === ptopic(402)) {
+      pageFetches += 1;
+      await gate.promise;
+      return {
+        bytes: shotPage("https://img.example/scene-402.jpg"),
+        contentType: "text/html",
+      };
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  rm.setCatalogSearchForTest(noArtSearch);
+  try {
+    const whileUnread = await rm.releaseTiles([pview(1, 402)], []);
+    assert.equal(whileUnread.items[0]?.screenshot, undefined);
+    assert.equal(whileUnread.imagePending, 1);
+    // Still in flight on the next load: queued or in flight both count as
+    // pending, and the load shares the read instead of restarting it.
+    const stillUnread = await rm.releaseTiles([pview(1, 402)], []);
+    assert.equal(stillUnread.imagePending, 1);
+    assert.equal(pageFetches, 1, "the in-flight read is shared, not restarted");
+    gate.resolve();
+    await images.loadTopicImages(ptopic(402));
+    const landed = await rm.releaseTiles([pview(1, 402)], []);
+    assert.equal(landed.items[0]?.screenshot, "/api/releases/image/402-0");
+    assert.equal(landed.imagePending, 0);
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+    images.setTransportForTest(undefined);
+    images.resetImageCaches();
+  }
+});
+
+test("a cached screenshot loses to a poster and wins over an empty imageUrl", async () => {
+  resetUpstream();
+  images.setPageSpacingForTest(0);
+  images.resetImageCaches();
+  images.setTransportForTest(async (url) => {
+    if (url === ptopic(403) || url === ptopic(404)) {
+      return {
+        bytes: shotPage(`https://img.example/scene-${url.slice(-3)}.jpg`),
+        contentType: "text/html",
+      };
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  rm.setCatalogSearchForTest(async (q) => {
+    if (q.kind !== "movie" || q.provider !== "tpdb") return searchPage([], q);
+    const n = Number(/(\d+)$/.exec(q.query ?? "")?.[1]);
+    // Release 1's match carries a real poster; release 2's match carries none.
+    return searchPage(
+      [
+        detail(titleOf(n), {
+          studio: NA,
+          imageUrl: n === 1 ? "/api/art/poster.jpg" : "",
+        }),
+      ],
+      q,
+    );
+  });
+  try {
+    // Prime both topic reads so the tile decision sees settled caches.
+    assert.equal(
+      await images.loadTopicImages(ptopic(403)),
+      "https://img.example/scene-403.jpg",
+    );
+    assert.equal(
+      await images.loadTopicImages(ptopic(404)),
+      "https://img.example/scene-404.jpg",
+    );
+    const { items, imagePending } = await rm.releaseTiles(
+      [pview(1, 403), pview(2, 404)],
+      [],
+    );
+    assert.equal(imagePending, 0);
+    const posterTile = items.find((t) => t.release.seeders === 1)!;
+    assert.ok(posterTile.match);
+    assert.equal(
+      posterTile.screenshot,
+      undefined,
+      "the poster tier renders, so the screenshot stays absent",
+    );
+    const emptyTile = items.find((t) => t.release.seeders === 2)!;
+    assert.ok(
+      emptyTile.match,
+      "the match frame stays; its empty imageUrl falls through",
+    );
+    assert.equal(emptyTile.screenshot, "/api/releases/image/404-0");
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+    images.setTransportForTest(undefined);
+    images.resetImageCaches();
+  }
+});
+
+test("a failed topic read degrades to text, pending nothing, within the miss TTL", async () => {
+  resetUpstream();
+  images.setPageSpacingForTest(0);
+  images.resetImageCaches();
+  let pageFetches = 0;
+  images.setTransportForTest(async () => {
+    pageFetches += 1;
+    throw new Error("topic page down");
+  });
+  rm.setCatalogSearchForTest(noArtSearch);
+  try {
+    const first = await rm.releaseTiles([pview(1, 405)], []);
+    assert.equal(
+      first.imagePending,
+      1,
+      "the read is outstanding until it fails",
+    );
+    await images.loadTopicImages(ptopic(405)); // joins the read, caches the failure
+    const second = await rm.releaseTiles([pview(1, 405)], []);
+    const tile = second.items[0]!;
+    assert.equal(tile.match, undefined);
+    assert.equal(
+      tile.screenshot,
+      undefined,
+      "a failed read leaves the plain text tile",
+    );
+    assert.equal(
+      second.imagePending,
+      0,
+      "a failed read is fresh under the short TTL, not pending",
+    );
+    assert.equal(
+      pageFetches,
+      1,
+      "the fresh failure is not re-scheduled within the TTL",
+    );
+  } finally {
+    rm.setCatalogSearchForTest(undefined);
+    images.setTransportForTest(undefined);
+    images.resetImageCaches();
+  }
+});
+
+test("a hidden match leaves no catalog trace while the release's own screenshot stands", async () => {
+  resetUpstream();
+  images.setPageSpacingForTest(0);
+  images.resetImageCaches();
+  images.setTransportForTest(async (url) => {
+    if (url === ptopic(406)) {
+      return {
+        bytes: shotPage("https://img.example/scene-406.jpg"),
+        contentType: "text/html",
+      };
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  rm.setCatalogSearchForTest(async (q) => {
+    if (q.kind !== "movie" || q.provider !== "tpdb") return searchPage([], q);
+    const n = Number(/(\d+)$/.exec(q.query ?? "")?.[1]);
+    return searchPage(
+      n === 2
+        ? [
+            detail(titleOf(2), {
+              studio: NA,
+              imageUrl: "/api/art/poster.jpg",
+              tags: [{ id: "t1", name: "Hidden Thing" }],
+            }),
+          ]
+        : [],
+      q,
+    );
+  });
+  try {
+    // Release 1's topic has no servable page (the transport refuses it), so
+    // its tile stays text; release 2's topic carries the screenshot.
+    assert.equal(
+      await images.loadTopicImages(ptopic(406)),
+      "https://img.example/scene-406.jpg",
+    );
+    assert.equal(await images.loadTopicImages(ptopic(407)), null);
+    storage.saveContentPreferences(OWNER_ID, {
+      hiddenTags: [{ name: "Hidden Thing" }],
+    });
+    const { items, imagePending } = await rm.releaseTiles(
+      [pview(1, 407), pview(2, 406)],
+      prefs().hiddenTags,
+    );
+    assert.equal(imagePending, 0);
+    const textTile = items.find((t) => t.release.seeders === 1)!;
+    assert.equal(textTile.screenshot, undefined);
+    const hidden = items.find((t) => t.release.seeders === 2)!;
+    assert.equal(hidden.match, undefined, "no catalog match on the wire");
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(hidden)),
+      { release: hidden.release, screenshot: "/api/releases/image/406-0" },
+      "the hidden match's art and title leave no trace; the release's own screenshot stands",
+    );
+  } finally {
+    storage.saveContentPreferences(OWNER_ID, { hiddenTags: [] });
+    rm.setCatalogSearchForTest(undefined);
+    images.setTransportForTest(undefined);
+    images.resetImageCaches();
+  }
 });

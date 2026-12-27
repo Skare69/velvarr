@@ -1461,6 +1461,7 @@ test("release and admin-prowlarr routes declare the pinned admission", () => {
     releaseDefs.map((def) => `${def.method} /${def.segments.join("/")}`).sort(),
     [
       "GET /releases",
+      "GET /releases/image/:ref",
       "GET /releases/requests",
       // The Discover rail's Refresh: drops the cached posterless verdicts.
       "POST /releases/match-refresh",
