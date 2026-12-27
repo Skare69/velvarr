@@ -31,7 +31,11 @@ import type {
   SourceError,
 } from "../lib/contracts";
 import { artSrcSet, imgSrc } from "../lib/contracts";
-import { RELEASE_QUERY_MAX, RELEASE_QUERY_MIN } from "../lib/releases";
+import {
+  RELEASE_QUERY_MAX,
+  RELEASE_QUERY_MIN,
+  releaseReloadDue,
+} from "../lib/releases";
 import {
   api,
   CardStatusBadge,
@@ -807,9 +811,9 @@ const PENDING_RETRY_MS = 8000;
 const PENDING_RETRY_MAX = 20;
 
 /** The releases shelf: tiles through ReleaseTiles (one grab flow per rail),
- * and a bounded self-reload while poster lookups are still pending — the
- * shelf answers before its tiles' match work does, so the rail asks again
- * instead of staying half-dressed. The header carries a search field that
+ * and a bounded self-reload while poster or screenshot reads are still
+ * pending — the shelf answers before its tiles' match and topic work does,
+ * so the rail asks again instead of staying half-dressed. The header carries a search field that
  * queries the PornoLab indexer only and swaps the tiles for its results;
  * Clear or Escape puts the rail back. Errored shelves never reach this
  * section (LazyShelf routes them to ShelfSection). */
@@ -870,6 +874,9 @@ function PornolabSection({
     ? result?.grabEnabled === true
     : shelf.grabEnabled === true;
   const pending = searching ? (result?.pending ?? 0) : (shelf.pending ?? 0);
+  const imagePending = searching
+    ? (result?.imagePending ?? 0)
+    : (shelf.imagePending ?? 0);
   const posterErrors = searching
     ? (result?.posterErrors ?? [])
     : (shelf.posterErrors ?? []);
@@ -905,7 +912,7 @@ function PornolabSection({
   useEffect(() => {
     if (
       busy ||
-      pending <= 0 ||
+      !releaseReloadDue(pending, imagePending) ||
       tries.current >= PENDING_RETRY_MAX ||
       answer === null
     )
@@ -1066,6 +1073,13 @@ function PornolabSection({
       {refreshError !== null && (
         <p className="discovery-release-note" role="status">
           Refresh failed — {refreshError}
+        </p>
+      )}
+      {pending === 0 && imagePending > 0 && (
+        <p className="discovery-release-note" role="status">
+          {reloadsUsed >= PENDING_RETRY_MAX
+            ? `Screenshot lookup unfinished for ${imagePending} releases`
+            : `Matching screenshots for ${imagePending} releases…`}
         </p>
       )}
       {tooShort && (

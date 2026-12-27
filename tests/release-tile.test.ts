@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { CatalogDetail, ReleaseTile } from "../src/lib/contracts.ts";
-import { releaseArtTier } from "../src/lib/releases.ts";
+import { releaseArtTier, releaseReloadDue } from "../src/lib/releases.ts";
 
 const release = {
   key: "k1",
@@ -65,4 +65,20 @@ test("no match, no screenshot: plain text", () => {
 test("a screenshot-only tile with match absent is screenshot", () => {
   const only = { release, screenshot: "/api/releases/image/1-0" };
   assert.equal(releaseArtTier(only), "screenshot");
+});
+// The rail's bounded self-reload must chase unfinished screenshot reads,
+// not only poster lookups: an answer with settled poster verdicts and
+// outstanding topic reads (pending 0, imagePending above 0) reloads, and
+// a fully settled answer never does (the VELV-430 send-back 1 blocker).
+test("reload due while only screenshot reads are outstanding", () => {
+  assert.equal(releaseReloadDue(0, 2), true);
+});
+test("reload due while poster reads are outstanding", () => {
+  assert.equal(releaseReloadDue(2, 0), true);
+});
+test("reload due while both reads are outstanding", () => {
+  assert.equal(releaseReloadDue(2, 3), true);
+});
+test("no reload on a fully settled answer", () => {
+  assert.equal(releaseReloadDue(0, 0), false);
 });

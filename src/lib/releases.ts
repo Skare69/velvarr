@@ -132,3 +132,14 @@ export function releaseArtTier(tile: ReleaseTile): ReleaseArtTier {
   if (shot !== undefined && shot !== "") return "screenshot";
   return "text";
 }
+
+/** True while the settled rail answer still owes art reads: poster lookups
+ * (`pending`), screenshot reads (`imagePending`), or both. The rail's
+ * bounded self-reload keeps asking while this holds, so a screenshot that
+ * finishes after the first answer still reaches the tiles. */
+export function releaseReloadDue(
+  pending: number,
+  imagePending: number,
+): boolean {
+  return pending + imagePending > 0;
+}
