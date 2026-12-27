@@ -217,6 +217,8 @@ export const routes: RouteDef[] = [
     segments: ["releases", "match-refresh"],
     auth: "session",
     run: async () => json({ dropped: clearPosterlessVerdicts() }),
+  },
+  {
     // Screenshot tier bytes: a page load fires one per tile and the bytes
     // are cached server-side, so the dispatch charge is skipped — the
     // handler charges the account's artwork lane on an upstream cache miss

@@ -567,7 +567,7 @@ function ReleaseTileArt({
     const shot = tile.screenshot;
     const art = (
       <>
-        <ItemImage
+        <ReleaseTileImage
           name={release.title}
           src={shot ? `${shot}?w=400` : undefined}
           srcSet={
