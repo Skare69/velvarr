@@ -80,6 +80,12 @@ const sharedChallengeState =
     logged: new WeakSet<Clearance>(),
   });
 let warnedInvalidUrl = false;
+let warnedUserinfoUrl = false;
+
+// Names the problem and the remediation; the configured URL itself never
+// appears, so its credentials cannot reach the log through this line.
+const USERINFO_URL_WARNING =
+  "[tpdb] VELVARR_TPDB_FLARESOLVER_URL (or its alias VELVARR_TPDB_FLARESOLVERR_URL) embeds credentials (user:pass@host); fetch rejects such URLs, so the solver is never reached. Run FlareSolverr without basic auth in the URL; FlareSolverr handling is disabled";
 
 export function resetTpdbChallengeState(): void {
   sharedChallengeState.clearance.clear();
@@ -182,10 +188,16 @@ function reconstruct(res: Response, text: string): Response {
 }
 
 function sanitizeReason(reason: string): string {
-  return reason
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
-    .trim()
-    .slice(0, 200);
+  return (
+    reason
+      // A failed request echoes its input; when the input carried userinfo,
+      // the credentials must not reach the log. The env parse rejects a
+      // credentials solver URL, so this only covers other echoes.
+      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^@/\s]*@/gi, "$1[redacted]@")
+      .replace(/[\u0000-\u001f\u007f]/g, " ")
+      .trim()
+      .slice(0, 200)
+  );
 }
 
 function clearanceHeaders(clearance: Clearance): Record<string, string> {
@@ -361,7 +373,20 @@ export async function tpdbChallengeFetch(
     } catch {
       // not a URL: flareBase stays null and the hook stays disabled
     }
-    if (flareBase === null && !warnedInvalidUrl) {
+    if (
+      flareBase !== null &&
+      (flareBase.username !== "" || flareBase.password !== "")
+    ) {
+      // fetch's Request constructor rejects inputs with userinfo on every
+      // runtime, so basic auth never reaches the solver; the only effect of
+      // such a URL was a failed solve whose error echoed the credentials.
+      // Disable up front and say so, without echoing the URL.
+      flareBase = null;
+      if (!warnedUserinfoUrl) {
+        warnedUserinfoUrl = true;
+        console.warn(USERINFO_URL_WARNING);
+      }
+    } else if (flareBase === null && !warnedInvalidUrl) {
       warnedInvalidUrl = true;
       console.warn(
         "[tpdb] VELVARR_TPDB_FLARESOLVER_URL (or its alias VELVARR_TPDB_FLARESOLVERR_URL) is not a valid URL; FlareSolverr handling is disabled",

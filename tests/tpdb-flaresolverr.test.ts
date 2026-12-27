@@ -3596,17 +3596,65 @@ test("a cached clearance logs its serve once across five rides", async (t) => {
   }
 });
 
-test("the engage warn carries the solver host, never its credentials", async (t) => {
+test("a solver URL with embedded credentials is rejected with a named warning", async (t) => {
   resetTpdbChallengeState();
   const { warns, logs } = captureConsole(t);
   const restore = setEnv({
     VELVARR_TPDB_FLARESOLVER_URL: "http://u:secret@flare.test:8191",
   });
   try {
+    const { fetchImpl, calls } = recordingFetch();
+    const { f, directExtras, replayExtras } = hookHarness(
+      () => challengeResponse(),
+      noReplay,
+    );
+    const result = await tpdbChallengeFetch(f, { fetchImpl });
+    assert.equal(
+      result.status,
+      403,
+      "the disabled hook answers with the direct response",
+    );
+    assert.deepEqual(calls, [], "no userinfo URL is ever handed to fetch");
+    assert.deepEqual(replayExtras, [], "no replay without a solve");
+    assert.deepEqual(
+      directExtras,
+      [undefined],
+      "the disabled path sends no clearance headers",
+    );
+    const joined = [...warns, ...logs].join("\n");
+    assert.match(
+      joined,
+      /embeds credentials/,
+      "a named warning explains the rejection",
+    );
+    assert.match(
+      joined,
+      /handling is disabled/,
+      "the warning names the effect",
+    );
+    assert.equal(
+      joined.includes("secret"),
+      false,
+      "console output must not contain flaresolverr credentials",
+    );
+  } finally {
+    restore();
+  }
+});
+
+test("a solve failure that echoes a credentials URL warns without the secret", async (t) => {
+  resetTpdbChallengeState();
+  const { warns, logs } = captureConsole(t);
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://flare.test:8191",
+  });
+  try {
     const { f } = hookHarness(() => challengeResponse(), noReplay);
     const result = await tpdbChallengeFetch(f, {
       fetchImpl: async () => {
-        throw new Error("no solver in this test");
+        throw new TypeError(
+          "Request cannot be constructed from a URL that includes credentials: http://u:secret@flare.test:8191/v1",
+        );
       },
     });
     assert.equal(
@@ -3617,13 +3665,52 @@ test("the engage warn carries the solver host, never its credentials", async (t)
     const joined = [...warns, ...logs].join("\n");
     assert.match(
       joined,
-      /engaging flaresolverr \(flare\.test:8191\)/,
-      "the solver host is named without its userinfo",
+      /flaresolverr fallback failed \(Request cannot be constructed from a URL that includes credentials: http:\/\/\[redacted\]@flare\.test:8191\/v1\); mode=direct/,
+      "the reason stays named, with the userinfo redacted",
     );
     assert.equal(
       joined.includes("secret"),
       false,
-      "console output must not contain flaresolverr credentials",
+      "console output must not contain the credentials the runtime echoed",
+    );
+  } finally {
+    restore();
+  }
+});
+
+test("property: a credentials URL echoed by a failed solve never logs the userinfo", async (t) => {
+  resetTpdbChallengeState();
+  const { warns, logs } = captureConsole(t);
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: "http://flare.test:8191",
+  });
+  try {
+    const { f } = hookHarness(() => challengeResponse(), noReplay);
+    await fc.assert(
+      fc.asyncProperty(
+        // RFC 3986 userinfo characters: a URL the hook builds never carries
+        // a raw '@', '/', or whitespace inside the userinfo.
+        fc.stringMatching(/^[A-Za-z0-9._~%!$&'()*+,;:=:-]{1,24}$/),
+        fc.stringMatching(/^[a-z0-9-]{1,20}\.[a-z]{2,4}$/),
+        async (userinfo, host) => {
+          warns.length = 0;
+          logs.length = 0;
+          const result = await tpdbChallengeFetch(f, {
+            fetchImpl: async () => {
+              throw new TypeError(
+                `Request cannot be constructed from a URL that includes credentials: http://${userinfo}:${userinfo}@${host}/v1`,
+              );
+            },
+          });
+          assert.equal(result.status, 403);
+          const joined = [...warns, ...logs].join("\n");
+          assert.equal(
+            joined.includes(`${userinfo}:${userinfo}@${host}`),
+            false,
+            `the warn leaked the credentials URL userinfo for ${host}`,
+          );
+        },
+      ),
     );
   } finally {
     restore();
