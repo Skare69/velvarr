@@ -24,7 +24,7 @@ const contentTypes = {
   ".mjs": "text/javascript",
   ".json": "application/json",
 };
-const loopNames = ["beam-rot", "breathe", "shimmer"];
+const loopNames = ["beam-rot", "breathe", "orbit", "shimmer"];
 const storageKey = "velvarr-animations-paused";
 let browser;
 let landingUrl;
@@ -233,6 +233,92 @@ test("Reduced motion stays static after Resume", async (t) => {
     "Resume must not override the reduced-motion preference",
   );
 });
+
+const figurePose = (page) =>
+  page.locator(".hero-figure").evaluate((element) => element.style.transform);
+
+async function movePointer(page) {
+  await page.mouse.move(300, 300);
+  await page.mouse.move(1100, 500, { steps: 8 });
+}
+
+test("Hero figure follows the pointer, rests when idle and stops on pause", async (t) => {
+  const { page, context } = await openPage(t);
+  const requests = [];
+  context.on("request", (request) => requests.push(request.url()));
+  await page.addInitScript(() => {
+    const request = globalThis.requestAnimationFrame;
+    globalThis.frames = 0;
+    globalThis.requestAnimationFrame = (callback) => {
+      globalThis.frames++;
+      return request.call(globalThis, callback);
+    };
+  });
+  await page.reload({ waitUntil: "load" });
+  const rest = await figurePose(page);
+  await movePointer(page);
+  await expect.poll(() => figurePose(page)).not.toBe(rest);
+
+  // The spring settles, then the page requests no more frames.
+  const settled = () =>
+    page.evaluate(async () => {
+      const before = globalThis.frames;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return globalThis.frames - before;
+    });
+  await expect.poll(settled, { timeout: 10_000 }).toBe(0);
+  const leaning = await figurePose(page);
+  assert.notEqual(leaning, rest);
+
+  // Pause stops a spring in flight and ignores later pointer moves.
+  await page.mouse.move(300, 300);
+  await expect.poll(() => figurePose(page)).not.toBe(leaning);
+  const frozen = await page.evaluate(() => {
+    document.getElementById("pause-animations").click();
+    return document.querySelector(".hero-figure").style.transform;
+  });
+  await movePointer(page);
+  await page.waitForTimeout(300);
+  assert.equal(await figurePose(page), frozen);
+
+  await page.evaluate(() =>
+    document.getElementById("pause-animations").click(),
+  );
+  await movePointer(page);
+  await expect.poll(() => figurePose(page)).not.toBe(frozen);
+
+  assert.ok(requests.some((url) => url.endsWith("/vendor/anime.umd.min.js")));
+  const { origin } = new URL(landingUrl);
+  assert.deepEqual(
+    requests.filter((url) => new URL(url).origin !== origin),
+    [],
+    "The page must load local assets only",
+  );
+});
+
+for (const [label, options, paused] of [
+  ["reduced motion", { reducedMotion: "reduce" }, false],
+  ["a saved pause", {}, true],
+]) {
+  test(`Hero figure stays static with ${label}`, async (t) => {
+    const { page } = await openPage(t, options);
+    await page.evaluate(
+      ([key, value]) => localStorage.setItem(key, value),
+      [storageKey, String(paused)],
+    );
+    const requests = [];
+    page.on("request", (request) => requests.push(request.url()));
+    await page.reload({ waitUntil: "load" });
+    const rest = await figurePose(page);
+    await movePointer(page);
+    await page.waitForTimeout(300);
+    assert.equal(await figurePose(page), rest);
+    assert.ok(
+      !requests.some((url) => url.includes("/vendor/")),
+      "A static figure must not download the animation library",
+    );
+  });
+}
 
 async function copyControls(page) {
   const status = page.locator("#copy-status");

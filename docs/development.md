@@ -44,3 +44,10 @@ the acquisition life cycle, each tied to its source paths.
 [`scripts/screenshots/README.md`](../scripts/screenshots/README.md) explains how to
 make the landing-page screenshots in `site/shots/` again from the
 current app (`bun run shots`).
+
+The landing page in `site/` has no build step. Its hero figure uses
+anime.js 5.1.0 (MIT), vendored in `site/vendor/`. To update it, run
+`npm pack animejs@<version>` in a temporary folder. Then copy
+`dist/bundles/anime.umd.min.js` and `LICENSE.md` (as `anime.LICENSE.md`)
+from the package, change the version here, and run
+`node --test site/accessibility.test.mjs`.

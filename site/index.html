@@ -151,6 +151,16 @@ footer .age { flex-basis: 100%; margin: 0; font-size: 13px; }
 .hero-art::before { background: radial-gradient(40% 30% at 14% 24%, color-mix(in srgb, var(--accent) 55%, transparent), transparent 70%),
     radial-gradient(26% 24% at 4% 60%, color-mix(in srgb, var(--accent) 27.5%, transparent), transparent 70%); }
 .hero-art::after { background: radial-gradient(32% 32% at 24% 50%, color-mix(in srgb, oklch(55% 0.2 295) 45%, transparent), transparent 70%); }
+/* Pointer-reactive figure between the headline and the photo: rings of light at three depths. The script
+   below tilts the whole figure, and the shared perspective turns the depths into parallax. */
+.hero-art { perspective: 900px; }
+.hero-figure { position: absolute; --size: clamp(180px, 17.5vw, 260px); left: 54%; top: 225px; width: var(--size); aspect-ratio: 1; margin: calc(var(--size) / -2); transform-style: preserve-3d; will-change: transform; }
+.hero-figure i { position: absolute; inset: 0; border-radius: 50%; }
+.hero-figure .core { inset: 8%; background: radial-gradient(closest-side, color-mix(in srgb, var(--accent) 50%, transparent), color-mix(in srgb, oklch(55% 0.2 295) 25%, transparent) 55%, transparent); transform: translateZ(20px); }
+.hero-figure .ring { --from: 0deg; rotate: var(--from); --line: color-mix(in srgb, var(--accent) 24%, transparent); background: conic-gradient(var(--line) 200deg, var(--accent) 325deg, oklch(88% 0.12 1.08) 345deg, var(--line) 360deg);
+  -webkit-mask: radial-gradient(closest-side, transparent calc(100% - 3px), #000 calc(100% - 2px)); mask: radial-gradient(closest-side, transparent calc(100% - 3px), #000 calc(100% - 2px)); }
+.hero-figure .ring.mid { --line: color-mix(in srgb, oklch(55% 0.2 295) 45%, transparent); inset: 14%; --from: 140deg; transform: translateZ(45px); }
+.hero-figure .ring.near { inset: 29%; --from: 250deg; transform: translateZ(90px); }
 .eyebrow { display: inline-flex; align-items: center; gap: 8px; margin: 0 0 22px; padding: 5px 12px 5px 6px; border: 1px solid var(--edge); border-radius: 999px; background: color-mix(in srgb, var(--panel) 80%, transparent); font-size: 13px; font-weight: 600; color: var(--muted); text-decoration: none; }
 .eyebrow b { padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
 .eyebrow:hover { border-color: var(--accent); color: var(--ink); }
@@ -218,6 +228,7 @@ h1 em, .shine { font-style: normal; color: var(--ink); display: inline-block; }
 @media (max-width: 960px) {
   .hero { padding-top: 48px; }
   .hero-art { height: 520px; opacity: 0.8; }
+  .hero-figure { display: none; }
   .hero-photo { width: 100%; opacity: 0.6; -webkit-mask-image: linear-gradient(180deg, #000 10%, transparent); mask-image: linear-gradient(180deg, #000 10%, transparent); }
   .split, .feat, .feat:nth-child(even) { grid-template-columns: minmax(0, 1fr); gap: 28px; }
   .feat:nth-child(even) .say { order: 0; }
@@ -246,6 +257,10 @@ h1 em, .shine { font-style: normal; color: var(--ink); display: inline-block; }
   .hero-art::before { animation: breathe 10s ease-in-out infinite; }
   .hero-art::after { animation: breathe 13s ease-in-out infinite; }
   @keyframes breathe { 0%, 100% { scale: 1; opacity: 0.8; } 50% { scale: 1.08; opacity: 1; } }
+  /* The figure's rings turn on the compositor only. Each ring starts at its own resting angle. */
+  .hero-figure .ring { animation: orbit 28s linear infinite; }
+  .hero-figure .ring.mid { animation-duration: 36s; animation-direction: reverse; }
+  @keyframes orbit { to { rotate: calc(var(--from) + 1turn); } }
   /* Border beam on every screenshot: a fixed conic gradient on an oversized ::after turns with a
      compositor transform, and the 2 px gap around the image shows it. The square must cover the
      frame's diagonal, so the tall phone frame gets a wider one. Measured at 4x CPU throttle on the
@@ -292,6 +307,7 @@ h1 em, .shine { font-style: normal; color: var(--ink); display: inline-block; }
 }
 html.animations-paused .hero-art::before,
 html.animations-paused .hero-art::after,
+html.animations-paused .hero-figure .ring,
 html.animations-paused .shot::after,
 html.animations-paused .match::before,
 html.animations-paused h1 em,
@@ -320,7 +336,10 @@ html.animations-paused .shine { animation-play-state: paused; }
 
 <main id="main">
   <div class="hero" id="top">
-    <div class="hero-art" aria-hidden="true"><div class="hero-photo"></div></div>
+    <div class="hero-art" aria-hidden="true">
+      <div class="hero-photo"></div>
+      <div class="hero-figure" style="transform: translateX(0px) translateY(0px) rotateX(8deg) rotateY(-14deg)"><i class="core"></i><i class="ring"></i><i class="ring mid"></i><i class="ring near"></i></div>
+    </div>
     <div class="wrap">
       <a class="eyebrow rise" id="release" href="https://github.com/Skare69/velvarr/releases" data-tag="" data-published=""><b>Releases</b><span>See the changelog on GitHub</span></a>
       <h1 class="rise">Discover it.<br>Request it.<br><em>Watch it.</em></h1>
@@ -565,6 +584,49 @@ pauseAnimations.addEventListener("click", () => {
     animationStatus.textContent = storageMessage;
   }
 });
+
+// The hero figure leans toward the pointer on a spring. anime.js (vendored, see
+// docs/development.md) loads on the first mouse move that may animate, so touch,
+// small-screen, reduced-motion and paused visitors never download it. Its engine
+// stops requesting frames when the spring settles.
+{
+  const hero = document.getElementById("top");
+  const figure = hero.querySelector(".hero-figure");
+  const allowed = matchMedia("(prefers-reduced-motion: no-preference) and (min-width: 961px)");
+  const still = () => !allowed.matches || document.documentElement.classList.contains("animations-paused");
+  let script, lean;
+  let x = 0, y = 0; // Pointer offset from the viewport centre, -0.5 to 0.5.
+  const aim = () => {
+    if (!lean || still()) return;
+    lean.x(x * 36);
+    lean.y(y * 28);
+    lean.rotateX(8 - y * 36);
+    lean.rotateY(-14 + x * 48);
+  };
+  const load = () => {
+    script = document.createElement("script");
+    script.src = "vendor/anime.umd.min.js";
+    script.onload = () => {
+      // The start velocity keeps the follow quick: every pointer move restarts the spring.
+      const ease = anime.spring({ stiffness: 90, damping: 13, velocity: 8 });
+      lean = anime.createAnimatable(figure, { x: 0, y: 0, rotateX: 0, rotateY: 0, ease });
+      aim();
+    };
+    document.head.append(script);
+  };
+  hero.addEventListener("pointermove", (e) => {
+    if (e.pointerType === "touch" || still()) return;
+    x = e.clientX / innerWidth - 0.5;
+    y = e.clientY / innerHeight - 0.5;
+    if (!script) load();
+    aim();
+  });
+  hero.addEventListener("pointerleave", () => { x = y = 0; aim(); });
+  // Pause and a new reduced-motion preference also stop a spring in flight.
+  const freeze = () => { if (lean && still()) for (const motion of Object.values(lean.animations)) motion.pause(); };
+  pauseAnimations.addEventListener("click", freeze);
+  allowed.addEventListener("change", freeze);
+}
 
 // The Pages deploy writes the newest release tag and its date into the badge
 // (pages.yml). Without them (a local preview) the badge keeps its plain link.
