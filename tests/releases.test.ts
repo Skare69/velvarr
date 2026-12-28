@@ -93,6 +93,9 @@ const upstream = {
     | "garbage"
     | "hang",
   history: [] as { sourceTitle: string; date: string }[],
+  // The pages the /api/v3/history handler was asked for, in order: the
+  // settlement tests pin how far the client paged.
+  historyPages: [] as number[],
   // How the /dl/ torrent endpoint answers: the real bytes, a magnet
   // redirect, a 404, or 200 bytes that are not bencode.
   downloadMode: "ok" as "ok" | "magnet-redirect" | "notfound" | "garbage",
@@ -280,11 +283,20 @@ const upstreamHandler: FixtureHandler = (req, res, body) => {
     return;
   }
   if (path === "/api/v3/history") {
+    // Radarr-family paging (VELV-408): the server sorts by date and
+    // applies page/pageSize, so page 1 is only the newest pageSize grabs.
+    const query = queryOf(req.url ?? "");
+    const page = Number(query.get("page") ?? "1") || 1;
+    const pageSize = Number(query.get("pageSize") ?? "200") || 200;
+    upstream.historyPages.push(page);
+    const sorted = [...upstream.history].sort(
+      (a, b) => Date.parse(b.date) - Date.parse(a.date),
+    );
     return sendJson(res, 200, {
-      records: upstream.history,
-      totalRecords: upstream.history.length,
-      page: 1,
-      pageSize: 200,
+      records: sorted.slice((page - 1) * pageSize, page * pageSize),
+      totalRecords: sorted.length,
+      page,
+      pageSize,
     });
   }
   if (path === "/transmission/rpc") {
@@ -549,6 +561,7 @@ beforeEach(() => {
   upstream.searchQueries = [];
   upstream.pushMode = "approved";
   upstream.history = [];
+  upstream.historyPages = [];
   seenProwlarrKeys.clear();
   seenWhisparrKeys.clear();
   pushes.length = 0;
@@ -1874,6 +1887,81 @@ test("a clean history read settles failed and frees the release", async () => {
     ),
     appError(409, "request_not_unknown"),
   );
+});
+
+test("a grab scrolled past the first history page still settles grabbed", async () => {
+  // VELV-408: Whisparr pages its history server-side (200 grabs per page),
+  // so a busy instance can push the matching grab past page 1. The check
+  // must walk the pages: settling failed on a page-1 miss releases the
+  // hold and invites a duplicate push.
+  const { key, title } = await searchOne({
+    guid: "history-page-1",
+    title: "Paged Grab",
+  });
+  const { request } = await fileRelease(key);
+  upstream.pushMode = "server-error";
+  await decide(MOD_ID, request.id, "approved");
+  const attemptAt = Date.now() - 3 * 60_000;
+  backdateAttempt(request.id, 3 * 60_000);
+  // A full first page of newer grabs; the matching grab sits one record
+  // past it, dated just after the attempt (inside the 60 s grace window).
+  upstream.history = [
+    { sourceTitle: title, date: new Date(attemptAt + 1_000).toISOString() },
+    ...Array.from({ length: 200 }, (_, i) => ({
+      sourceTitle: `newer grab ${i}`,
+      date: new Date(attemptAt + 2_000 + i).toISOString(),
+    })),
+  ];
+  const settled = await releaseRequests.checkUnknownRelease(
+    cfg(),
+    acct(REQ1_ID),
+    request.id,
+  );
+  assert.equal(settled.status, "grabbed");
+  // Both pages were read; the fixture records each requested page.
+  assert.deepEqual(upstream.historyPages, [1, 2]);
+});
+
+test("a history read that cannot finish keeps the row unknown", async () => {
+  const { key } = await searchOne({ guid: "history-cap-1" });
+  const { request } = await fileRelease(key);
+  upstream.pushMode = "server-error";
+  await decide(MOD_ID, request.id, "approved");
+  backdateAttempt(request.id, 3 * 60_000);
+  // More recent grabs than the check's page cap: the read never reaches a
+  // record older than the attempt, so absence is unprovable. The row must
+  // stay unknown and the hold must keep blocking a re-file.
+  const attemptAt = Date.now() - 3 * 60_000;
+  upstream.history = Array.from({ length: 10_200 }, (_, i) => ({
+    sourceTitle: `filler grab ${i}`,
+    date: new Date(attemptAt + i).toISOString(),
+  }));
+  await assert.rejects(
+    releaseRequests.checkUnknownRelease(cfg(), acct(REQ1_ID), request.id),
+    appError(502, "history_read_incomplete"),
+  );
+  assert.equal((await rowStatus(request.id)).status, "unknown");
+  await assert.rejects(fileRelease(key), appError(409, "request_exists"));
+  assert.equal(upstream.historyPages.length, 50);
+});
+
+test("a matching history record with an unreadable date keeps the row unknown", async () => {
+  const { key, title } = await searchOne({
+    guid: "history-date-1",
+    title: "Bad Date Grab",
+  });
+  const { request } = await fileRelease(key);
+  upstream.pushMode = "server-error";
+  await decide(MOD_ID, request.id, "approved");
+  backdateAttempt(request.id, 3 * 60_000);
+  // The record names this release but cannot date itself, so neither
+  // grabbed nor absent is provable: refuse the settlement.
+  upstream.history = [{ sourceTitle: title, date: "not-a-date" }];
+  await assert.rejects(
+    releaseRequests.checkUnknownRelease(cfg(), acct(REQ1_ID), request.id),
+    appError(502, "history_read_incomplete"),
+  );
+  assert.equal((await rowStatus(request.id)).status, "unknown");
 });
 
 test("boot recovery converts an interrupted send to unknown and keeps the hold until settled", async () => {

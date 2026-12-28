@@ -1131,31 +1131,72 @@ export async function pushReleaseToWhisparr(
 /** Settle an unknown push against Whisparr's grab history (eventType 1 is a
  * grab). History rows are written when the grab happens, so a clean read —
  * no record with the pushed title dated at or after sinceMs — proves that
- * nothing was grabbed. */
+ * nothing was grabbed. The server pages (VELV-408: page 1 holds only the
+ * newest 200 grabs), so the read walks pages in date order until one page
+ * proves the answer: a matching in-window record proves grabbed; a record
+ * older than sinceMs, or a short page, proves the rest of the history is
+ * older too. A read that the page cap cut short proves nothing. It throws,
+ * so the row stays unknown instead of settling failed on a partial read. */
+const HISTORY_PAGE_SIZE = 200;
+const HISTORY_PAGE_CAP = 50;
+
 export async function whisparrGrabbedSince(
   config: IntegrationConfig,
   title: string,
   sinceMs: number,
 ): Promise<boolean> {
   const whisparr = requireWhisparr(config);
-  const page = await requestJson<QueuePageDto>(
-    whisparr.url,
-    "/api/v3/history?page=1&pageSize=200&sortKey=date&sortDirection=descending&eventType=1",
-    whisparr.apiKey,
-    { service: "whisparr" },
-  );
-  if (!Array.isArray(page?.records)) {
-    throw new AppError(
-      502,
-      "upstream_bad_response",
-      "Whisparr returned an unexpected history listing.",
+  for (let page = 1; page <= HISTORY_PAGE_CAP; page++) {
+    const pageData = await requestJson<QueuePageDto>(
+      whisparr.url,
+      `/api/v3/history?page=${page}&pageSize=${HISTORY_PAGE_SIZE}&sortKey=date&sortDirection=descending&eventType=1`,
+      whisparr.apiKey,
+      { service: "whisparr" },
     );
+    if (!Array.isArray(pageData?.records)) {
+      throw new AppError(
+        502,
+        "upstream_bad_response",
+        "Whisparr returned an unexpected history listing.",
+      );
+    }
+    const records = pageData.records as HistoryRecordDto[];
+    // Records arrive newest first, so the first record outside the window
+    // ends the proof: every later record is older still.
+    let older = false;
+    for (const record of records) {
+      const date =
+        typeof record.date === "string" ? Date.parse(record.date) : NaN;
+      if (record.sourceTitle === title && !Number.isFinite(date)) {
+        // The record names this release but cannot date itself, so
+        // neither grabbed nor absent is provable: refuse the settlement.
+        throw new AppError(
+          502,
+          "history_read_incomplete",
+          "Whisparr returned a history record for this release with an unreadable date; the request keeps its unknown outcome.",
+        );
+      }
+      if (
+        record.sourceTitle === title &&
+        Number.isFinite(date) &&
+        date >= sinceMs
+      ) {
+        return true;
+      }
+      if (Number.isFinite(date) && date < sinceMs) {
+        older = true;
+        break;
+      }
+    }
+    if (older) return false;
+    // A page shorter than the request is the end of the history: the
+    // whole window was read and holds no grab.
+    if (records.length < HISTORY_PAGE_SIZE) return false;
   }
-  const records = page.records as HistoryRecordDto[];
-  return records.some((record) => {
-    if (record.sourceTitle !== title) return false;
-    const date =
-      typeof record.date === "string" ? Date.parse(record.date) : NaN;
-    return Number.isFinite(date) && date >= sinceMs;
-  });
+  // ponytail: Whisparr's unpaged GET /history/since would drop this cap.
+  throw new AppError(
+    502,
+    "history_read_incomplete",
+    "Whisparr's history holds more grabs since this attempt than the check can page through; the request keeps its unknown outcome.",
+  );
 }
