@@ -16,7 +16,9 @@
 <meta property="og:url" content="https://velvarr.dev/">
 <link rel="canonical" href="https://velvarr.dev/">
 <link rel="icon" href="icon-192.png">
-<link rel="preload" as="image" href="velvet.webp">
+<link rel="preload" as="image" href="velvet-scene.webp">
+<link rel="preload" as="image" href="velvet-mid.webp">
+<link rel="preload" as="image" href="velvet-near.webp" media="(min-width: 961px)">
 <script>
 let animationStorageFailed = false;
 try {
@@ -140,13 +142,19 @@ footer .age { flex-basis: 100%; margin: 0; font-size: 13px; }
 
 /* Hero */
 .hero { position: relative; isolation: isolate; overflow: clip; padding: 88px 0 0; }
-/* The velvet photo stays still on the right; the light layers breathe in place on the left, behind the
+/* The velvet photo on the right is three stacked plates; the light layers breathe in place on the left, behind the
    headline, in screen blend. .hero-art spans the hero so the glows are not clipped by the photo's masks. */
 .hero-art { position: absolute; inset: 0 0 auto; height: 760px; z-index: -1; }
 .hero-photo { position: absolute; inset: 0 0 0 auto; width: min(52%, 720px);
-  background: linear-gradient(color-mix(in srgb, var(--canvas) 25%, transparent) 0 0), url("velvet.webp") 50% 20% / cover no-repeat;
   -webkit-mask-image: linear-gradient(90deg, transparent, #000 45%), linear-gradient(180deg, #000 55%, transparent);
   -webkit-mask-composite: source-in; mask-image: linear-gradient(90deg, transparent, #000 45%), linear-gradient(180deg, #000 55%, transparent); mask-composite: intersect; }
+/* Curtain, figure, foreground drape. Each plate reaches past the photo's box by more than its
+   pointer travel (--px and --py run from -1 to 1), so no plate edge ever moves into view. */
+.hero-plate { position: absolute; inset: -16px; background: 50% 14% / cover no-repeat; }
+.hero-scene { background-image: url("velvet-scene.webp"); }
+.hero-mid { background-image: url("velvet-mid.webp"); }
+.hero-near { inset: -16px -36px -16px auto; width: 30%; background: url("velvet-near.webp") 0 0 / 100% 100% no-repeat; }
+.hero-photo::after { content: ""; position: absolute; inset: 0; background: color-mix(in srgb, var(--canvas) 25%, transparent); }
 .hero-art::before, .hero-art::after { content: ""; position: absolute; inset: -12%; mix-blend-mode: screen; transform-origin: 25% 35%; }
 .hero-art::before { background: radial-gradient(40% 30% at 14% 24%, color-mix(in srgb, var(--accent) 55%, transparent), transparent 70%),
     radial-gradient(26% 24% at 4% 60%, color-mix(in srgb, var(--accent) 27.5%, transparent), transparent 70%); }
@@ -228,7 +236,7 @@ h1 em, .shine { font-style: normal; color: var(--ink); display: inline-block; }
 @media (max-width: 960px) {
   .hero { padding-top: 48px; }
   .hero-art { height: 520px; opacity: 0.8; }
-  .hero-figure { display: none; }
+  .hero-figure, .hero-near { display: none; }
   .hero-photo { width: 100%; opacity: 0.6; -webkit-mask-image: linear-gradient(180deg, #000 10%, transparent); mask-image: linear-gradient(180deg, #000 10%, transparent); }
   .split, .feat, .feat:nth-child(even) { grid-template-columns: minmax(0, 1fr); gap: 28px; }
   .feat:nth-child(even) .say { order: 0; }
@@ -305,6 +313,13 @@ h1 em, .shine { font-style: normal; color: var(--ink); display: inline-block; }
   @keyframes shimmer { 0% { background-position: 100% 0; } 45%, 100% { background-position: 0 0; } }
   @keyframes rise { to { opacity: 1; transform: none; } }
 }
+/* Pointer depth: the curtain drifts with the pointer and the nearer plates against it, the nearest fastest. */
+@media (prefers-reduced-motion: no-preference) and (hover: hover) and (pointer: fine) and (min-width: 961px) {
+  .hero-plate { transition: translate 600ms var(--ease); }
+  .hero-scene { translate: calc(var(--px, 0) * 8px) calc(var(--py, 0) * 4px); }
+  .hero-mid { translate: calc(var(--px, 0) * -12px) calc(var(--py, 0) * -6px); }
+  .hero-near { translate: calc(var(--px, 0) * -32px) calc(var(--py, 0) * -12px); }
+}
 html.animations-paused .hero-art::before,
 html.animations-paused .hero-art::after,
 html.animations-paused .hero-figure .ring,
@@ -337,7 +352,7 @@ html.animations-paused .shine { animation-play-state: paused; }
 <main id="main">
   <div class="hero" id="top">
     <div class="hero-art" aria-hidden="true">
-      <div class="hero-photo"></div>
+      <div class="hero-photo"><div class="hero-plate hero-scene"></div><div class="hero-plate hero-mid"></div><div class="hero-plate hero-near"></div></div>
       <div class="hero-figure" style="transform: translateX(0px) translateY(0px) rotateX(8deg) rotateY(-14deg)"><i class="core"></i><i class="ring"></i><i class="ring mid"></i><i class="ring near"></i></div>
     </div>
     <div class="wrap">
@@ -626,6 +641,20 @@ pauseAnimations.addEventListener("click", () => {
   const freeze = () => { if (lean && still()) for (const motion of Object.values(lean.animations)) motion.pause(); };
   pauseAnimations.addEventListener("click", freeze);
   allowed.addEventListener("change", freeze);
+}
+
+// Pointer depth in the hero photo. The CSS decides who sees it (not reduced motion, not touch);
+// Pause freezes the plates where they are.
+{
+  const hero = document.getElementById("top");
+  const photo = hero.querySelector(".hero-photo");
+  const aim = (x, y) => {
+    if (document.documentElement.classList.contains("animations-paused")) return;
+    photo.style.setProperty("--px", x);
+    photo.style.setProperty("--py", y);
+  };
+  hero.addEventListener("pointermove", (e) => aim((e.clientX / innerWidth) * 2 - 1, (e.clientY / innerHeight) * 2 - 1));
+  hero.addEventListener("pointerleave", () => aim(0, 0));
 }
 
 // The Pages deploy writes the newest release tag and its date into the badge

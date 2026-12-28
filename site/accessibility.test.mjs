@@ -320,6 +320,61 @@ for (const [label, options, paused] of [
   });
 }
 
+// Horizontal drift of each hero plate after the pointer moves to viewport x.
+async function plateDrift(page, x) {
+  await page.mouse.move(x, 300);
+  return page.evaluate(async () => {
+    const plates = [...document.querySelectorAll(".hero-plate")];
+    await Promise.all(
+      plates.flatMap((plate) =>
+        plate.getAnimations().map((animation) => animation.finished),
+      ),
+    );
+    return plates.map(
+      (plate) => parseFloat(getComputedStyle(plate).translate) || 0,
+    );
+  });
+}
+
+test("Hero plates drift apart with the pointer, keep their edges hidden and freeze on Pause", async (t) => {
+  const { page } = await openPage(t);
+  for (const x of [1, 1279]) {
+    const [scene, mid, near] = await plateDrift(page, x);
+    const toward = Math.sign(x - 640);
+    assert.ok(scene * toward > 0, "The curtain must follow the pointer");
+    assert.ok(mid * toward < 0, "The figure must move against the pointer");
+    assert.ok(
+      near * toward < mid * toward,
+      "The drape is nearest and must move the most",
+    );
+    const gaps = await page.evaluate(() => {
+      const frame = document
+        .querySelector(".hero-photo")
+        .getBoundingClientRect();
+      return [...document.querySelectorAll(".hero-plate")].map((plate) => {
+        const box = plate.getBoundingClientRect();
+        return (
+          box.right < frame.right ||
+          box.top > frame.top ||
+          box.bottom < frame.bottom ||
+          (!plate.matches(".hero-near") && box.left > frame.left)
+        );
+      });
+    });
+    assert.deepEqual(gaps, [false, false, false], "A plate edge is exposed");
+  }
+  const held = await plateDrift(page, 1000);
+  await (await pauseButton(page)).focus();
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await plateDrift(page, 200), held);
+});
+
+test("Hero plates stay still under reduced motion", async (t) => {
+  const { page } = await openPage(t, { reducedMotion: "reduce" });
+  assert.deepEqual(await plateDrift(page, 1), [0, 0, 0]);
+  assert.deepEqual(await plateDrift(page, 1279), [0, 0, 0]);
+});
+
 async function copyControls(page) {
   const status = page.locator("#copy-status");
   assert.equal(
