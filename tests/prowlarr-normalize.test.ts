@@ -4,7 +4,7 @@
 // magnet URL, a guid, a hash, or an indexer id) and a validated query
 // string. Records enter only through the module's public functions.
 import assert from "node:assert/strict";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { test } from "node:test";
 import "./setup.ts";
 import {

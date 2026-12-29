@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { normalizeFacetName as nf } from "../src/lib/contracts.ts";
 import type { Cited, ProseDraft } from "../src/lib/prose-draft.ts";
 import { mapProseDraft, type ProseLookups } from "../src/lib/prose-map.ts";

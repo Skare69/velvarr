@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { test, before, after, beforeEach } from "node:test";
 import { createHash, randomUUID } from "node:crypto";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type { AuthContext } from "../src/app/api/[...path]/admission.ts";
 import type {
   Account,

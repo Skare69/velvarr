@@ -28,7 +28,7 @@ import {
   CATALOG_YEAR_MIN,
   type BrowseEntity,
 } from "../src/lib/contracts.ts";
-import fc from "fast-check";
+import * as fc from "fast-check";
 
 // The drawer's starting state for the patch builders: the URL's tab, sort
 // and entity lists exactly as browse-url's BrowseEntryState carries them.

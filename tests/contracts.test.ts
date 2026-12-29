@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import "./setup.ts";
 import type { CatalogReference } from "../src/lib/contracts.ts";
 import {

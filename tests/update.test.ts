@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import "./setup.ts";
 import { isNewerVersion } from "../src/lib/update.ts";
 import { availableUpdate, resetUpdateCache } from "../src/server/update.ts";

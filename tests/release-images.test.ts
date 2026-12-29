@@ -9,7 +9,7 @@
 
 import { type LookupOptions } from "node:dns";
 import assert from "node:assert/strict";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { after, beforeEach, test } from "node:test";
 import sharp from "sharp";
 import { rmTempDir, testTempDir } from "./setup.ts";

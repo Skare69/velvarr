@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 
 // Every test process gets its own throwaway dir: an exported VELVARR_DATA_DIR
 // only picks the parent of that dir, never the dir itself, so concurrent test

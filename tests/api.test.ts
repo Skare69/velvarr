@@ -101,7 +101,7 @@ import { routes as catalogRoutes } from "../src/app/api/[...path]/routes/catalog
 import { BULK_SCAN_PAGES } from "../src/app/api/[...path]/routes/requests.ts";
 import { routeTable } from "../src/app/api/[...path]/registry.ts";
 import { allowArtworkFixture, appError } from "./fixture.ts";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { BODY_LIMIT_BYTES, readJson } from "../src/app/api/[...path]/parse.ts";
 
 test("route tables never shadow: every request shape matches at most one def", () => {

@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { scenario } from "./settings-harness.mjs";
 
 const studiosUrl = "/?view=facets&kind=studios";

@@ -88,7 +88,7 @@ import {
   stashPerformerDetail as mapStashPerformerDetail,
   stashStudioDetail as mapStashStudioDetail,
 } from "../src/server/provider-rows.ts";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { mergePerformerDetails } from "../src/lib/performer-merge.ts";
 
 // One shared fixture upstream per file; every test starts with a cold cache

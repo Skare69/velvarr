@@ -2,7 +2,7 @@ import { after, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import sharp from "sharp";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
   duplicateMovies,
   duplicateMetadata,

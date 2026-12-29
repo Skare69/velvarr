@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
   createCipheriv,
   createHmac,

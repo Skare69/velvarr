@@ -14,7 +14,7 @@
 // injectable clock. Every other wait is condition-driven.
 
 import assert from "node:assert/strict";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { after, before, test } from "node:test";
 import type { AuthContext } from "../src/app/api/[...path]/admission.ts";
 import type {

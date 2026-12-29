@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { BROWSE_KEYS } from "../src/lib/browse-url.ts";
 import type { BrowseTab } from "../src/lib/browse-entities.ts";
 import { normalizeFacetName as nf } from "../src/lib/contracts.ts";

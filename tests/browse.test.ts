@@ -56,7 +56,7 @@ import {
   hiddenTitleMatcher,
   tagMatcher,
 } from "../src/server/catalog-visibility.ts";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type {
   BrowsePage,
   BrowseQuery,
