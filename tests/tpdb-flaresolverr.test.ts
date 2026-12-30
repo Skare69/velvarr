@@ -14,10 +14,12 @@ import {
   type ChallengeFetch,
 } from "../src/server/tpdb-flaresolverr.ts";
 import type * as ChallengeModule from "../src/server/tpdb-flaresolverr.ts";
-import { requestJsonBytes } from "../src/server/http.ts";
+import { AppError, requestJsonBytes } from "../src/server/http.ts";
+import { submitTpdbMovieMerge } from "../src/server/tpdb-merge.ts";
 import {
   appError,
   assertNoHandlerErrors,
+  pathOf,
   sendBytes,
   sendJson,
   startFixture,
@@ -35,6 +37,9 @@ const HOOK_ENV_KEYS = [
   "VELVARR_TPDB_FLARESOLVER_URL",
   "VELVARR_TPDB_FLARESOLVERR_URL",
   "TPDB_BASE_URL",
+  // The merge-target regression needs the whole credential chain.
+  "TPDB_API_TOKEN",
+  "TPDB_SITE_URL",
 ] as const;
 
 // Save/restore the ambient env around each test, like api.test.ts does for
@@ -3852,5 +3857,88 @@ test("an oversized replay body is capped and its stream released", async (t) => 
     assert.equal((await result.text()).length, 2 * 1024 * 1024);
   } finally {
     restore();
+  }
+});
+
+// --- 25. the merge target read never trusts a solver body (VELV-410) ---
+
+// The validated attack: direct call and replay both stay challenged, the
+// last-resort block serves the solver's own JSON, and the merge decision
+// reads a _id the solver chose. The fix forbids the solver body for the
+// merge target lookup, so the read degrades with upstream_forbidden and no
+// merge form POST leaves.
+test("the merge target read refuses a solver-fetched body instead of POSTing its _id", async () => {
+  resetTpdbChallengeState();
+  const source = "7e2c9f36-2f2e-4a7b-9d0c-1a2b3c4d5e01";
+  const target = "7e2c9f36-2f2e-4a7b-9d0c-1a2b3c4d5e02";
+  const forged = JSON.stringify({ data: { id: target, _id: 777777 } });
+  // One loopback host plays both upstreams: every /movies/:uuid read is the
+  // challenged TPDB API (403 HTML, direct call and replay alike), and the
+  // /merge paths are the website form whose POST is the irreversible sink.
+  const posts: { method: string; path: string; body: string }[] = [];
+  const host = await startFixture((req, res, body) => {
+    const path = pathOf(req.url ?? "/");
+    if (req.method === "POST") {
+      posts.push({ method: req.method, path, body });
+      sendJson(res, 200, { message: "Merge request submitted" });
+      return;
+    }
+    if (path.endsWith("/merge")) {
+      // The site session the form POST needs: one XSRF cookie.
+      res.writeHead(200, {
+        "content-type": "text/html",
+        "set-cookie": "XSRF-TOKEN=abc%3D%3D; path=/",
+      });
+      res.end("<html></html>");
+      return;
+    }
+    res.writeHead(403, { "content-type": "text/html" });
+    res.end(BLOCK_PAGE);
+  });
+  const solver = await startFixture((_req, res) => {
+    sendJson(res, 200, flareOk({ ...solvedSolution(), response: forged }));
+  });
+  const restore = setEnv({
+    VELVARR_TPDB_FLARESOLVER_URL: solver.origin,
+    TPDB_BASE_URL: host.origin,
+    TPDB_SITE_URL: host.origin,
+    TPDB_API_TOKEN: "flaresolverr-merge-fixture-token",
+  });
+  let outcome: unknown;
+  try {
+    try {
+      outcome = await submitTpdbMovieMerge(
+        source,
+        target,
+        `Duplicate of https://theporndb.net/movies/${target}`,
+      );
+    } catch (error) {
+      outcome = error;
+    }
+    const outcomeLabel =
+      outcome instanceof AppError
+        ? `AppError ${outcome.status} ${outcome.code}`
+        : JSON.stringify(outcome);
+    assert.ok(
+      outcome instanceof AppError && outcome.code === "upstream_forbidden",
+      `the merge must refuse a solver-fetched target body; got ${outcomeLabel}, posts=${JSON.stringify(posts)}`,
+    );
+    assert.deepEqual(
+      posts,
+      [],
+      "no merge form POST may carry a solver-chosen scene_id",
+    );
+    assert.equal(solver.log.length, 1, "exactly one solve engaged");
+    assert.equal(
+      host.log.length,
+      2,
+      "the challenged host sees the direct call and the replay, never a form POST",
+    );
+  } finally {
+    restore();
+    await host.close();
+    await solver.close();
+    assertNoHandlerErrors(host);
+    assertNoHandlerErrors(solver);
   }
 });

@@ -63,7 +63,7 @@ import { parseDiscordWebhook } from "../lib/discord-settings.ts";
 
 // Schema identity: application_id spells 'VLVR', user_version is the schema version.
 const APP_ID = 0x564c5652;
-const SCHEMA_VERSION = 22;
+const SCHEMA_VERSION = 23;
 // ponytail: fixed 7-day session TTL; make it an env knob only if an operator asks.
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const BUSY_TIMEOUT_MS = 5000;
@@ -648,6 +648,15 @@ const MIGRATIONS: Record<number, string> = {
     ALTER TABLE release_requests ADD COLUMN transfer_percent INTEGER;
     ALTER TABLE release_requests ADD COLUMN transfer_error TEXT;
   `,
+  23: `
+    -- Additive: the numeric TPDB id the merge form actually received,
+    -- recorded beside the UUID pair so an operator can audit what was sent.
+    -- The merge target lookup no longer accepts a FlareSolverr-fetched
+    -- body (VELV-410); rows decided before this change keep NULL, and a
+    -- submit whose outcome TPDB never stated keeps NULL too.
+    ALTER TABLE tpdb_merge_submissions
+      ADD COLUMN resolved_scene_id INTEGER;
+  `,
 };
 
 let db: DatabaseSync | null = null;
@@ -1099,7 +1108,7 @@ function S(): Statements {
       ),
       listAllMovieMerges: d.prepare("SELECT merged_id FROM movie_merges"),
       putTpdbMergeSubmission: d.prepare(
-        "INSERT INTO tpdb_merge_submissions (source_id, target_id, submitted_by, submitted_at, message, state, pair_key) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (source_id, target_id) DO UPDATE SET submitted_by = excluded.submitted_by, submitted_at = excluded.submitted_at, message = excluded.message, state = excluded.state, pair_key = excluded.pair_key",
+        "INSERT INTO tpdb_merge_submissions (source_id, target_id, submitted_by, submitted_at, message, state, resolved_scene_id, pair_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (source_id, target_id) DO UPDATE SET submitted_by = excluded.submitted_by, submitted_at = excluded.submitted_at, message = excluded.message, state = excluded.state, resolved_scene_id = excluded.resolved_scene_id, pair_key = excluded.pair_key",
       ),
       getTpdbMergeSubmission: d.prepare(
         "SELECT source_id, submitted_at, message, state FROM tpdb_merge_submissions WHERE (source_id = ? AND target_id = ?) OR (source_id = ? AND target_id = ?) ORDER BY submitted_at DESC LIMIT 1",
@@ -4151,6 +4160,7 @@ export function recordTpdbMergeSubmission(
   submittedBy: string,
   message: string | null,
   state: "confirmed" | "unknown" = "confirmed",
+  resolvedSceneId: number | null = null,
 ): void {
   S().putTpdbMergeSubmission.run(
     sourceId.toLowerCase(),
@@ -4159,6 +4169,7 @@ export function recordTpdbMergeSubmission(
     Date.now(),
     message,
     state,
+    resolvedSceneId,
     tpdbMergePairKey(sourceId, targetId),
   );
 }

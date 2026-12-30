@@ -59,7 +59,13 @@ async function text(res: Response): Promise<string> {
 async function targetNumber(target: string): Promise<number> {
   let body: unknown;
   try {
-    body = await tpdbGet<unknown>(`/movies/${target}`, true);
+    // This read decides the irreversible merge POST, so it forbids the
+    // challenge hook's last-resort solver body: a compromised solver could
+    // forge {"data":{"id":"<target>","_id":...}} and steer the POST
+    // (VELV-410). Challenged, it degrades with upstream_forbidden.
+    body = await tpdbGet<unknown>(`/movies/${target}`, true, undefined, {
+      noSolverBody: true,
+    });
   } catch (error) {
     if (error instanceof AppError && error.upstreamStatus === 404) {
       throw new AppError(
@@ -303,14 +309,16 @@ export async function submitTpdbMovieMerge(
   target: string,
   notes: string,
   confirmLiveAccess?: () => void,
-): Promise<TpdbMergeResponse> {
+): Promise<TpdbMergeResponse & { sceneId: number }> {
   const phase = { posted: false };
   try {
     // The target read is inside the tagging scope: its failures are
     // pre-POST no-writes and must carry the stored-nothing mark like the
-    // submit's own.
+    // submit's own. sceneId is the numeric TPDB id the form actually
+    // receives; the route records it for audit (VELV-410).
     const scene = await targetNumber(target);
-    return await submit(source, scene, notes, phase, confirmLiveAccess);
+    const result = await submit(source, scene, notes, phase, confirmLiveAccess);
+    return { ...result, sceneId: scene };
   } catch (error) {
     const known = failure(error);
     // tpdb_merge_rejected and tpdb_merge_session are TPDB's own answer

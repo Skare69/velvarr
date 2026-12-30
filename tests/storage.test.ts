@@ -146,6 +146,10 @@ const DROP_MIGRATION_20 = `
 // table (its indexes ride on the table), or replaying the migration fails
 // as a duplicate.
 const DROP_MIGRATION_21 = "DROP TABLE IF EXISTS release_requests;";
+// A rewind below version 23 must shed migration 23's numeric-id audit
+// column, or replaying its ADD COLUMN fails as a duplicate.
+const DROP_MIGRATION_23 =
+  "ALTER TABLE tpdb_merge_submissions DROP COLUMN resolved_scene_id;";
 // A rewind below version 19 must shed migration 19's state column and,
 // through migration 20's drop above, its pair key index and column, or
 // replaying them fails as duplicates.
@@ -1458,7 +1462,7 @@ test("v1 database migrates in place preserving config, accounts, sessions, and g
   // Schema 21 joins release requests (Prowlarr releases); schema 16 folded
   // stored provider ids to lowercase.
   // VELV-413: migration 22 adds the release-transfer columns.
-  assert.equal(version, 22, "v1 database must migrate to the current schema");
+  assert.equal(version, 23, "v1 database must migrate to the current schema");
   assert.equal(owner.proseSearch, false, "migrated accounts start ungranted");
   // A v1 database never contained the removal tables (current migration 5
   // creates none), so nothing here can assert about them; the schema-10 test
@@ -1686,8 +1690,9 @@ test("a schema-10 database migrates to 11: every removal object is dropped, rows
   );
   assert.equal(
     versionRow.user_version,
-    // VELV-413: migration 22 adds the release-transfer columns.
-    22,
+    // VELV-413: migration 22 adds the release-transfer columns; migration
+    // 23 (VELV-410) is current.
+    23,
     "schema 10 database must migrate to the current schema",
   );
   assert.ok(
@@ -2162,7 +2167,7 @@ test("migration 16 keeps every row: the contacted acquisition and both shadows s
     user_version: number;
   };
   check.close();
-  assert.equal(versionRow.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
+  assert.equal(versionRow.user_version, 23); // VELV-413: migration 22 adds the release-transfer columns; 23 is current.
   assert.equal(
     mixed.n,
     2,
@@ -2188,6 +2193,7 @@ test("migration 19 adds the submission state: pre-existing rows read confirmed",
   const rewind = new DatabaseSync(join(dir, "velvarr.sqlite"));
   rewind.exec(DROP_MIGRATION_19);
   rewind.exec(DROP_MIGRATION_21);
+  rewind.exec(DROP_MIGRATION_23);
   rewind.exec("PRAGMA user_version = 18");
   rewind.close();
 
@@ -2200,6 +2206,13 @@ test("migration 19 adds the submission state: pre-existing rows read confirmed",
     "confirmed",
     "rows that predate the state column were stored only after TPDB confirmed",
   );
+  // VELV-410: rows that predate the numeric-id audit column keep NULL.
+  const audit = new DatabaseSync(join(dir, "velvarr.sqlite"));
+  const predated = audit
+    .prepare("SELECT resolved_scene_id FROM tpdb_merge_submissions")
+    .get() as { resolved_scene_id: number | null };
+  audit.close();
+  assert.equal(predated.resolved_scene_id, null);
   // Both states write on the migrated schema.
   storage.recordTpdbMergeSubmission(
     "2a2b3c4d-0000-0000-0e57-000000000103",
@@ -2218,7 +2231,7 @@ test("migration 19 adds the submission state: pre-existing rows read confirmed",
 });
 
 test("migration 20 reserves one canonical pair: a second reserve loses, the outcome replaces the row, a release frees it", () => {
-  freshDir();
+  const dir = freshDir();
   storage.bootstrap(testConfig(), ownerUser(), "jf-owner-token");
   const owner = storage.getAccount(ownerUser().id) as Account;
   const a = "2a2b3c4d-0000-0000-0e57-000000000211";
@@ -2249,6 +2262,31 @@ test("migration 20 reserves one canonical pair: a second reserve loses, the outc
   assert.equal(stored?.sourceId, a.toLowerCase());
   assert.equal(stored?.message, "Merge request submitted");
 
+  // VELV-410: an outcome recorded without a numeric id keeps NULL (the
+  // pre-migration default), and one recorded with it stores exactly what
+  // the merge form received, so an operator can audit the POSTed scene_id.
+  const audit = new DatabaseSync(join(dir, "velvarr.sqlite"));
+  const sceneId = audit.prepare(
+    "SELECT resolved_scene_id FROM tpdb_merge_submissions WHERE source_id = ?",
+  );
+  const before = sceneId.get(a.toLowerCase()) as {
+    resolved_scene_id: number | null;
+  };
+  assert.equal(before.resolved_scene_id, null);
+  storage.recordTpdbMergeSubmission(
+    a,
+    b,
+    owner.id,
+    "Merge request submitted",
+    "confirmed",
+    5388830,
+  );
+  const after = sceneId.get(a.toLowerCase()) as {
+    resolved_scene_id: number | null;
+  };
+  assert.equal(after.resolved_scene_id, 5388830);
+  audit.close();
+
   // A known no-write answer frees the pair for a later submit.
   storage.releaseTpdbMergeSubmission(a, b);
   assert.equal(storage.getTpdbMergeSubmission(a, b), null);
@@ -2273,6 +2311,7 @@ test("migration 20 adds the canonical pair key: single rows backfill, a raced tw
   const rewind = new DatabaseSync(join(dir, "velvarr.sqlite"));
   rewind.exec(DROP_MIGRATION_20);
   rewind.exec(DROP_MIGRATION_21);
+  rewind.exec(DROP_MIGRATION_23);
   rewind.exec("PRAGMA user_version = 19");
   const seed = rewind.prepare(
     "INSERT INTO tpdb_merge_submissions (source_id, target_id, submitted_by, submitted_at, message, state) VALUES (?, ?, ?, ?, ?, 'confirmed')",
@@ -2312,7 +2351,7 @@ test("migration 20 adds the canonical pair key: single rows backfill, a raced tw
     const version = check.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
+    assert.equal(version.user_version, 23); // VELV-413: migration 22 adds the release-transfer columns; 23 is current.
     // A pair with one row backfills its pair key; a pair the old race
     // doubled backfills nothing, so the UNIQUE index still builds and the
     // frozen rows keep the either-direction read as their only lock.
@@ -4118,7 +4157,7 @@ test("migration 13 admits failed_permanent and preserves acquisition rows", () =
     const versionRow = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(versionRow.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
+    assert.equal(versionRow.user_version, 23); // VELV-413: migration 22 adds the release-transfer columns; 23 is current.
     // The fabricated row survives the rebuild intact.
     const row = raw
       .prepare(
@@ -5835,7 +5874,7 @@ test("migration 14 adds the request indexes to a schema 13 database and keeps ev
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
+    assert.equal(version.user_version, 23); // VELV-413: migration 22 adds the release-transfer columns; 23 is current.
     const present = (
       raw
         .prepare(
@@ -5882,7 +5921,7 @@ test("migration 15 adds the natural-language search grant to a schema 14 databas
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
+    assert.equal(version.user_version, 23); // VELV-413: migration 22 adds the release-transfer columns; 23 is current.
     const column = (
       raw.prepare("PRAGMA table_info(accounts)").all() as {
         name: string;
@@ -5942,7 +5981,7 @@ test("migration 17 adds the merge grant and movie merge links to a schema 16 dat
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
+    assert.equal(version.user_version, 23); // VELV-413: migration 22 adds the release-transfer columns; 23 is current.
     const column = (
       raw.prepare("PRAGMA table_info(accounts)").all() as {
         name: string;
@@ -6015,7 +6054,7 @@ test("migration 18 adds TPDB merge submissions to a schema 17 database; a pair r
     const version = raw.prepare("PRAGMA user_version").get() as {
       user_version: number;
     };
-    assert.equal(version.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
+    assert.equal(version.user_version, 23); // VELV-413: migration 22 adds the release-transfer columns; 23 is current.
   } finally {
     raw.close();
   }
@@ -6057,6 +6096,7 @@ test("migration 21 adds release requests: the table, both hold indexes, and the 
   const file = join(dir, "velvarr.sqlite");
   const v20 = new DatabaseSync(file);
   v20.exec(DROP_MIGRATION_21);
+  v20.exec(DROP_MIGRATION_23);
   v20.exec("PRAGMA user_version = 20");
   v20.close();
 
@@ -6069,7 +6109,7 @@ test("migration 21 adds release requests: the table, both hold indexes, and the 
       user_version: number;
     };
     // The pin moved to 21 because release requests joined the schema.
-    assert.equal(version.user_version, 22); // VELV-413: migration 22 adds the release-transfer columns.
+    assert.equal(version.user_version, 23); // VELV-413: migration 22 adds the release-transfer columns; 23 is current.
     const columns = (
       raw.prepare("PRAGMA table_info(release_requests)").all() as {
         name: string;

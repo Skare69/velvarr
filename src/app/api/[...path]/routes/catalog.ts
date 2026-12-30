@@ -209,7 +209,7 @@ async function mergeRoute(
   // TPDB's word. A fault in the local outcome write after a confirmed
   // submit keeps the reservation — releasing it would invite a second
   // form POST for a merge TPDB already holds.
-  let result: TpdbMergeResponse;
+  let result: TpdbMergeResponse & { sceneId: number };
   try {
     result = await submitTpdbMovieMerge(source, target, notes, () =>
       requireLiveAdmin(ctx),
@@ -222,8 +222,15 @@ async function mergeRoute(
   // local write fault here leaves the reservation as the pair's unknown
   // lock: the submitter retries into the 409, never into a second form
   // POST.
-  recordTpdbMergeSubmission(source, target, ctx.account.id, result.message);
-  return json(result);
+  recordTpdbMergeSubmission(
+    source,
+    target,
+    ctx.account.id,
+    result.message,
+    "confirmed",
+    result.sceneId,
+  );
+  return json({ message: result.message });
 }
 
 /** The pair already holds a submission row, or another submit just won the

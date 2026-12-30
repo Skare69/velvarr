@@ -16805,6 +16805,17 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
         assert.equal(stored?.sourceId, DUPLICATE_SOURCE.toLowerCase());
         assert.equal(stored?.message, "Merge request submitted");
         assert.equal(stored?.state, "confirmed");
+        // VELV-410: the row records the numeric id the form received.
+        const audit = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
+        const scene = audit
+          .prepare(
+            "SELECT resolved_scene_id FROM tpdb_merge_submissions WHERE source_id = ?",
+          )
+          .get(DUPLICATE_SOURCE.toLowerCase()) as {
+          resolved_scene_id: number | null;
+        };
+        audit.close();
+        assert.equal(scene.resolved_scene_id, 5388830);
       },
     );
 

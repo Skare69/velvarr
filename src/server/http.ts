@@ -690,6 +690,7 @@ async function dispatchBounded(
   accept: string,
   sizeLimit: number,
   requireJsonType: boolean,
+  noSolverBody?: boolean,
 ): Promise<{ bytes: Uint8Array; contentType: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -728,6 +729,9 @@ async function dispatchBounded(
             // A FlareSolverr solve makes the solver fetch this TPDB URL, so
             // it draws the same budgets and honors the same cooldown.
             beforeSolve: () => gate?.take(),
+            // Write-decision reads (the merge target lookup) forbid the
+            // solver-fetched body; display reads leave it allowed.
+            noSolverBody,
           })
         : await send(
             baseUrl,
@@ -851,6 +855,9 @@ export async function requestJsonBytes(
     timeoutMs?: number;
     /** Per-call body bound; defaults to the shared JSON_LIMIT. */
     sizeLimit?: number;
+    /** True keeps the TPDB challenge hook from serving the solver-fetched
+     * body as a last resort: the merge target lookup takes none. */
+    noSolverBody?: boolean;
   } = {},
 ): Promise<Uint8Array> {
   const { bytes } = await requestBounded(
@@ -864,6 +871,7 @@ export async function requestJsonBytes(
     "application/json",
     options.sizeLimit ?? JSON_LIMIT,
     true,
+    options.noSolverBody,
   );
   return bytes;
 }
@@ -879,6 +887,9 @@ export async function requestJson<T>(
     timeoutMs?: number;
     /** Per-call body bound; defaults to the shared JSON_LIMIT. */
     sizeLimit?: number;
+    /** See requestJsonBytes: true forbids the solver-fetched last-resort
+     * body on the TPDB challenge hook. */
+    noSolverBody?: boolean;
   } = {},
 ): Promise<T> {
   return parseJson<T>(

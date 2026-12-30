@@ -337,6 +337,9 @@ export async function requestJson<T>(
     /** Live checks (credential verification) must reach the upstream: no
      * cached hit, no stale-on-error fallback, no cache write. */
     bypassCache?: boolean;
+    /** True keeps the TPDB challenge hook from serving the solver-fetched
+     * body as a last resort: the merge target lookup takes none. */
+    noSolverBody?: boolean;
     validate?: (parsed: unknown) => void;
   } = {},
 ): Promise<T> {
@@ -360,6 +363,7 @@ export async function requestJson<T>(
         method,
         body: options.body,
         timeoutMs: options.timeoutMs,
+        noSolverBody: options.noSolverBody,
       }).then((bytes) => {
         // A body that fails to parse — or a service's semantic check, e.g.
         // StashDB GraphQL errors — must never become the fresh shared cache
@@ -474,13 +478,18 @@ export function tpdbGet<T>(
   path: string,
   bypassCache = false,
   tokenOverride?: string,
+  opts?: { noSolverBody?: boolean },
 ): Promise<T> {
   const token = tokenOverride ?? credential("tpdb");
   if (token === undefined) {
     throw notConfigured("tpdb");
   }
   const base = envBaseUrl("TPDB_BASE_URL", "https://api.theporndb.net");
-  return requestJson<T>(base, path, token, { service: "tpdb", bypassCache });
+  return requestJson<T>(base, path, token, {
+    service: "tpdb",
+    bypassCache,
+    noSolverBody: opts?.noSolverBody,
+  });
 }
 
 function notConfigured(provider: "tpdb" | "stashdb"): AppError {

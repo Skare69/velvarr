@@ -168,6 +168,11 @@ export type ChallengeFetch = {
   // reused clearance or a joined solve); a throw aborts the call before the
   // solver is contacted. http.ts charges the solve to the TPDB budget here.
   beforeSolve?: () => void;
+  // True forbids the last-resort solver body below: a read that decides a
+  // write must never serve the page the solver fetched, since a compromised
+  // solver could forge that page and steer the write (VELV-410). Display
+  // reads leave it unset and keep the fallback.
+  noSolverBody?: boolean;
 };
 
 // The solver's 429 as the caller's own response, so http.ts names it
@@ -480,9 +485,15 @@ export async function tpdbChallengeFetch(
   }
   // Last resort: FlareSolverr itself got the page; its body is used only
   // when it is this exact URL (a shared solve may have fetched a different
-  // URL of the origin) and parses as JSON, so an HTML challenge never
-  // becomes a 200.
-  if (solved.response !== null && solved.url === f.url) {
+  // URL of the origin), parses as JSON, and the caller allows solver bodies
+  // — a read that decides a write takes none of them, because the status
+  // and body are the solver's word, not TPDB's (VELV-410). An HTML
+  // challenge never becomes a 200 either way.
+  if (
+    f.noSolverBody !== true &&
+    solved.response !== null &&
+    solved.url === f.url
+  ) {
     try {
       JSON.parse(solved.response.text);
       console.log(
