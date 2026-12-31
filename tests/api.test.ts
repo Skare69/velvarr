@@ -60,6 +60,7 @@ import {
 } from "../src/server/discovery.ts";
 import {
   clearDiscoverCache,
+  database,
   FOLLOW_CAP_PER_ACCOUNT,
   FOLLOW_IMAGE_URL_MAX,
   followPerformer,
@@ -955,6 +956,18 @@ function mergeFlashPage(
 ): string {
   const props = JSON.stringify({ component: "x", props: { flash } });
   return `<!DOCTYPE html><html><body><script>${props}</script></body></html>`;
+}
+
+/** VELV-410 audit pin: the resolved_scene_id of a pair's submission row,
+ * read through the app's own storage connection (the storage read API
+ * stays narrow). */
+function mergeAuditScene(sourceId: string): number | null {
+  const row = database()
+    .prepare(
+      "SELECT resolved_scene_id FROM tpdb_merge_submissions WHERE source_id = ?",
+    )
+    .get(sourceId.toLowerCase()) as { resolved_scene_id: number | null };
+  return row.resolved_scene_id;
 }
 
 async function tpdbMergeHandler(
@@ -16766,6 +16779,28 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
         assert.equal(stored?.message, null);
         assert.equal(stored?.state, "unknown");
         assert.equal(typeof stored?.submittedAt, "number");
+        // VELV-410 send-back: the form POST left with the fixture's numeric
+        // id, so a lost TPDB word must not lose the audit id on the lock row.
+        assert.equal(mergeAuditScene(source), 5388830);
+        // A lost-redirect sibling ends unknown the same way: the id stays.
+        const noFlashSource = mergePairId(45);
+        const noFlashTarget = mergePairId(46);
+        arm({
+          mode: "noFlash",
+          sourceId: noFlashSource,
+          targetId: noFlashTarget,
+        });
+        await fails(
+          502,
+          "tpdb_merge_unknown",
+          { target: noFlashTarget, notes },
+          at(`tpdb/movie/${noFlashSource}`),
+        );
+        assert.equal(
+          getTpdbMergeSubmission(noFlashSource, noFlashTarget)?.state,
+          "unknown",
+        );
+        assert.equal(mergeAuditScene(noFlashSource), 5388830);
       },
     );
 
@@ -16806,16 +16841,7 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
         assert.equal(stored?.message, "Merge request submitted");
         assert.equal(stored?.state, "confirmed");
         // VELV-410: the row records the numeric id the form received.
-        const audit = new DatabaseSync(join(apiDataDir, "velvarr.sqlite"));
-        const scene = audit
-          .prepare(
-            "SELECT resolved_scene_id FROM tpdb_merge_submissions WHERE source_id = ?",
-          )
-          .get(DUPLICATE_SOURCE.toLowerCase()) as {
-          resolved_scene_id: number | null;
-        };
-        audit.close();
-        assert.equal(scene.resolved_scene_id, 5388830);
+        assert.equal(mergeAuditScene(DUPLICATE_SOURCE), 5388830);
       },
     );
 

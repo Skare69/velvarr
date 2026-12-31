@@ -37,6 +37,7 @@ import {
   getTpdbMergeSubmission,
   reserveTpdbMergeSubmission,
   releaseTpdbMergeSubmission,
+  stampTpdbMergeSubmissionScene,
 } from "../../../../server/storage.ts";
 import {
   canMergeDuplicates,
@@ -87,6 +88,7 @@ import { isUuid } from "../../../../server/provider-rows.ts";
 import {
   isTpdbMergeNoWrite,
   submitTpdbMovieMerge,
+  tpdbMergeSceneSent,
 } from "../../../../server/tpdb-merge.ts";
 import type { TpdbMergeResponse } from "../../../../lib/contracts.ts";
 import { performerMatchSuggestions } from "../../../../server/performer-suggestions.ts";
@@ -215,13 +217,24 @@ async function mergeRoute(
       requireLiveAdmin(ctx),
     );
   } catch (error) {
-    if (isTpdbMergeNoWrite(error)) releaseTpdbMergeSubmission(source, target);
+    if (isTpdbMergeNoWrite(error)) {
+      releaseTpdbMergeSubmission(source, target);
+    } else {
+      // The form POST left, so the resolved id is what TPDB received:
+      // stamp the lock row even though TPDB's word never arrived, so the
+      // operator can audit what was sent (VELV-410 send-back).
+      const scene = tpdbMergeSceneSent(error);
+      if (scene !== null) {
+        stampTpdbMergeSubmissionScene(source, target, scene);
+      }
+    }
     throw error;
   }
-  // A confirmed submit lands TPDB's message on the reservation row. A
-  // local write fault here leaves the reservation as the pair's unknown
-  // lock: the submitter retries into the 409, never into a second form
-  // POST.
+  // Stamp the audit id before the outcome write: a fault in that write
+  // keeps the reservation as the pair's unknown lock — the submitter
+  // retries into the 409, never into a second form POST — and the row
+  // still says which id TPDB received.
+  stampTpdbMergeSubmissionScene(source, target, result.sceneId);
   recordTpdbMergeSubmission(
     source,
     target,

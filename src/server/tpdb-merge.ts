@@ -298,6 +298,18 @@ export function isTpdbMergeNoWrite(error: unknown): boolean {
   return error instanceof AppError && noWriteFailures.has(error);
 }
 
+// The numeric ids the form POST carried, keyed by the unknown-outcome
+// error the submit throws: a lost TPDB word must not lose the audit id
+// (VELV-410 send-back, audit-id-loss).
+const sentScenes = new WeakMap<AppError, number>();
+
+/** The numeric TPDB id a failed merge submit's form POST carried, when
+ *  the POST provably left. Null for any pre-POST failure. */
+export function tpdbMergeSceneSent(error: unknown): number | null {
+  if (!(error instanceof AppError)) return null;
+  return sentScenes.get(error) ?? null;
+}
+
 /** Submits "source merges into target" on TPDB. Ids are validated UUIDs.
  * `confirmLiveAccess` re-derives the caller's live access just before the
  * form POST, closing the window the two upstream reads open. Once the form
@@ -311,12 +323,13 @@ export async function submitTpdbMovieMerge(
   confirmLiveAccess?: () => void,
 ): Promise<TpdbMergeResponse & { sceneId: number }> {
   const phase = { posted: false };
+  let scene: number | undefined;
   try {
     // The target read is inside the tagging scope: its failures are
     // pre-POST no-writes and must carry the stored-nothing mark like the
     // submit's own. sceneId is the numeric TPDB id the form actually
     // receives; the route records it for audit (VELV-410).
-    const scene = await targetNumber(target);
+    scene = await targetNumber(target);
     const result = await submit(source, scene, notes, phase, confirmLiveAccess);
     return { ...result, sceneId: scene };
   } catch (error) {
@@ -331,10 +344,15 @@ export async function submitTpdbMovieMerge(
       noWriteFailures.add(known);
       throw known;
     }
-    throw new AppError(
+    const unknownError = new AppError(
       502,
       "tpdb_merge_unknown",
       `TPDB did not confirm the merge (${known.message.replace(/\.$/, "")}). It may already be submitted.`,
     );
+    // The POST left, so TPDB received scene's id: carry it on the error,
+    // and the route stamps the pair's row for audit even though TPDB's
+    // word never arrived (VELV-410 send-back, audit-id-loss).
+    if (scene !== undefined) sentScenes.set(unknownError, scene);
+    throw unknownError;
   }
 }

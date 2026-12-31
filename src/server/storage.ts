@@ -252,6 +252,7 @@ type Statements = {
   getTpdbMergeSubmission: StatementSync;
   reserveTpdbMergeSubmission: StatementSync;
   releaseTpdbMergeSubmission: StatementSync;
+  stampTpdbMergeSubmissionScene: StatementSync;
 };
 
 const MIGRATIONS: Record<number, string> = {
@@ -650,10 +651,11 @@ const MIGRATIONS: Record<number, string> = {
   `,
   23: `
     -- Additive: the numeric TPDB id the merge form actually received,
-    -- recorded beside the UUID pair so an operator can audit what was sent.
-    -- The merge target lookup no longer accepts a FlareSolverr-fetched
-    -- body (VELV-410); rows decided before this change keep NULL, and a
-    -- submit whose outcome TPDB never stated keeps NULL too.
+    -- recorded beside the UUID pair so an operator can audit what was
+    -- sent. The merge target lookup no longer accepts a
+    -- FlareSolverr-fetched body (VELV-410). Every submit whose form POST
+    -- left carries the id on its row, whatever the outcome; rows decided
+    -- before this change keep NULL.
     ALTER TABLE tpdb_merge_submissions
       ADD COLUMN resolved_scene_id INTEGER;
   `,
@@ -1118,6 +1120,9 @@ function S(): Statements {
       ),
       releaseTpdbMergeSubmission: d.prepare(
         "DELETE FROM tpdb_merge_submissions WHERE (source_id = ? AND target_id = ?) OR (source_id = ? AND target_id = ?)",
+      ),
+      stampTpdbMergeSubmissionScene: d.prepare(
+        "UPDATE tpdb_merge_submissions SET resolved_scene_id = ? WHERE (source_id = ? AND target_id = ?) OR (source_id = ? AND target_id = ?)",
       ),
     };
   }
@@ -4152,8 +4157,10 @@ function tpdbMergePairKey(a: string, b: string): string {
 
 /** Stores a TPDB merge submission row: `sourceId` merges into `targetId`
  *  on TPDB. `state` says what the row knows: "confirmed" after TPDB's own
- *  word, "unknown" when the form POST left without TPDB's answer. One row
- *  exists per canonical pair; a rewrite replaces it. */
+ *  word, "unknown" when the form POST left without TPDB's answer.
+ *  `resolvedSceneId` records the numeric TPDB id the form received once
+ *  the POST left; null only before it. One row exists per canonical pair;
+ *  a rewrite replaces it. */
 export function recordTpdbMergeSubmission(
   sourceId: string,
   targetId: string,
@@ -4217,6 +4224,21 @@ export function releaseTpdbMergeSubmission(
   const x = sourceId.toLowerCase();
   const y = targetId.toLowerCase();
   S().releaseTpdbMergeSubmission.run(x, y, y, x);
+}
+
+/** Stamps the pair's submission row with the numeric TPDB id the merge
+ *  form carried, whatever the submit's outcome: a confirmed submit
+ *  records it with the outcome row, and a submit whose word TPDB never
+ *  gave keeps it on the unknown lock row, so an operator can audit what
+ *  was sent (VELV-410 send-back, audit-id-loss). */
+export function stampTpdbMergeSubmissionScene(
+  sourceId: string,
+  targetId: string,
+  resolvedSceneId: number,
+): void {
+  const x = sourceId.toLowerCase();
+  const y = targetId.toLowerCase();
+  S().stampTpdbMergeSubmissionScene.run(resolvedSceneId, x, y, y, x);
 }
 
 /** The newest TPDB merge submission for the pair, in either direction, or
