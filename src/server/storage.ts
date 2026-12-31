@@ -653,9 +653,10 @@ const MIGRATIONS: Record<number, string> = {
     -- Additive: the numeric TPDB id the merge form actually received,
     -- recorded beside the UUID pair so an operator can audit what was
     -- sent. The merge target lookup no longer accepts a
-    -- FlareSolverr-fetched body (VELV-410). Every submit whose form POST
-    -- left carries the id on its row, whatever the outcome; rows decided
-    -- before this change keep NULL.
+    -- FlareSolverr-fetched body (VELV-410). A submit that ends on a row —
+    -- a confirmed outcome or an unknown lock — carries the id when its
+    -- form POST left; a submit TPDB refused releases its row entirely,
+    -- and rows decided before this change keep NULL.
     ALTER TABLE tpdb_merge_submissions
       ADD COLUMN resolved_scene_id INTEGER;
   `,

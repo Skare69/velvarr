@@ -201,10 +201,11 @@ async function submit(
   // phase.posted false, so it propagates as a plain refusal and TPDB
   // stored nothing.
   confirmLiveAccess?.();
-  // From here on TPDB may have stored the merge even when no answer
-  // arrives: a lost response is not a refusal.
-  phase.posted = true;
-  const post = await send(formUrl, {
+  // Every argument that can throw is built before the posted flag flips:
+  // decodeURIComponent throws on a malformed XSRF cookie value, and the
+  // audit must never classify a request as sent when it never reached the
+  // wire (VELV-410 send-back 2, false-audit-record).
+  const init: RequestInit = {
     method: "POST",
     headers: {
       ...base,
@@ -214,7 +215,12 @@ async function submit(
       Cookie: cookieHeader(jar),
     },
     body: JSON.stringify({ scene_id: scene, notes }),
-  });
+  };
+  // From here on TPDB may have stored the merge even when no answer
+  // arrives: a lost response is not a refusal. Only the send call sits
+  // between the flag and the wire — nothing here may throw.
+  phase.posted = true;
+  const post = await send(formUrl, init);
   if (post.status === 422) {
     let body: unknown;
     try {

@@ -966,8 +966,10 @@ function mergeAuditScene(sourceId: string): number | null {
     .prepare(
       "SELECT resolved_scene_id FROM tpdb_merge_submissions WHERE source_id = ?",
     )
-    .get(sourceId.toLowerCase()) as { resolved_scene_id: number | null };
-  return row.resolved_scene_id;
+    .get(sourceId.toLowerCase()) as
+    { resolved_scene_id: number | null } | undefined;
+  // A released pair has no row: no audit record exists.
+  return row?.resolved_scene_id ?? null;
 }
 
 async function tpdbMergeHandler(
@@ -17038,6 +17040,34 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
         });
         await fails(502, "upstream_bad_response", { target, notes }, route);
         assert.equal(posts(other).length, 0);
+      },
+    );
+
+    await t.test(
+      "a malformed CSRF cookie is a no-write: nothing records a POST that never left",
+      async () => {
+        const source = mergePairId(47);
+        const target = mergePairId(48);
+        const route = at(`tpdb/movie/${source}`);
+        // abc%zz throws URIError in decodeURIComponent: the header builder
+        // rejects the cookie before any request can go to the wire.
+        const fx = arm({
+          sessionCookies: ["XSRF-TOKEN=abc%zz; path=/"],
+          sourceId: source,
+          targetId: target,
+        });
+        await fails(502, "upstream_unavailable", { target, notes }, route);
+        assert.equal(
+          posts(fx).length,
+          0,
+          "no form POST left for a cookie the header builder rejected",
+        );
+        assert.equal(
+          getTpdbMergeSubmission(source, target),
+          null,
+          "the pair releases: the audit never records a POST that did not leave",
+        );
+        assert.equal(mergeAuditScene(source), null);
       },
     );
 
