@@ -17044,6 +17044,35 @@ test("movie merge: admin-only TPDB website merge, direction, payload and named f
     );
 
     await t.test(
+      "a cookie decoding to an invalid header byte is a no-write: fetch's own validation is pre-wire",
+      async () => {
+        const source = mergePairId(49);
+        const target = mergePairId(50);
+        const route = at(`tpdb/movie/${source}`);
+        // abc%0Ad decodes to a value carrying a line break: fetch validates
+        // header charset synchronously and rejects the request before any
+        // socket opens, so the POST never left and no audit may record it.
+        const fx = arm({
+          sessionCookies: ["XSRF-TOKEN=abc%0Ad; path=/"],
+          sourceId: source,
+          targetId: target,
+        });
+        await fails(502, "upstream_unavailable", { target, notes }, route);
+        assert.equal(
+          posts(fx).length,
+          0,
+          "no form POST may leave a request fetch itself rejects",
+        );
+        assert.equal(
+          getTpdbMergeSubmission(source, target),
+          null,
+          "the pair releases: a request fetch rejects is not a sent POST",
+        );
+        assert.equal(mergeAuditScene(source), null);
+      },
+    );
+
+    await t.test(
       "a malformed CSRF cookie is a no-write: nothing records a POST that never left",
       async () => {
         const source = mergePairId(47);

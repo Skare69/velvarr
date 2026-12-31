@@ -216,9 +216,15 @@ async function submit(
     },
     body: JSON.stringify({ scene_id: scene, notes }),
   };
-  // From here on TPDB may have stored the merge even when no answer
-  // arrives: a lost response is not a refusal. Only the send call sits
-  // between the flag and the wire — nothing here may throw.
+  // Pre-flight with the exact validation fetch itself runs (URL, method,
+  // header charset, body): fetch rejects a header value that carries an
+  // invalid byte synchronously, before any socket opens, and that must
+  // never count as a sent POST (VELV-410 send-back 3). The constructor
+  // and fetch run the same deterministic validation on identical inputs,
+  // so once this succeeds nothing inside fetch can reject before the
+  // wire: after the flag, a failure is a genuinely sent request whose
+  // answer was lost.
+  new Request(formUrl, init);
   phase.posted = true;
   const post = await send(formUrl, init);
   if (post.status === 422) {
