@@ -20,6 +20,10 @@ const tapExcludedSuites = new Set([
   // These lifecycle suites exercise no mutated source.
   "mutation-run.test.ts",
   "test-temp.test.ts",
+  // Shells out to git (ls-files with cwd at the repo root), which cannot
+  // answer in Stryker's git-less sandbox; it guards docs shipping, not
+  // mutated source.
+  "spec-shipping.test.ts",
 ]);
 
 const tapTestFiles = readdirSync(new URL("./tests", import.meta.url))
