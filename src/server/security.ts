@@ -22,9 +22,7 @@ const WINDOW_MS = 5 * 60_000;
 // hammering unknown names. Admitted names are exempt from this cap and
 // bounded by ACCOUNT_LIMIT instead.
 const GLOBAL_LIMIT = 300;
-// Exported for tests/docs.test.ts, which derives the documented setup
-// budgets from it, so a change here fails the docs test until the row moves.
-export const ACCOUNT_LIMIT = 5;
+const ACCOUNT_LIMIT = 5;
 const MAX_BUCKETS = 1024;
 
 type Bucket = { count: number; windowStart: number };
